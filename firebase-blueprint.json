@@ -1,0 +1,85 @@
+{
+  "entities": {
+    "PublicUserProfile": {
+      "title": "PublicUserProfile",
+      "description": "Publicly non-sensitive display metadata for a learner workspace (no PII like email).",
+      "type": "object",
+      "properties": {
+        "uid": {
+          "type": "string",
+          "pattern": "^[a-zA-Z0-9_\\-]+$",
+          "maxLength": 128
+        },
+        "displayName": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 120
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": ["uid", "displayName", "updatedAt"]
+    },
+    "PrivateUserInfo": {
+      "title": "PrivateUserInfo",
+      "description": "Strictly owner-private learner PII such as email address.",
+      "type": "object",
+      "properties": {
+        "uid": {
+          "type": "string",
+          "pattern": "^[a-zA-Z0-9_\\-]+$",
+          "maxLength": 128
+        },
+        "email": {
+          "type": "string",
+          "format": "email",
+          "maxLength": 200
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": ["uid", "email", "updatedAt"]
+    },
+    "WorkspaceStateDocument": {
+      "title": "WorkspaceStateDocument",
+      "description": "Normalized learner workspace snapshot containing learning paths, competencies, evidence, review schedules, and lab submissions scoped to one user.",
+      "type": "object",
+      "properties": {
+        "user": { "type": "object" },
+        "profile": { "type": "object" },
+        "learningPaths": { "type": "array" },
+        "competencies": { "type": "array" },
+        "competencyEvidence": { "type": "array" },
+        "assessments": { "type": "array" },
+        "assessmentResults": { "type": "array" },
+        "progressRecords": { "type": "array" },
+        "knowledgeGaps": { "type": "array" },
+        "bookmarks": { "type": "array" },
+        "conversations": { "type": "array" },
+        "reviewSchedules": { "type": "array" },
+        "reviewAttempts": { "type": "array" },
+        "labSubmissions": { "type": "array" },
+        "referenceChunks": { "type": "array" }
+      },
+      "required": ["user", "profile", "learningPaths", "competencies"]
+    }
+  },
+  "firestore": {
+    "/users/{userId}/public/{docId}": {
+      "schema": { "$ref": "#/entities/PublicUserProfile" },
+      "description": "Owner-scoped public display profile excluding PII."
+    },
+    "/users/{userId}/private/{docId}": {
+      "schema": { "$ref": "#/entities/PrivateUserInfo" },
+      "description": "Owner-only private user PII document (email)."
+    },
+    "/users/{userId}/workspace/{docId}": {
+      "schema": { "$ref": "#/entities/WorkspaceStateDocument" },
+      "description": "Private server-managed and owner-isolated learner workspace state."
+    }
+  }
+}

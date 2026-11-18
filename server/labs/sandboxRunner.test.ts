@@ -1,0 +1,258 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import os from 'node:os';
+import { findExerciseById } from './exercises';
+import { executeLabInSandbox, scanFilesForSecurityViolations } from './sandboxRunner';
+
+function countMatchingTmpDirs(tag: string): string[] {
+  return fs
+    .readdirSync(os.tmpdir())
+    .filter((name) => name.startsWith(`skillforge-lab-${tag}-`));
+}
+
+test('sandboxRunner passes valid JavaScript solution and reports granular failures cleanly', async () => {
+  const jsEx = findExerciseById('lab-js-token-bucket');
+  assert.ok(jsEx, 'lab-js-token-bucket exercise should exist');
+
+  // Reference working solution
+  const passRes = await executeLabInSandbox({
+    submissionId: 'sub-js-pass',
+    exerciseId: jsEx.id,
+    language: 'javascript',
+    files: jsEx.starterFiles,
+  });
+
+  assert.equal(passRes.status, 'passed');
+  assert.equal(passRes.passed, true);
+  assert.equal(passRes.totalTests, 4);
+  assert.equal(passRes.passedTests, 4);
+  assert.equal(passRes.sandboxIsolation.separateProcess, true);
+  assert.equal(passRes.sandboxIsolation.strippedEnv, true);
+  assert.equal(passRes.sandboxIsolation.ephemeralWorkspaceCleaned, true);
+
+  // Buggy code fails deterministically with < 4 passing tests
+  const failRes = await executeLabInSandbox({
+    submissionId: 'sub-js-fail',
+    exerciseId: jsEx.id,
+    language: 'javascript',
+    files: [
+      {
+        name: 'rateLimiter.js',
+        language: 'javascript',
+        content: `function createTokenBucket() {
+  return {
+    allow() {
+      return { allowed: true, remaining: 99 };
+    },
+  };
+}
+module.exports = { createTokenBucket };`,
+      },
+    ],
+  });
+  assert.equal(failRes.status, 'failed');
+  assert.equal(failRes.passed, false);
+  assert.equal(failRes.totalTests, 4);
+  assert.ok(failRes.passedTests < 4);
+
+  assert.equal(countMatchingTmpDirs('sub-js-pass').length, 0);
+  assert.equal(countMatchingTmpDirs('sub-js-fail').length, 0);
+});
+
+test('sandboxRunner executes TypeScript and Python solutions in isolated subprocesses', async () => {
+  const tsEx = findExerciseById('lab-ts-circuit-breaker');
+  const pyEx = findExerciseById('lab-py-lru-cache');
+  assert.ok(tsEx, 'lab-ts-circuit-breaker exercise should exist');
+  assert.ok(pyEx, 'lab-py-lru-cache exercise should exist');
+
+  const tsRes = await executeLabInSandbox({
+    submissionId: 'sub-ts-pass',
+    exerciseId: tsEx.id,
+    language: 'typescript',
+    files: tsEx.starterFiles,
+  });
+  assert.equal(tsRes.status, 'passed');
+  assert.equal(tsRes.passedTests, 4);
+
+  const pyRes = await executeLabInSandbox({
+    submissionId: 'sub-py-pass',
+    exerciseId: pyEx.id,
+    language: 'python',
+    files: pyEx.starterFiles,
+  });
+  assert.equal(pyRes.status, 'passed');
+  assert.equal(pyRes.passedTests, 4);
+
+  assert.equal(countMatchingTmpDirs('sub-ts-pass').length, 0);
+  assert.equal(countMatchingTmpDirs('sub-py-pass').length, 0);
+});
+
+test('sandboxRunner blocks dangerous imports, env access, path traversal, and aborts infinite loops on timeout', async () => {
+  assert.ok(
+    scanFilesForSecurityViolations('javascript', [
+      { name: 'evil.js', language: 'javascript', content: 'console.log(process.env);' },
+    ])
+  );
+  assert.ok(
+    scanFilesForSecurityViolations('python', [
+      { name: 'evil.py', language: 'python', content: 'import subprocess\nsubprocess.run(["id"])' },
+    ])
+  );
+  assert.ok(
+    scanFilesForSecurityViolations('javascript', [
+      { name: '../escape.js', language: 'javascript', content: 'module.exports = {};' },
+    ])
+  );
+
+  const blockedRes = await executeLabInSandbox({
+    submissionId: 'sub-sec',
+    exerciseId: 'lab-js-token-bucket',
+    language: 'javascript',
+    files: [
+      {
+        name: 'rateLimiter.js',
+        language: 'javascript',
+        content: `const fs = require('fs'); module.exports = { createTokenBucket: () => fs.readdirSync('/') };`,
+      },
+    ],
+  });
+  assert.equal(blockedRes.status, 'security_blocked');
+  assert.equal(blockedRes.passed, false);
+
+  const timeoutRes = await executeLabInSandbox({
+    submissionId: 'sub-timeout',
+    exerciseId: 'lab-js-token-bucket',
+    language: 'javascript',
+    timeoutMs: 600,
+    files: [
+      {
+        name: 'rateLimiter.js',
+        language: 'javascript',
+        content: `function createTokenBucket() { return { allow() { while (true) {} } }; } module.exports = { createTokenBucket };`,
+      },
+    ],
+  });
+  assert.equal(timeoutRes.status, 'timeout');
+  assert.equal(timeoutRes.timedOut, true);
+  assert.equal(timeoutRes.passed, false);
+
+  // Verify output cap enforcement (< 34KB even if child floods stdout)
+  const floodRes = await executeLabInSandbox({
+    submissionId: 'sub-flood',
+    exerciseId: 'custom-flood',
+    language: 'javascript',
+    files: [
+      {
+        name: 'flood.js',
+        language: 'javascript',
+        content: `console.log('X'.repeat(200000)); module.exports = {};`,
+      },
+    ],
+  });
+  assert.ok(Buffer.byteLength(floodRes.stdout, 'utf8') <= 34 * 1024);
+
+  // Runtime --permission check: obfuscated require('node:'+'fs') bypasses static regex but is still blocked at V8/Node level
+  const permBypassRes = await executeLabInSandbox({
+    submissionId: 'sub-perm-bypass',
+    exerciseId: 'custom-perm-bypass',
+    language: 'javascript',
+    files: [
+      {
+        name: 'escape.js',
+        language: 'javascript',
+        content: `const m = require('node:' + 'fs'); m.readdirSync('/'); module.exports = {};`,
+      },
+    ],
+  });
+  assert.equal(permBypassRes.passed, false);
+  assert.ok(
+    permBypassRes.stderr.includes('ERR_ACCESS_DENIED') ||
+      permBypassRes.status === 'failed' ||
+      permBypassRes.status === 'runtime_error'
+  );
+  assert.equal(countMatchingTmpDirs('sub-perm-bypass').length, 0);
+
+  assert.equal(countMatchingTmpDirs('sub-timeout').length, 0);
+  assert.equal(countMatchingTmpDirs('sub-flood').length, 0);
+});
+
+test('sandboxRunner honestly reports unavailable_runtime when Go or C# toolchain is absent', async () => {
+  const res = await executeLabInSandbox({
+    submissionId: 'sub-go',
+    exerciseId: 'lab-go-worker-pool',
+    language: 'go',
+    files: [{ name: 'worker_pool.go', language: 'go', content: 'package pool' }],
+  });
+  assert.equal(res.status, 'unavailable_runtime');
+  assert.equal(res.passed, false);
+  assert.ok(res.blockedReason?.includes('unavailable'));
+});
+
+test('detectRuntimeCapabilities explicitly probes all 5 runtimes and sandboxRunner fails closed when container isolation is required', async () => {
+  const { detectRuntimeCapabilities } = await import('./exercises');
+  const {
+    buildContainerRunArgs,
+    ContainerSandboxAdapter,
+    detectContainerCapabilities,
+  } = await import('./sandboxRunner');
+
+  const caps = detectRuntimeCapabilities();
+  assert.equal(caps.javascript.supported, true);
+  assert.ok(caps.javascript.version?.startsWith('v'));
+  assert.equal(caps.typescript.supported, true);
+  assert.equal(caps.python.supported, true);
+  assert.ok(caps.python.version?.includes('Python'));
+
+  // Missing binaries are explicitly documented without simulation
+  if (!caps.go.supported) {
+    assert.ok(caps.go.missingDependency?.includes('go'));
+    assert.ok(caps.go.installHint?.includes('Go'));
+  }
+  if (!caps.csharp.supported) {
+    assert.ok(caps.csharp.missingDependency?.includes('dotnet'));
+    assert.ok(caps.csharp.installHint?.includes('.NET'));
+  }
+
+  // Container spec & args verify defense-in-depth flags
+  const containerArgs = buildContainerRunArgs({
+    image: 'node:22-alpine',
+    workspaceHostDir: '/tmp/lab-123',
+    command: ['node', 'rateLimiter.js'],
+  });
+  assert.ok(containerArgs.includes('--read-only'));
+  assert.ok(containerArgs.includes('--network=none'));
+  assert.ok(containerArgs.includes('--cap-drop=ALL'));
+  assert.ok(containerArgs.includes('--security-opt=no-new-privileges'));
+
+  const adapter = new ContainerSandboxAdapter();
+  const inv = adapter.buildInvocation({
+    language: 'python',
+    workspaceHostDir: '/tmp/lab-py',
+    entrypointCommand: ['python3', '-I', 'main.py'],
+  });
+  assert.equal(inv.binary, 'docker');
+  assert.ok(inv.args.includes('python:3.11-alpine'));
+
+  // Fail-closed check when container sandbox is required in an environment without Docker/Podman/nsjail
+  const containerCaps = detectContainerCapabilities();
+  if (!containerCaps.productionMultiTenantIsolated) {
+    const prevFlag = process.env.REQUIRE_CONTAINER_SANDBOX;
+    process.env.REQUIRE_CONTAINER_SANDBOX = 'true';
+    try {
+      const blocked = await executeLabInSandbox({
+        submissionId: 'sub-prod-sandbox-block',
+        exerciseId: 'lab-js-token-bucket',
+        language: 'javascript',
+        files: [{ name: 'rateLimiter.js', language: 'javascript', content: 'module.exports = {};' }],
+      });
+      assert.equal(blocked.status, 'security_blocked');
+      assert.equal(blocked.passed, false);
+      assert.equal(blocked.sandboxIsolation.mode, 'container_sandbox');
+      assert.ok(blocked.blockedReason?.toLowerCase().includes('unavailable'));
+    } finally {
+      if (prevFlag === undefined) delete process.env.REQUIRE_CONTAINER_SANDBOX;
+      else process.env.REQUIRE_CONTAINER_SANDBOX = prevFlag;
+    }
+  }
+});

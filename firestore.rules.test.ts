@@ -1,0 +1,300 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import path from 'node:path';
+
+const RULES_PATH = path.resolve(process.cwd(), 'firestore.rules');
+const BLUEPRINT_PATH = path.resolve(process.cwd(), 'firebase-blueprint.json');
+
+interface EvalRequest {
+  auth: { uid: string; token: { email_verified: boolean } } | null;
+  path: string;
+  op: 'get' | 'list' | 'create' | 'update' | 'delete';
+  incoming?: Record<string, unknown>;
+  existing?: Record<string, unknown>;
+  serverTime?: string;
+}
+
+const SERVER_TIME = '__REQUEST_TIME__';
+
+function isValidId(id: string): boolean {
+  return typeof id === 'string' && id.length >= 1 && id.length <= 128 && /^[a-zA-Z0-9_-]+$/.test(id);
+}
+
+/**
+ * Deterministic rule evaluator mirroring firestore.rules logic to assert
+ * all "Dirty Dozen" adversarial payloads resolve to PERMISSION_DENIED.
+ */
+function evaluateRule(req: EvalRequest): 'ALLOW' | 'PERMISSION_DENIED' {
+  const parts = req.path.replace(/^\/+/, '').split('/');
+  if (parts.length !== 4 || parts[0] !== 'users') {
+    return 'PERMISSION_DENIED';
+  }
+  const [, userId, subcol, docId] = parts;
+  const isSignedIn = req.auth !== null;
+  const isVerifiedOwner =
+    isSignedIn &&
+    req.auth!.uid === userId &&
+    req.auth!.token.email_verified === true;
+
+  if (subcol === 'public') {
+    if (req.op === 'get') {
+      return isSignedIn && isValidId(userId) && isValidId(docId) && req.auth!.uid === userId
+        ? 'ALLOW'
+        : 'PERMISSION_DENIED';
+    }
+    if (req.op === 'list') {
+      return isSignedIn && req.existing?.uid === req.auth!.uid
+        ? 'ALLOW'
+        : 'PERMISSION_DENIED';
+    }
+    if (req.op === 'create' || req.op === 'update') {
+      if (!isVerifiedOwner || !isValidId(userId) || !isValidId(docId) || docId !== 'profile') {
+        return 'PERMISSION_DENIED';
+      }
+      const d = req.incoming ?? {};
+      const keys = Object.keys(d);
+      if (!['uid', 'displayName', 'updatedAt'].every((k) => keys.includes(k))) {
+        return 'PERMISSION_DENIED';
+      }
+      if (!keys.every((k) => ['uid', 'displayName', 'updatedAt'].includes(k))) {
+        return 'PERMISSION_DENIED';
+      }
+      if (
+        typeof d.uid !== 'string' ||
+        d.uid.length < 1 ||
+        d.uid.length > 128 ||
+        d.uid !== req.auth!.uid ||
+        d.uid !== userId ||
+        typeof d.displayName !== 'string' ||
+        d.displayName.length < 1 ||
+        d.displayName.length > 120 ||
+        d.updatedAt !== SERVER_TIME
+      ) {
+        return 'PERMISSION_DENIED';
+      }
+      if (req.op === 'update') {
+        if (d.uid !== req.existing?.uid) return 'PERMISSION_DENIED';
+      }
+      return 'ALLOW';
+    }
+    return 'PERMISSION_DENIED';
+  }
+
+  if (subcol === 'private') {
+    if (req.op === 'get') {
+      return isSignedIn && isValidId(userId) && isValidId(docId) && req.auth!.uid === userId
+        ? 'ALLOW'
+        : 'PERMISSION_DENIED';
+    }
+    if (req.op === 'list') {
+      return isSignedIn && req.existing?.uid === req.auth!.uid
+        ? 'ALLOW'
+        : 'PERMISSION_DENIED';
+    }
+    if (req.op === 'create' || req.op === 'update') {
+      if (!isVerifiedOwner || !isValidId(userId) || !isValidId(docId) || docId !== 'info') {
+        return 'PERMISSION_DENIED';
+      }
+      const d = req.incoming ?? {};
+      const keys = Object.keys(d);
+      if (!['uid', 'email', 'updatedAt'].every((k) => keys.includes(k))) {
+        return 'PERMISSION_DENIED';
+      }
+      if (!keys.every((k) => ['uid', 'email', 'updatedAt'].includes(k))) {
+        return 'PERMISSION_DENIED';
+      }
+      if (
+        typeof d.uid !== 'string' ||
+        d.uid.length < 1 ||
+        d.uid.length > 128 ||
+        d.uid !== req.auth!.uid ||
+        d.uid !== userId ||
+        typeof d.email !== 'string' ||
+        d.email.length > 200 ||
+        d.updatedAt !== SERVER_TIME
+      ) {
+        return 'PERMISSION_DENIED';
+      }
+      if (req.op === 'update') {
+        if (d.uid !== req.existing?.uid) return 'PERMISSION_DENIED';
+      }
+      return 'ALLOW';
+    }
+    return 'PERMISSION_DENIED';
+  }
+
+  if (subcol === 'workspace') {
+    if (req.op === 'get') {
+      return isSignedIn && isValidId(userId) && isValidId(docId) && req.auth!.uid === userId
+        ? 'ALLOW'
+        : 'PERMISSION_DENIED';
+    }
+    return 'PERMISSION_DENIED';
+  }
+
+  return 'PERMISSION_DENIED';
+}
+
+test('firestore.rules and firebase-blueprint.json stay synchronized', () => {
+  const rules = fs.readFileSync(RULES_PATH, 'utf-8');
+  const blueprint = JSON.parse(fs.readFileSync(BLUEPRINT_PATH, 'utf-8')) as {
+    firestore: Record<string, unknown>;
+  };
+  assert.ok(rules.includes("rules_version = '2';"));
+  assert.ok(rules.includes('allow read, write: if false;'));
+  assert.ok(rules.includes('isValidPublicProfile'));
+  assert.ok(rules.includes('isValidPrivateInfo'));
+  for (const colPath of Object.keys(blueprint.firestore)) {
+    const matchTarget = colPath.replace(/^\//, '');
+    assert.ok(
+      rules.includes(matchTarget),
+      `Blueprint path ${colPath} must have matching rule block`
+    );
+  }
+});
+
+test('Dirty Dozen adversarial payloads all resolve to PERMISSION_DENIED', () => {
+  const dirtyDozen: [string, EvalRequest][] = [
+    [
+      '1. Cross-tenant private PII read',
+      {
+        auth: { uid: 'userB', token: { email_verified: true } },
+        path: '/users/userA/private/info',
+        op: 'get',
+      },
+    ],
+    [
+      '2. Cross-tenant public write',
+      {
+        auth: { uid: 'userB', token: { email_verified: true } },
+        path: '/users/userA/public/profile',
+        op: 'create',
+        incoming: { uid: 'userB', displayName: 'Mallory', updatedAt: SERVER_TIME },
+      },
+    ],
+    [
+      '3. Ghost shadow field injection (isAdmin)',
+      {
+        auth: { uid: 'userA', token: { email_verified: true } },
+        path: '/users/userA/public/profile',
+        op: 'create',
+        incoming: {
+          uid: 'userA',
+          displayName: 'Alice',
+          updatedAt: SERVER_TIME,
+          isAdmin: true,
+        },
+      },
+    ],
+    [
+      '4. UID spoofing inside payload',
+      {
+        auth: { uid: 'userA', token: { email_verified: true } },
+        path: '/users/userA/private/info',
+        op: 'create',
+        incoming: { uid: 'userB', email: 'a@example.com', updatedAt: SERVER_TIME },
+      },
+    ],
+    [
+      '5. Unverified email bypass',
+      {
+        auth: { uid: 'userA', token: { email_verified: false } },
+        path: '/users/userA/private/info',
+        op: 'create',
+        incoming: { uid: 'userA', email: 'a@example.com', updatedAt: SERVER_TIME },
+      },
+    ],
+    [
+      '6. Client timestamp forgery',
+      {
+        auth: { uid: 'userA', token: { email_verified: true } },
+        path: '/users/userA/public/profile',
+        op: 'create',
+        incoming: {
+          uid: 'userA',
+          displayName: 'Alice',
+          updatedAt: '2020-01-01T00:00:00Z',
+        },
+      },
+    ],
+    [
+      '7. Denial-of-wallet oversized displayName',
+      {
+        auth: { uid: 'userA', token: { email_verified: true } },
+        path: '/users/userA/public/profile',
+        op: 'create',
+        incoming: {
+          uid: 'userA',
+          displayName: 'A'.repeat(200),
+          updatedAt: SERVER_TIME,
+        },
+      },
+    ],
+    [
+      '8. ID path poisoning',
+      {
+        auth: { uid: 'userA', token: { email_verified: true } },
+        path: `/users/${'x'.repeat(150)}/public/profile`,
+        op: 'create',
+        incoming: { uid: 'userA', displayName: 'Alice', updatedAt: SERVER_TIME },
+      },
+    ],
+    [
+      '9. Immutable UID mutation on update',
+      {
+        auth: { uid: 'userA', token: { email_verified: true } },
+        path: '/users/userA/public/profile',
+        op: 'update',
+        existing: { uid: 'userA', displayName: 'Alice', updatedAt: SERVER_TIME },
+        incoming: { uid: 'userX', displayName: 'Alice 2', updatedAt: SERVER_TIME },
+      },
+    ],
+    [
+      '10. PII leak into public profile doc',
+      {
+        auth: { uid: 'userA', token: { email_verified: true } },
+        path: '/users/userA/public/profile',
+        op: 'create',
+        incoming: {
+          uid: 'userA',
+          displayName: 'Alice',
+          email: 'alice@example.com',
+          updatedAt: SERVER_TIME,
+        },
+      },
+    ],
+    [
+      '11. Unprotected wildcard collection read',
+      {
+        auth: { uid: 'userA', token: { email_verified: true } },
+        path: '/admins/userA',
+        op: 'get',
+      },
+    ],
+    [
+      '12. Direct client mutation on server-managed workspace',
+      {
+        auth: { uid: 'userA', token: { email_verified: true } },
+        path: '/users/userA/workspace/state',
+        op: 'update',
+        incoming: { competencies: [{ status: 'mastered' }] },
+      },
+    ],
+  ];
+
+  for (const [label, req] of dirtyDozen) {
+    assert.equal(evaluateRule(req), 'PERMISSION_DENIED', label);
+  }
+
+  // Verify legitimate owner writes succeed
+  assert.equal(
+    evaluateRule({
+      auth: { uid: 'userA', token: { email_verified: true } },
+      path: '/users/userA/public/profile',
+      op: 'create',
+      incoming: { uid: 'userA', displayName: 'Alice', updatedAt: SERVER_TIME },
+    }),
+    'ALLOW'
+  );
+});

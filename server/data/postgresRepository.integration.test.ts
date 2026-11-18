@@ -1,0 +1,190 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import path from 'node:path';
+import {
+  formatVectorLiteral,
+  isPostgresConfigured,
+  VECTOR_DIMENSIONS,
+} from '../../src/db/index.ts';
+import { pgVector768, referenceDocumentChunks } from '../../src/db/schema.ts';
+import {
+  buildLexicalFallbackQuerySpec,
+  buildVectorSearchQuerySpec,
+  PostgresLearningRepository,
+} from './postgresRepository';
+import { buildJsonToPostgresMigrationPlan } from './migrateJsonToPostgres';
+import { createSeedState } from './seedData';
+
+function makeUnitVector(hotIndex: number, secondaryIndex?: number): number[] {
+  const vec = new Array<number>(VECTOR_DIMENSIONS).fill(0);
+  vec[hotIndex] = 1;
+  if (secondaryIndex !== undefined) {
+    vec[secondaryIndex] = 0.25;
+  }
+  const norm = Math.sqrt(vec.reduce((s, v) => s + v * v, 0));
+  return vec.map((v) => Number((v / norm).toFixed(6)));
+}
+
+test('schema.ts and 0001_initial_skillforge.sql align on vector(768) column, subject filter column, and HNSW cosine index', () => {
+  const sqlPath = path.resolve(
+    process.cwd(),
+    'drizzle',
+    '0001_initial_skillforge.sql'
+  );
+  const sql = fs.readFileSync(sqlPath, 'utf-8');
+
+  assert.ok(sql.includes('CREATE EXTENSION IF NOT EXISTS vector'));
+  assert.ok(sql.includes('embedding vector(768)'));
+  assert.ok(sql.includes('subject TEXT'));
+  assert.ok(
+    sql.includes(
+      'CREATE INDEX IF NOT EXISTS idx_ref_chunks_embedding ON reference_document_chunks USING hnsw (embedding vector_cosine_ops)'
+    )
+  );
+  assert.ok('embedding' in referenceDocumentChunks);
+  assert.ok('subject' in referenceDocumentChunks);
+  assert.ok(pgVector768);
+});
+
+test('pgvector query builder constructs parameterized cosine distance SQL and validates 768-dim vectors', () => {
+  const qVec = makeUnitVector(3);
+  const spec = buildVectorSearchQuerySpec({
+    queryEmbedding: qVec,
+    technology: 'PostgreSQL',
+    subject: 'Database Internals',
+    limit: 5,
+  });
+
+  assert.ok(spec.sql.includes('embedding <=> $1::vector'));
+  assert.ok(spec.sql.includes('1 - (embedding <=> $1::vector) AS similarity_score'));
+  assert.ok(spec.sql.includes('WHERE embedding IS NOT NULL'));
+  assert.ok(spec.sql.includes('LOWER(technology) = LOWER($2)'));
+  assert.ok(spec.sql.includes('LIMIT $5'));
+  assert.equal(spec.params[0], formatVectorLiteral(qVec, VECTOR_DIMENSIONS));
+  assert.equal(spec.params[1], 'PostgreSQL');
+  assert.equal(spec.params[4], 5);
+
+  // Reject wrong dimensions or non-finite values
+  assert.throws(() => formatVectorLiteral([0.1, 0.2], VECTOR_DIMENSIONS));
+  const badVec = makeUnitVector(0);
+  badVec[10] = Number.NaN;
+  assert.throws(() => formatVectorLiteral(badVec, VECTOR_DIMENSIONS));
+
+  // Lexical fallback builds parameterized ILIKE SQL without raw interpolation
+  const lexSpec = buildLexicalFallbackQuerySpec({
+    query: 'MVCC autovacuum bloat',
+    technology: 'PostgreSQL',
+    limit: 4,
+  });
+  assert.ok(lexSpec.sql.includes('ILIKE'));
+  assert.equal(lexSpec.params[0], 'PostgreSQL');
+  assert.equal(lexSpec.params[lexSpec.params.length - 1], 4);
+});
+
+test('JSON-to-PostgreSQL migration planner computes deterministic entity counts from seed/workspace JSON', () => {
+  const seed = createSeedState({ id: 'mig-user-1' });
+  const plan = buildJsonToPostgresMigrationPlan(seed);
+
+  assert.equal(plan.userId, 'mig-user-1');
+  assert.equal(plan.counts.users, 1);
+  assert.equal(plan.counts.learnerProfiles, 1);
+  assert.ok(plan.counts.learningPaths >= 1);
+  assert.ok(plan.counts.competencies >= 3);
+  assert.ok(plan.counts.reviewSchedules >= 1);
+  assert.ok(plan.counts.referenceDocumentChunks >= 1);
+});
+
+test('isPostgresConfigured dynamically supports DATABASE_URL and SQL_* vars', () => {
+  assert.equal(isPostgresConfigured({}), false);
+  assert.equal(
+    isPostgresConfigured({ DATABASE_URL: 'postgres://user:pass@localhost:5432/sf' }),
+    true
+  );
+  assert.equal(
+    isPostgresConfigured({
+      SQL_HOST: '127.0.0.1',
+      SQL_DB_NAME: 'skillforge',
+      SQL_ADMIN_USER: 'postgres',
+    }),
+    true
+  );
+});
+
+const pgAvailable = isPostgresConfigured();
+
+test(
+  'live PostgreSQL + pgvector CRUD, tenant isolation, and cosine vector similarity search',
+  {
+    skip: pgAvailable
+      ? false
+      : 'Skipped: PostgreSQL database credentials (DATABASE_URL or SQL_HOST/SQL_DB_NAME/SQL_ADMIN_USER) are not configured in this environment.',
+  },
+  async () => {
+    const aliceRepo = new PostgresLearningRepository('pg-int-alice');
+    const bobRepo = new PostgresLearningRepository('pg-int-bob');
+
+    const aliceSnap = await aliceRepo.getSnapshot();
+    const bobSnap = await bobRepo.getSnapshot();
+    assert.equal(aliceSnap.user.id, 'pg-int-alice');
+    assert.equal(bobSnap.user.id, 'pg-int-bob');
+
+    // Cross-user bookmark isolation check
+    const targetPath = aliceSnap.learningPaths[0];
+    await aliceRepo.toggleBookmark({
+      learningPathId: targetPath.id,
+      moduleId: targetPath.milestones[0].modules[0].id,
+      lessonId: 'pg-alice-secret-lesson',
+      lessonTitle: 'Alice PG Bookmark',
+    });
+    const bobAfter = await bobRepo.getSnapshot();
+    assert.equal(
+      bobAfter.bookmarks.some((b) => b.lessonId === 'pg-alice-secret-lesson'),
+      false
+    );
+
+    // Real pgvector upsert & cosine similarity ordering
+    const vAuth = makeUnitVector(12);
+    const vCache = makeUnitVector(99);
+    await aliceRepo.upsertReferenceChunks([
+      {
+        id: 'pgvec-test-auth',
+        technology: 'ASP.NET Core',
+        subject: 'Web API Security',
+        title: 'JWT Middleware Enforcement',
+        section: 'Authentication',
+        sourceUrl: 'https://learn.microsoft.com/aspnet/core/security',
+        versionOrDate: '2026',
+        content: 'Configure AddAuthentication and UseAuthorization cleanly.',
+        embeddingModel: 'test-768',
+        embeddingDimensions: VECTOR_DIMENSIONS,
+        embeddingVector: vAuth,
+        createdAt: new Date().toISOString(),
+      },
+      {
+        id: 'pgvec-test-cache',
+        technology: 'ASP.NET Core',
+        subject: 'Caching',
+        title: 'Output Caching Policies',
+        section: 'Performance',
+        sourceUrl: 'https://learn.microsoft.com/aspnet/core/caching',
+        versionOrDate: '2026',
+        content: 'Configure eviction and tag invalidation.',
+        embeddingModel: 'test-768',
+        embeddingDimensions: VECTOR_DIMENSIONS,
+        embeddingVector: vCache,
+        createdAt: new Date().toISOString(),
+      },
+    ]);
+
+    const detailed = await aliceRepo.searchReferenceChunksDetailed({
+      technology: 'ASP.NET Core',
+      query: 'JWT auth',
+      queryEmbedding: makeUnitVector(12, 13),
+      limit: 2,
+    });
+    assert.equal(detailed.mode, 'pgvector_cosine');
+    assert.equal(detailed.chunks[0]?.id, 'pgvec-test-auth');
+    assert.ok((detailed.chunks[0]?.similarityScore ?? 0) > 0.9);
+  }
+);

@@ -1,0 +1,6 @@
+{
+  "name": "SkillForge AI",
+  "description": "Adaptive AI learning environment for mastering programming, cloud, DevOps, system design, and technical engineering disciplines through structured curricula, contextual mentorship, and competency-based assessments.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

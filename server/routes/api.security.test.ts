@@ -1,0 +1,266 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import http from 'node:http';
+import fs from 'node:fs';
+import path from 'node:path';
+import express from 'express';
+import { createApiRouter } from './api';
+import type { WorkspaceSnapshot } from '../../shared/types';
+
+async function startTestServer(requireAuth: boolean) {
+  const prevFallback = process.env.USE_LOCAL_UID_FALLBACK;
+  process.env.USE_LOCAL_UID_FALLBACK = 'true';
+
+  const app = express();
+  app.use(express.json());
+  app.use(
+    '/api',
+    createApiRouter({
+      requireAuth: () => requireAuth,
+      verifyIdToken: async (token: string) => {
+        if (token === 'token-alice') {
+          return { uid: 'test-user-alice', email: 'alice@example.com', name: 'Alice' };
+        }
+        if (token === 'token-bob') {
+          return { uid: 'test-user-bob', email: 'bob@example.com', name: 'Bob' };
+        }
+        throw new Error('Invalid Firebase ID token');
+      },
+    })
+  );
+
+  const server = await new Promise<http.Server>((resolve) => {
+    const s = app.listen(0, '127.0.0.1', () => resolve(s));
+  });
+  const addr = server.address() as { port: number };
+  const baseUrl = `http://127.0.0.1:${addr.port}/api`;
+
+  return {
+    baseUrl,
+    close: async () => {
+      if (prevFallback === undefined) delete process.env.USE_LOCAL_UID_FALLBACK;
+      else process.env.USE_LOCAL_UID_FALLBACK = prevFallback;
+      await new Promise<void>((res) => server.close(() => res()));
+      const usersDir = path.resolve(process.cwd(), '.skillforge-data', 'users');
+      for (const uid of ['test-user-alice', 'test-user-bob']) {
+        const f = path.join(usersDir, `${uid}.json`);
+        if (fs.existsSync(f)) fs.rmSync(f, { force: true });
+      }
+    },
+  };
+}
+
+test('API enforces authentication, rejects invalid tokens, blocks cross-tenant ID spoofing, and isolates learner workspaces', async () => {
+  const srv = await startTestServer(true);
+  try {
+    // 1. /api/health stays accessible
+    const healthRes = await fetch(`${srv.baseUrl}/health`);
+    assert.equal(healthRes.status, 200);
+
+    // 2. Unauthenticated requests to protected endpoints are rejected when REQUIRE_AUTH is true
+    const unauthWs = await fetch(`${srv.baseUrl}/workspace`);
+    assert.equal(unauthWs.status, 401);
+    const unauthReviews = await fetch(`${srv.baseUrl}/reviews`);
+    assert.equal(unauthReviews.status, 401);
+
+    // 3. Invalid Bearer token is rejected with 401
+    const invalidRes = await fetch(`${srv.baseUrl}/workspace`, {
+      headers: { Authorization: 'Bearer forged-jwt-token' },
+    });
+    assert.equal(invalidRes.status, 401);
+
+    // 4. Alice retrieves her own isolated workspace
+    const aliceWsRes = await fetch(`${srv.baseUrl}/workspace`, {
+      headers: { Authorization: 'Bearer token-alice' },
+    });
+    assert.equal(aliceWsRes.status, 200);
+    const aliceWs = (await aliceWsRes.json()) as WorkspaceSnapshot;
+    const alicePathId = aliceWs.learningPaths[0].id;
+    const aliceScheduleId = aliceWs.reviewSchedules[0].id;
+
+    // 5. Alice creates a distinct bookmark in her workspace
+    const bmRes = await fetch(`${srv.baseUrl}/bookmarks/toggle`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: 'Bearer token-alice',
+      },
+      body: JSON.stringify({
+        learningPathId: alicePathId,
+        moduleId: aliceWs.learningPaths[0].milestones[0].modules[0].id,
+        lessonId: 'alice-only-lesson',
+        lessonTitle: 'Alice Secret Note',
+      }),
+    });
+    assert.equal(bmRes.status, 200);
+
+    // 6. Bob initializes his own workspace and cannot see Alice's bookmark
+    const bobWsRes = await fetch(`${srv.baseUrl}/workspace`, {
+      headers: { Authorization: 'Bearer token-bob' },
+    });
+    assert.equal(bobWsRes.status, 200);
+    const bobWs = (await bobWsRes.json()) as WorkspaceSnapshot;
+    assert.equal(
+      bobWs.bookmarks.some((b) => b.lessonId === 'alice-only-lesson'),
+      false
+    );
+
+    // 7. Cross-tenant userId query/body spoofing is blocked with 403 across endpoints
+    const spoofGet = await fetch(`${srv.baseUrl}/workspace?userId=test-user-alice`, {
+      headers: { Authorization: 'Bearer token-bob' },
+    });
+    assert.equal(spoofGet.status, 403);
+
+    const spoofPut = await fetch(`${srv.baseUrl}/paths/${alicePathId}`, {
+      method: 'PUT',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: 'Bearer token-bob',
+      },
+      body: JSON.stringify({ userId: 'test-user-alice', title: 'Hijacked' }),
+    });
+    assert.equal(spoofPut.status, 403);
+
+    // 8. Resource ID isolation: Bob cannot mutate/delete Alice's custom resource ID
+    const aliceUniqueAssess = await fetch(`${srv.baseUrl}/assessments/generate`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: 'Bearer token-bob',
+      },
+      body: JSON.stringify({
+        pathId: 'nonexistent-alice-path-id',
+        moduleId: 'mod-1',
+      }),
+    });
+    assert.equal(aliceUniqueAssess.status, 404);
+
+    const bobDeleteForeign = await fetch(`${srv.baseUrl}/paths/alice-private-path-999`, {
+      method: 'DELETE',
+      headers: { Authorization: 'Bearer token-bob' },
+    });
+    assert.equal(bobDeleteForeign.status, 404);
+
+    const bobPatchForeignGap = await fetch(`${srv.baseUrl}/gaps/alice-gap-999`, {
+      method: 'PATCH',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: 'Bearer token-bob',
+      },
+      body: JSON.stringify({ resolved: true }),
+    });
+    assert.equal(bobPatchForeignGap.status, 404);
+
+    const bobReviewForeign = await fetch(`${srv.baseUrl}/reviews/revsched-foreign-999/prompt`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: 'Bearer token-bob',
+      },
+      body: '{}',
+    });
+    assert.equal(bobReviewForeign.status, 404);
+
+    assert.ok(aliceScheduleId);
+  } finally {
+    await srv.close();
+  }
+});
+
+test('production environment forces auth even if REQUIRE_AUTH is unset, rejects expired tokens, and blocks FileLearningRepository fallback', async () => {
+  const { shouldRequireAuthentication } = await import('../middleware/auth');
+  const { resolveRepositoryForLearner } = await import('../data/repositoryFactory');
+
+  assert.equal(shouldRequireAuthentication({ NODE_ENV: 'production' }), true);
+  assert.equal(
+    shouldRequireAuthentication({ NODE_ENV: 'production', REQUIRE_AUTH: 'false' }),
+    true
+  );
+  assert.equal(shouldRequireAuthentication({ NODE_ENV: 'development' }), false);
+
+  // Production refuses unauthenticated local_workspace learner
+  assert.throws(() =>
+    resolveRepositoryForLearner(
+      {
+        uid: 'user-primary',
+        email: 'learner@skillforge.local',
+        displayName: 'Local',
+        authMode: 'local_workspace',
+      },
+      { NODE_ENV: 'production' }
+    )
+  );
+
+  // Production refuses USE_LOCAL_UID_FALLBACK=true
+  assert.throws(() =>
+    resolveRepositoryForLearner(
+      {
+        uid: 'firebase-uid-1',
+        email: 'u@example.com',
+        displayName: 'User',
+        authMode: 'firebase_authenticated',
+      },
+      { NODE_ENV: 'production', USE_LOCAL_UID_FALLBACK: 'true' }
+    )
+  );
+
+  // Test expired Bearer token handling in middleware
+  const prevEnv = process.env.NODE_ENV;
+  process.env.NODE_ENV = 'production';
+  const app = express();
+  app.use(express.json());
+  app.use(
+    '/api',
+    createApiRouter({
+      verifyIdToken: async (token: string) => {
+        if (token === 'expired-token') {
+          const err = new Error('Firebase ID token has expired.') as Error & {
+            code?: string;
+          };
+          err.code = 'auth/id-token-expired';
+          throw err;
+        }
+        return { uid: 'prod-user-1', email: 'prod@example.com', name: 'Prod' };
+      },
+    })
+  );
+
+  const server = await new Promise<http.Server>((resolve) => {
+    const s = app.listen(0, '127.0.0.1', () => resolve(s));
+  });
+  const addr = server.address() as { port: number };
+  const baseUrl = `http://127.0.0.1:${addr.port}/api`;
+
+  try {
+    // Missing token rejected in NODE_ENV=production
+    const missingRes = await fetch(`${baseUrl}/workspace`);
+    assert.equal(missingRes.status, 401);
+
+    // Malformed header rejected
+    const malformedRes = await fetch(`${baseUrl}/workspace`, {
+      headers: { Authorization: 'Basic abc' },
+    });
+    assert.equal(malformedRes.status, 401);
+
+    // Expired token rejected with explicit expiration notice
+    const expiredRes = await fetch(`${baseUrl}/workspace`, {
+      headers: { Authorization: 'Bearer expired-token' },
+    });
+    assert.equal(expiredRes.status, 401);
+    const expiredBody = (await expiredRes.json()) as { error: string };
+    assert.match(expiredBody.error, /expired/i);
+
+    // Protected POST routes require auth in production too
+    const diagRes = await fetch(`${baseUrl}/architect/diagnostic`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ history: [{ role: 'user', content: 'hi' }] }),
+    });
+    assert.equal(diagRes.status, 401);
+  } finally {
+    if (prevEnv === undefined) delete process.env.NODE_ENV;
+    else process.env.NODE_ENV = prevEnv;
+    await new Promise<void>((res) => server.close(() => res()));
+  }
+});
+

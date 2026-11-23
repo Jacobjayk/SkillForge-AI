@@ -36,6 +36,7 @@ export function getAdminFirestore(): Firestore {
       getFirebaseAdminApp(),
       firebaseConfig.firestoreDatabaseId
     );
+    cachedDb.settings({ ignoreUndefinedProperties: true });
   }
   return cachedDb;
 }

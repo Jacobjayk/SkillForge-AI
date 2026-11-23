@@ -1,10 +1,22 @@
 import type {
+  AdaptiveAssessmentActionResponse,
+  AdaptiveAssessmentSessionPublic,
+  AdaptiveAssessmentStatus,
+  AdaptiveAssessmentType,
   AIConversation,
+  AdaptiveExplanationRequest,
+  AdaptiveExplanationResponse,
   Assessment,
+  AssessmentBlueprint,
+  AssessmentEvaluationReport,
+  AssessmentItemEvaluation,
+  AssessmentItemPublic,
+  AssessmentResponseRecord,
   AssessmentResult,
   Bookmark,
   Competency,
   CompetencyEvidence,
+  CreateAssessmentBlueprintRequest,
   DiagnosticTurnResponse,
   KnowledgeGap,
   LabExercise,
@@ -16,12 +28,33 @@ import type {
   LearningPath,
   Lesson,
   MentorMode,
+  NextPracticeExerciseRequest,
+  PracticeAttemptRecord,
+  PracticeEvaluationResult,
+  PracticeSessionActionResponse,
+  PracticeSessionPublic,
+  PracticeSessionStatus,
+  RequestPracticeHintRequest,
   ReviewAttempt,
   ReviewFormat,
   ReviewPrompt,
   ReviewSchedule,
   ReviewScheduleStatus,
+  SaveAssessmentResponseRequest,
+  StartAdaptiveAssessmentRequest,
+  StartPracticeSessionRequest,
+  StartTutoringSessionRequest,
+  SubmitAdaptiveAssessmentRequest,
+  SubmitPracticeAnswerRequest,
+  SubmitTutoringResponseRequest,
   TopicCoverageReport,
+  TutoringSession,
+  TutoringSessionActionResponse,
+  TutoringSessionMutationRequest,
+  TutoringSessionStatus,
+  UpdateAdaptiveAssessmentLifecycleRequest,
+  UpdatePracticeSessionStatusRequest,
+  UpdateTutoringSessionStatusRequest,
   WorkspaceSnapshot,
 } from '../../shared/types';
 
@@ -29,6 +62,17 @@ let tokenProvider: (() => Promise<string | null>) | null = null;
 
 export function setAuthTokenProvider(provider: () => Promise<string | null>) {
   tokenProvider = provider;
+}
+
+export class ApiRequestError extends Error {
+  readonly status: number;
+  readonly code?: string;
+  constructor(message: string, status: number, code?: string) {
+    super(message);
+    this.name = 'ApiRequestError';
+    this.status = status;
+    this.code = code;
+  }
 }
 
 async function request<T>(url: string, options?: RequestInit): Promise<T> {
@@ -48,7 +92,8 @@ async function request<T>(url: string, options?: RequestInit): Promise<T> {
       typeof data?.error === 'string'
         ? data.error
         : `Request failed with status ${res.status}`;
-    throw new Error(message);
+    const code = typeof data?.code === 'string' ? data.code : undefined;
+    throw new ApiRequestError(message, res.status, code);
   }
   return data as T;
 }
@@ -123,6 +168,218 @@ export const apiClient = {
     });
   },
 
+  explainLesson(
+    payload: AdaptiveExplanationRequest
+  ): Promise<AdaptiveExplanationResponse> {
+    return request<AdaptiveExplanationResponse>('/api/lessons/explain', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    });
+  },
+
+  listTutoringSessions(params?: {
+    learningPathId?: string;
+    moduleId?: string;
+    lessonId?: string;
+    competencyId?: string;
+    status?: TutoringSessionStatus;
+  }): Promise<{ sessions: TutoringSession[] }> {
+    const qs = new URLSearchParams();
+    if (params?.learningPathId) qs.set('learningPathId', params.learningPathId);
+    if (params?.moduleId) qs.set('moduleId', params.moduleId);
+    if (params?.lessonId) qs.set('lessonId', params.lessonId);
+    if (params?.competencyId) qs.set('competencyId', params.competencyId);
+    if (params?.status) qs.set('status', params.status);
+    const queryStr = qs.toString();
+    return request<{ sessions: TutoringSession[] }>(
+      `/api/tutoring/sessions${queryStr ? `?${queryStr}` : ''}`
+    );
+  },
+
+  getTutoringSession(sessionId: string): Promise<{ session: TutoringSession }> {
+    return request<{ session: TutoringSession }>(
+      `/api/tutoring/sessions/${encodeURIComponent(sessionId)}`
+    );
+  },
+
+  startTutoringSession(
+    payload: StartTutoringSessionRequest
+  ): Promise<TutoringSessionActionResponse> {
+    return request<TutoringSessionActionResponse>('/api/tutoring/sessions', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    });
+  },
+
+  respondTutoringSession(
+    sessionId: string,
+    payload: SubmitTutoringResponseRequest
+  ): Promise<TutoringSessionActionResponse> {
+    return request<TutoringSessionActionResponse>(
+      `/api/tutoring/sessions/${encodeURIComponent(sessionId)}/respond`,
+      {
+        method: 'POST',
+        body: JSON.stringify(payload),
+      }
+    );
+  },
+
+  requestTutoringHint(
+    sessionId: string,
+    payload?: TutoringSessionMutationRequest
+  ): Promise<TutoringSessionActionResponse> {
+    return request<TutoringSessionActionResponse>(
+      `/api/tutoring/sessions/${encodeURIComponent(sessionId)}/hint`,
+      {
+        method: 'POST',
+        body: JSON.stringify(payload ?? {}),
+      }
+    );
+  },
+
+  requestTutoringWorkedExplanation(
+    sessionId: string,
+    payload?: TutoringSessionMutationRequest
+  ): Promise<TutoringSessionActionResponse> {
+    return request<TutoringSessionActionResponse>(
+      `/api/tutoring/sessions/${encodeURIComponent(sessionId)}/explain`,
+      {
+        method: 'POST',
+        body: JSON.stringify(payload ?? {}),
+      }
+    );
+  },
+
+  startTutoringVerification(
+    sessionId: string,
+    payload?: TutoringSessionMutationRequest
+  ): Promise<TutoringSessionActionResponse> {
+    return request<TutoringSessionActionResponse>(
+      `/api/tutoring/sessions/${encodeURIComponent(sessionId)}/verify`,
+      {
+        method: 'POST',
+        body: JSON.stringify(payload ?? {}),
+      }
+    );
+  },
+
+  updateTutoringSessionStatus(
+    sessionId: string,
+    payload: UpdateTutoringSessionStatusRequest
+  ): Promise<TutoringSessionActionResponse> {
+    return request<TutoringSessionActionResponse>(
+      `/api/tutoring/sessions/${encodeURIComponent(sessionId)}/status`,
+      {
+        method: 'POST',
+        body: JSON.stringify(payload),
+      }
+    );
+  },
+
+  // --- Phase 4.3: Adaptive Practice Engine ---
+
+  listPracticeSessions(filter?: {
+    learningPathId?: string;
+    moduleId?: string;
+    lessonId?: string;
+    competencyId?: string;
+    status?: PracticeSessionStatus;
+    limit?: number;
+  }): Promise<{ sessions: PracticeSessionPublic[] }> {
+    const params = new URLSearchParams();
+    if (filter?.learningPathId) params.set('learningPathId', filter.learningPathId);
+    if (filter?.moduleId) params.set('moduleId', filter.moduleId);
+    if (filter?.lessonId) params.set('lessonId', filter.lessonId);
+    if (filter?.competencyId) params.set('competencyId', filter.competencyId);
+    if (filter?.status) params.set('status', filter.status);
+    if (typeof filter?.limit === 'number') params.set('limit', String(filter.limit));
+    const qs = params.toString();
+    return request<{ sessions: PracticeSessionPublic[] }>(
+      `/api/practice/sessions${qs ? `?${qs}` : ''}`
+    );
+  },
+
+  startPracticeSession(
+    payload: StartPracticeSessionRequest
+  ): Promise<PracticeSessionActionResponse> {
+    return request<PracticeSessionActionResponse>('/api/practice/sessions', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    });
+  },
+
+  getPracticeSession(
+    sessionId: string
+  ): Promise<{ session: PracticeSessionPublic }> {
+    return request<{ session: PracticeSessionPublic }>(
+      `/api/practice/sessions/${encodeURIComponent(sessionId)}`
+    );
+  },
+
+  nextPracticeExercise(
+    sessionId: string,
+    payload?: NextPracticeExerciseRequest
+  ): Promise<PracticeSessionActionResponse> {
+    return request<PracticeSessionActionResponse>(
+      `/api/practice/sessions/${encodeURIComponent(sessionId)}/next`,
+      {
+        method: 'POST',
+        body: JSON.stringify(payload ?? {}),
+      }
+    );
+  },
+
+  submitPracticeAnswer(
+    sessionId: string,
+    payload: SubmitPracticeAnswerRequest
+  ): Promise<PracticeSessionActionResponse> {
+    return request<PracticeSessionActionResponse>(
+      `/api/practice/sessions/${encodeURIComponent(sessionId)}/submit`,
+      {
+        method: 'POST',
+        body: JSON.stringify(payload),
+      }
+    );
+  },
+
+  getPracticeAttemptFeedback(
+    sessionId: string,
+    attemptId: string
+  ): Promise<{
+    attempt: PracticeAttemptRecord;
+    evaluation: PracticeEvaluationResult;
+  }> {
+    return request(
+      `/api/practice/sessions/${encodeURIComponent(sessionId)}/attempts/${encodeURIComponent(attemptId)}/feedback`
+    );
+  },
+
+  requestPracticeHint(
+    sessionId: string,
+    payload?: RequestPracticeHintRequest
+  ): Promise<PracticeSessionActionResponse> {
+    return request<PracticeSessionActionResponse>(
+      `/api/practice/sessions/${encodeURIComponent(sessionId)}/hint`,
+      {
+        method: 'POST',
+        body: JSON.stringify(payload ?? {}),
+      }
+    );
+  },
+
+  updatePracticeSessionStatus(
+    sessionId: string,
+    payload: UpdatePracticeSessionStatusRequest
+  ): Promise<PracticeSessionActionResponse> {
+    return request<PracticeSessionActionResponse>(
+      `/api/practice/sessions/${encodeURIComponent(sessionId)}/status`,
+      {
+        method: 'POST',
+        body: JSON.stringify(payload),
+      }
+    );
+  },
+
   toggleLessonProgress(payload: {
     learningPathId: string;
     lessonId: string;
@@ -167,6 +424,153 @@ export const apiClient = {
   ): Promise<{ result: AssessmentResult; newGaps: KnowledgeGap[] }> {
     return request(
       `/api/assessments/${encodeURIComponent(assessmentId)}/submit`,
+      {
+        method: 'POST',
+        body: JSON.stringify(payload),
+      }
+    );
+  },
+
+  // --- Phase 4.4: Adaptive Assessment & Mastery Verification Engine ---
+
+  createAssessmentBlueprint(
+    payload: CreateAssessmentBlueprintRequest
+  ): Promise<{ blueprint: AssessmentBlueprint }> {
+    return request('/api/adaptive-assessments/blueprints', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    });
+  },
+
+  listAssessmentBlueprints(params?: {
+    learningPathId?: string;
+    moduleId?: string;
+    competencyId?: string;
+    assessmentType?: AdaptiveAssessmentType;
+    limit?: number;
+  }): Promise<{ blueprints: AssessmentBlueprint[] }> {
+    const qs = new URLSearchParams();
+    if (params?.learningPathId) qs.set('learningPathId', params.learningPathId);
+    if (params?.moduleId) qs.set('moduleId', params.moduleId);
+    if (params?.competencyId) qs.set('competencyId', params.competencyId);
+    if (params?.assessmentType) qs.set('assessmentType', params.assessmentType);
+    if (typeof params?.limit === 'number') qs.set('limit', String(params.limit));
+    const query = qs.toString();
+    return request(
+      `/api/adaptive-assessments/blueprints${query ? `?${query}` : ''}`
+    );
+  },
+
+  startAdaptiveAssessment(
+    payload: StartAdaptiveAssessmentRequest
+  ): Promise<AdaptiveAssessmentActionResponse> {
+    return request('/api/adaptive-assessments/sessions', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    });
+  },
+
+  listAdaptiveAssessmentSessions(params?: {
+    learningPathId?: string;
+    moduleId?: string;
+    competencyId?: string;
+    status?: AdaptiveAssessmentStatus;
+    assessmentType?: AdaptiveAssessmentType;
+    limit?: number;
+  }): Promise<{ sessions: AdaptiveAssessmentSessionPublic[] }> {
+    const qs = new URLSearchParams();
+    if (params?.learningPathId) qs.set('learningPathId', params.learningPathId);
+    if (params?.moduleId) qs.set('moduleId', params.moduleId);
+    if (params?.competencyId) qs.set('competencyId', params.competencyId);
+    if (params?.status) qs.set('status', params.status);
+    if (params?.assessmentType) qs.set('assessmentType', params.assessmentType);
+    if (typeof params?.limit === 'number') qs.set('limit', String(params.limit));
+    const query = qs.toString();
+    return request(
+      `/api/adaptive-assessments/sessions${query ? `?${query}` : ''}`
+    );
+  },
+
+  getAdaptiveAssessmentSession(
+    sessionId: string
+  ): Promise<{ session: AdaptiveAssessmentSessionPublic }> {
+    return request(
+      `/api/adaptive-assessments/sessions/${encodeURIComponent(sessionId)}`
+    );
+  },
+
+  getNextAdaptiveAssessmentItem(sessionId: string): Promise<{
+    item: AssessmentItemPublic;
+    index: number;
+    totalItems: number;
+    allAnswered: boolean;
+    response: AssessmentResponseRecord | null;
+  }> {
+    return request(
+      `/api/adaptive-assessments/sessions/${encodeURIComponent(sessionId)}/next-item`
+    );
+  },
+
+  saveAdaptiveAssessmentResponse(
+    sessionId: string,
+    payload: SaveAssessmentResponseRequest
+  ): Promise<AdaptiveAssessmentActionResponse> {
+    return request(
+      `/api/adaptive-assessments/sessions/${encodeURIComponent(sessionId)}/responses`,
+      {
+        method: 'POST',
+        body: JSON.stringify(payload),
+      }
+    );
+  },
+
+  submitAdaptiveAssessment(
+    sessionId: string,
+    payload?: SubmitAdaptiveAssessmentRequest
+  ): Promise<AdaptiveAssessmentActionResponse> {
+    return request(
+      `/api/adaptive-assessments/sessions/${encodeURIComponent(sessionId)}/submit`,
+      {
+        method: 'POST',
+        body: JSON.stringify(payload ?? {}),
+      }
+    );
+  },
+
+  getAdaptiveAssessmentStatus(sessionId: string): Promise<{
+    sessionId: string;
+    status: AdaptiveAssessmentStatus;
+    version: number;
+    answeredCount: number;
+    totalItems: number;
+    currentItemIndex: number;
+    startedAt: string | null;
+    expiresAt: string | null;
+    remainingSeconds: number | null;
+    isExpired: boolean;
+    hasReport: boolean;
+  }> {
+    return request(
+      `/api/adaptive-assessments/sessions/${encodeURIComponent(sessionId)}/status`
+    );
+  },
+
+  getAdaptiveAssessmentResults(sessionId: string): Promise<{
+    session: AdaptiveAssessmentSessionPublic;
+    report: AssessmentEvaluationReport;
+    itemEvaluations: AssessmentItemEvaluation[];
+  }> {
+    return request(
+      `/api/adaptive-assessments/sessions/${encodeURIComponent(sessionId)}/results`
+    );
+  },
+
+  updateAdaptiveAssessmentLifecycle(
+    sessionId: string,
+    payload: UpdateAdaptiveAssessmentLifecycleRequest
+  ): Promise<AdaptiveAssessmentActionResponse> {
+    return request(
+      `/api/adaptive-assessments/sessions/${encodeURIComponent(sessionId)}/lifecycle`,
       {
         method: 'POST',
         body: JSON.stringify(payload),

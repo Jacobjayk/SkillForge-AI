@@ -749,3 +749,129 @@ export function clampEstimatedMinutes(
   }
   return Math.max(min, Math.min(max, Math.round(rawMinutes)));
 }
+
+// ============================================================================
+// Phase 4.0A — Deterministic Proficiency Ordering & Compatibility Helpers
+// (Additive only; legacy STATUS_RANK and evaluateCompetencyTransition untouched)
+// ============================================================================
+
+import type {
+  EvidenceMaturityLevel,
+  KnowledgeNode,
+  ProficiencyLevel,
+  TransferStatus,
+} from '../../shared/types';
+
+export const PROFICIENCY_RANK: Readonly<Record<ProficiencyLevel, number>> = {
+  not_started: 0,
+  attempted: 1,
+  introduced: 2,
+  practising: 3,
+  demonstrated_with_guidance: 4,
+  demonstrated_with_assistance: 5,
+  demonstrated_independently: 6,
+  demonstrated_repeatedly: 7,
+  mastered: 8,
+};
+
+export function getProficiencyRank(level: ProficiencyLevel): number {
+  return PROFICIENCY_RANK[level];
+}
+
+export function compareProficiency(a: ProficiencyLevel, b: ProficiencyLevel): number {
+  return getProficiencyRank(a) - getProficiencyRank(b);
+}
+
+export function meetsProficiencyThreshold(
+  current: ProficiencyLevel,
+  required: ProficiencyLevel
+): boolean {
+  return getProficiencyRank(current) >= getProficiencyRank(required);
+}
+
+/**
+ * Projects Phase 4.0A orthogonal KnowledgeNode axes back onto the legacy
+ * CompetencyStatus union without altering or overloading CompetencyStatus semantics.
+ */
+export function deriveLegacyCompetencyStatus(params: {
+  proficiency: ProficiencyLevel;
+  evidenceMaturity: EvidenceMaturityLevel;
+  transferStatus: TransferStatus;
+  retentionFailureStreak: number;
+}): CompetencyStatus {
+  const rank = getProficiencyRank(params.proficiency);
+
+  if (rank <= getProficiencyRank('not_started')) return 'not_started';
+  if (rank === getProficiencyRank('attempted')) return 'attempted';
+  if (rank === getProficiencyRank('introduced')) return 'introduced';
+  if (rank === getProficiencyRank('practising')) return 'practising';
+  if (rank === getProficiencyRank('demonstrated_with_guidance')) {
+    return 'demonstrated_with_guidance';
+  }
+  if (rank === getProficiencyRank('demonstrated_with_assistance')) {
+    return 'demonstrated_with_assistance';
+  }
+
+  if (params.retentionFailureStreak >= 2) {
+    return 'practising';
+  }
+
+  if (
+    rank >= getProficiencyRank('mastered') &&
+    params.evidenceMaturity === 'repeatedly_demonstrated' &&
+    params.transferStatus === 'transfer_established' &&
+    params.retentionFailureStreak === 0
+  ) {
+    return 'mastered';
+  }
+
+  if (
+    rank >= getProficiencyRank('demonstrated_repeatedly') &&
+    params.evidenceMaturity === 'repeatedly_demonstrated' &&
+    params.retentionFailureStreak === 0
+  ) {
+    return 'demonstrated_repeatedly';
+  }
+
+  return 'demonstrated_independently';
+}
+
+export function mapCompetencyToInitialKnowledgeNode(
+  comp: Competency
+): KnowledgeNode {
+  const proficiency: ProficiencyLevel = comp.status;
+  const rank = getProficiencyRank(proficiency);
+  const evidenceMaturity: EvidenceMaturityLevel =
+    rank >= getProficiencyRank('demonstrated_repeatedly')
+      ? 'repeatedly_demonstrated'
+      : rank >= getProficiencyRank('demonstrated_independently')
+        ? 'single_demonstration'
+        : 'insufficient_evidence';
+
+  return {
+    competencyId: comp.id,
+    learningPathId: comp.learningPathId,
+    code: comp.code,
+    title: comp.title,
+    proficiency,
+    evidenceMaturity,
+    transferStatus: 'not_tested',
+    confidenceScore: comp.confidenceScore,
+    freshnessScale: comp.confidenceScore > 0 ? 1 : 0,
+    retentionFailureStreak: comp.retentionFailureStreak ?? 0,
+    distinctRichUnaidedSessions:
+      evidenceMaturity === 'repeatedly_demonstrated'
+        ? 2
+        : evidenceMaturity === 'single_demonstration'
+          ? 1
+          : 0,
+    activeMisconceptionIds: [],
+    hasVerifiedRichUnaidedPass:
+      rank >= getProficiencyRank('demonstrated_independently'),
+    appliedConfidenceCap:
+      rank >= getProficiencyRank('demonstrated_independently') ? 100 : 65,
+    lastEvaluatedAt: comp.lastEvaluatedAt,
+    legacyStatusProjection: comp.status,
+  };
+}
+

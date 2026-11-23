@@ -1,13 +1,25 @@
-import { and, desc, eq } from 'drizzle-orm';
+import { and, desc, eq, inArray, or } from 'drizzle-orm';
 import type {
+  ActiveMisconceptionSummary,
+  AdaptiveAssessmentSession,
+  AdaptiveAssessmentStatus,
+  AdaptiveAssessmentType,
   AIConversation,
   AIConversationMessage,
   Assessment,
+  AssessmentBlueprint,
+  AssessmentEvaluationReport,
+  AssessmentItemEvaluation,
+  AssessmentItemFull,
+  AssessmentResponseRecord,
   AssessmentResult,
   Bookmark,
   Competency,
   CompetencyEvidence,
   EvidenceDimension,
+  EvidenceMaturityLevel,
+  EvidenceScopeHint,
+  FreshnessStatus,
   KnowledgeGap,
   LabExecutionResult,
   LabFile,
@@ -17,11 +29,39 @@ import type {
   LearnerProgressRecord,
   LearningGoal,
   LearningPath,
+  MisconceptionLifecycleStage,
+  MisconceptionLifecycleStatus,
+  PersistedKnowledgeNode,
+  PersistedMisconceptionRecord,
+  PracticeAssistanceLevel,
+  PracticeAttemptRecord,
+  PracticeDifficulty,
+  PracticeExerciseFull,
+  PracticeMode,
+  PracticeSession,
+  PracticeSessionStatus,
+  ProficiencyLevel,
   ReferenceDocumentChunk,
   ReviewAttempt,
   ReviewFormat,
   ReviewSchedule,
+  TeachingActionType,
+  TeachingInteractionEventType,
+  TeachingInteractionLog,
+  TransferStatus,
   WorkspaceSnapshot,
+  ActiveTaskKind,
+  AdaptiveSubjectFormat,
+  HintLevel,
+  PostRemediationVerificationState,
+  TeachingStrategyId,
+  TutoringHintEntry,
+  TutoringSession,
+  TutoringSessionStatus,
+  TutoringStage,
+  TutoringTurnEntry,
+  TutoringVerificationTask,
+  TutoringWorkedSolution,
 } from '../../shared/types';
 import {
   formatVectorLiteral,
@@ -31,6 +71,23 @@ import {
   VECTOR_DIMENSIONS,
 } from '../../src/db/index.ts';
 import {
+  buildBoundedTeachingInteractionLog,
+  buildPersistedKnowledgeNodeProjection,
+  checkProjectionWriteGuard,
+  classifyAssessmentCompetencyProvenance,
+  classifyLabEvidenceProvenance,
+  classifyRetentionReviewProvenance,
+  normalizeExplicitEvidenceProvenance,
+  normalizePersistedMisconceptionRecord,
+  ProjectionUpdateError,
+  resolveCompetencyForEvidenceTarget,
+  StaleKnowledgeNodeError,
+} from '../adaptive/knowledgeProjectionService';
+import { transitionMisconceptionRecord } from '../adaptive/knowledgeModel';
+import { sanitizePracticeSessionForClient } from '../adaptive/practiceSelector';
+import { sanitizeAssessmentSessionForClient } from '../adaptive/assessmentLifecycle';
+import { findExerciseById } from '../labs/exercises';
+import {
   buildRecommendations,
   evaluateCompetencyTransition,
 } from '../../src/utils/progression';
@@ -38,8 +95,239 @@ import {
   buildInitialScheduleForCompetency,
   computeNextReviewSchedule,
 } from '../../src/utils/retention';
-import type { LearningRepository } from './repository';
+import {
+  ConcurrentSessionUpdateError,
+  normalizeBoundedAdaptiveAssessmentSession,
+  normalizeBoundedAssessmentBlueprint,
+  normalizeBoundedPracticeSession,
+  normalizeBoundedTutoringSession,
+  type LearningRepository,
+} from './repository';
 import { createSeedState } from './seedData';
+
+function parsePgTimestamp(iso?: string): Date {
+  if (!iso) return new Date();
+  const ms = Date.parse(iso);
+  return Number.isFinite(ms) ? new Date(ms) : new Date();
+}
+
+function mapPgKnowledgeNodeRow(
+  r: typeof schema.learnerKnowledgeNodes.$inferSelect
+): PersistedKnowledgeNode {
+  return {
+    id: r.id,
+    userId: r.userId,
+    competencyId: r.competencyId,
+    learningPathId: r.learningPathId,
+    subject: r.subject ?? undefined,
+    code: r.code,
+    title: r.title,
+    proficiency: r.proficiency as ProficiencyLevel,
+    evidenceMaturity: r.evidenceMaturity as EvidenceMaturityLevel,
+    transferStatus: r.transferStatus as TransferStatus,
+    confidenceScore: r.confidenceScore,
+    freshnessScale: Number(r.freshnessScale),
+    freshnessStatus: r.freshnessStatus as FreshnessStatus,
+    retentionFailureStreak: r.retentionFailureStreak,
+    distinctRichUnaidedSessions: r.distinctRichUnaidedSessions,
+    activeMisconceptionIds: r.activeMisconceptionIds ?? [],
+    activeMisconceptionSummaries:
+      (r.activeMisconceptionSummaries as ActiveMisconceptionSummary[]) ?? [],
+    hasVerifiedRichUnaidedPass: r.hasVerifiedRichUnaidedPass,
+    appliedConfidenceCap: r.appliedConfidenceCap,
+    lastEvaluatedAt: r.lastEvaluatedAt,
+    lastDemonstratedAt: r.lastDemonstratedAt,
+    legacyStatusProjection: r.legacyStatusProjection as Competency['status'],
+    projectionVersion: r.projectionVersion,
+    lastInputTimestamp: r.lastInputTimestamp,
+    projectedAt: r.projectedAt,
+    updatedAt: r.updatedAt,
+  };
+}
+
+function mapPgMisconceptionRow(
+  r: typeof schema.misconceptionRecords.$inferSelect
+): PersistedMisconceptionRecord {
+  return normalizePersistedMisconceptionRecord({
+    id: r.id,
+    userId: r.userId,
+    competencyId: r.competencyId,
+    learningPathId: r.learningPathId ?? undefined,
+    subject: r.subject ?? undefined,
+    label: r.label,
+    description: r.description,
+    severity: r.severity as PersistedMisconceptionRecord['severity'],
+    status: r.status as MisconceptionLifecycleStatus,
+    lifecycleStage: r.lifecycleStage as MisconceptionLifecycleStage,
+    occurrenceCount: r.occurrenceCount,
+    sourceEvidenceId: r.sourceEvidenceId ?? null,
+    detectedAt: r.detectedAt,
+    lastUpdatedAt: r.lastUpdatedAt,
+    resolvedAt: r.resolvedAt ?? null,
+  });
+}
+
+function mapPgTeachingInteractionRow(
+  r: typeof schema.teachingInteractionLogs.$inferSelect
+): TeachingInteractionLog {
+  return {
+    id: r.id,
+    userId: r.userId,
+    competencyId: r.competencyId,
+    learningPathId: r.learningPathId ?? undefined,
+    sessionId: r.sessionId ?? undefined,
+    eventType: r.eventType as TeachingInteractionEventType,
+    activeTaskKind: (r.activeTaskKind as ActiveTaskKind) ?? undefined,
+    postRemediationState:
+      (r.postRemediationState as PostRemediationVerificationState) ?? undefined,
+    ruleId: r.ruleId ?? undefined,
+    action: (r.action as TeachingActionType) ?? undefined,
+    misconceptionId: r.misconceptionId ?? undefined,
+    evidenceId: r.evidenceId ?? undefined,
+    reasonSummary: r.reasonSummary,
+    occurredAt: r.occurredAt,
+  };
+}
+
+function mapPgPracticeSessionRow(
+  r: typeof schema.practiceSessions.$inferSelect
+): PracticeSession {
+  return {
+    id: r.id,
+    userId: r.userId,
+    learningPathId: r.learningPathId,
+    moduleId: r.moduleId,
+    lessonId: r.lessonId,
+    competencyId: r.competencyId,
+    competencyCode: r.competencyCode,
+    competencyTitle: r.competencyTitle,
+    subject: r.subject,
+    instructionalFormat: r.instructionalFormat as AdaptiveSubjectFormat,
+    status: r.status as PracticeSessionStatus,
+    currentMode: r.currentMode as PracticeMode,
+    currentDifficulty: r.currentDifficulty as PracticeDifficulty,
+    currentAssistanceLevel: r.currentAssistanceLevel as PracticeAssistanceLevel,
+    currentHintIndex: r.currentHintIndex,
+    workedSolutionRevealedForCurrent: r.workedSolutionRevealedForCurrent,
+    currentExerciseSubmitted: r.currentExerciseSubmitted,
+    currentExercise: (r.currentExercise as PracticeExerciseFull | null) ?? null,
+    attempts: (r.attempts as PracticeAttemptRecord[]) ?? [],
+    recentFingerprints: (r.recentFingerprints as string[]) ?? [],
+    version: r.version,
+    processedRequestIds: (r.processedRequestIds as string[]) ?? [],
+    createdAt: r.createdAt,
+    updatedAt: r.updatedAt,
+    ...(r.completedAt ? { completedAt: r.completedAt } : {}),
+  };
+}
+
+function mapPgTutoringSessionRow(
+  r: typeof schema.tutoringSessions.$inferSelect
+): TutoringSession {
+  return normalizeBoundedTutoringSession({
+    id: r.id,
+    userId: r.userId,
+    learningPathId: r.learningPathId,
+    moduleId: r.moduleId,
+    lessonId: r.lessonId,
+    competencyId: r.competencyId,
+    competencyCode: r.competencyCode,
+    competencyTitle: r.competencyTitle,
+    learningObjective: r.learningObjective,
+    subject: r.subject,
+    instructionalFormat: r.instructionalFormat as AdaptiveSubjectFormat,
+    selectedStrategyId: r.selectedStrategyId as TeachingStrategyId,
+    stage: r.stage as TutoringStage,
+    status: r.status as TutoringSessionStatus,
+    currentHintLevel: r.currentHintLevel as HintLevel,
+    maxHintLevelReached: r.maxHintLevelReached as HintLevel,
+    substantialAssistanceUsed: r.substantialAssistanceUsed,
+    currentQuestion: r.currentQuestion,
+    learnerResponses: (r.learnerResponses as string[]) ?? [],
+    hintsProvided: (r.hintsProvided as TutoringHintEntry[]) ?? [],
+    misconceptionsIdentified: (r.misconceptionsIdentified as string[]) ?? [],
+    turns: (r.turns as TutoringTurnEntry[]) ?? [],
+    workedSolution: (r.workedSolution as TutoringWorkedSolution | null) ?? undefined,
+    verificationTask: (r.verificationTask as TutoringVerificationTask | null) ?? undefined,
+    attemptCount: r.attemptCount,
+    maxAttemptsBeforeWorkedSolution: r.maxAttemptsBeforeWorkedSolution,
+    verificationAttemptsCount: r.verificationAttemptsCount,
+    version: r.version,
+    processedRequestIds: (r.processedRequestIds as string[]) ?? [],
+    createdAt: r.createdAt,
+    updatedAt: r.updatedAt,
+    completedAt: r.completedAt ?? undefined,
+  });
+}
+
+function mapPgAssessmentBlueprintRow(
+  r: typeof schema.assessmentBlueprints.$inferSelect
+): AssessmentBlueprint {
+  const payload = r.blueprintPayload;
+  return normalizeBoundedAssessmentBlueprint({
+    ...payload,
+    id: r.id,
+    userId: r.userId,
+    learningPathId: r.learningPathId,
+    moduleId: r.moduleId ?? payload.moduleId,
+    competencyId: r.competencyId ?? payload.competencyId,
+    subject: r.subject,
+    instructionalFormat: r.instructionalFormat as AdaptiveSubjectFormat,
+    isProgrammingDomain: r.isProgrammingDomain,
+    assessmentType: r.assessmentType as AdaptiveAssessmentType,
+    title: r.title,
+    purpose: r.purpose,
+    scopeSummary: r.scopeSummary,
+    totalItems: r.totalItems,
+    estimatedMinutes: r.estimatedMinutes,
+    createdAt: r.createdAt,
+    validatedAt: r.validatedAt,
+  });
+}
+
+function mapPgAdaptiveAssessmentSessionRow(
+  r: typeof schema.adaptiveAssessmentSessions.$inferSelect
+): AdaptiveAssessmentSession {
+  return normalizeBoundedAdaptiveAssessmentSession({
+    id: r.id,
+    userId: r.userId,
+    blueprintId: r.blueprintId,
+    learningPathId: r.learningPathId,
+    moduleId: r.moduleId ?? undefined,
+    competencyId: r.competencyId ?? undefined,
+    subject: r.subject,
+    assessmentType: r.assessmentType as AdaptiveAssessmentType,
+    title: r.title,
+    status: r.status as AdaptiveAssessmentStatus,
+    blueprint: r.blueprint,
+    items: (r.items as AssessmentItemFull[]) ?? [],
+    responses: (r.responses as Record<string, AssessmentResponseRecord>) ?? {},
+    currentItemIndex: r.currentItemIndex,
+    hintsUsedByItem: (r.hintsUsedByItem as Record<string, number>) ?? {},
+    selfReportedAssisted: r.selfReportedAssisted,
+    itemEvaluations:
+      (r.itemEvaluations as AssessmentItemEvaluation[] | null) ?? undefined,
+    report: (r.report as AssessmentEvaluationReport | null) ?? undefined,
+    evidenceIdsRecorded: (r.evidenceIdsRecorded as string[]) ?? [],
+    version: r.version,
+    processedRequestIds: (r.processedRequestIds as string[]) ?? [],
+    createdAt: r.createdAt,
+    startedAt: r.startedAt ?? undefined,
+    expiresAt: r.expiresAt ?? undefined,
+    submittedAt: r.submittedAt ?? undefined,
+    completedAt: r.completedAt ?? undefined,
+    updatedAt: r.updatedAt,
+  });
+}
+
+export type PgDbExecutor = Pick<
+  ReturnType<typeof getPgDb>,
+  'select' | 'insert' | 'update' | 'delete'
+>;
+
+export type PgDbClient = PgDbExecutor & {
+  transaction<T>(fn: (tx: PgDbExecutor) => Promise<T>): Promise<T>;
+};
 
 /**
  * PostgreSQL + Drizzle ORM Repository implementation with transaction support,
@@ -47,10 +335,17 @@ import { createSeedState } from './seedData';
  * pgvector-ready reference chunk storage & retrieval.
  */
 export class PostgresLearningRepository implements LearningRepository {
-  constructor(private readonly userId: string) {}
+  constructor(
+    private readonly userId: string,
+    private readonly dbOverride?: PgDbClient
+  ) {}
+
+  private dbClient(): PgDbClient {
+    return this.dbOverride ?? getPgDb();
+  }
 
   private async ensureSeededForUser(): Promise<void> {
-    const db = getPgDb();
+    const db = this.dbClient();
     const existingUsers = await db
       .select()
       .from(schema.users)
@@ -164,7 +459,7 @@ export class PostgresLearningRepository implements LearningRepository {
 
   async getSnapshot(): Promise<WorkspaceSnapshot> {
     await this.ensureSeededForUser();
-    const db = getPgDb();
+    const db = this.dbClient();
 
     const [
       userRows,
@@ -181,6 +476,13 @@ export class PostgresLearningRepository implements LearningRepository {
       schedRows,
       attemptRows,
       labRows,
+      nodeRows,
+      misconceptionRows,
+      interactionRows,
+      tutoringSessionRows,
+      practiceSessionRows,
+      assessmentBlueprintRows,
+      adaptiveAssessmentSessionRows,
     ] = await Promise.all([
       db.select().from(schema.users).where(eq(schema.users.id, this.userId)),
       db
@@ -237,6 +539,44 @@ export class PostgresLearningRepository implements LearningRepository {
         .select()
         .from(schema.labSubmissions)
         .where(eq(schema.labSubmissions.userId, this.userId)),
+      db
+        .select()
+        .from(schema.learnerKnowledgeNodes)
+        .where(eq(schema.learnerKnowledgeNodes.userId, this.userId)),
+      db
+        .select()
+        .from(schema.misconceptionRecords)
+        .where(eq(schema.misconceptionRecords.userId, this.userId)),
+      db
+        .select()
+        .from(schema.teachingInteractionLogs)
+        .where(eq(schema.teachingInteractionLogs.userId, this.userId))
+        .orderBy(desc(schema.teachingInteractionLogs.occurredAt))
+        .limit(100),
+      db
+        .select()
+        .from(schema.tutoringSessions)
+        .where(eq(schema.tutoringSessions.userId, this.userId))
+        .orderBy(desc(schema.tutoringSessions.updatedAt))
+        .limit(30),
+      db
+        .select()
+        .from(schema.practiceSessions)
+        .where(eq(schema.practiceSessions.userId, this.userId))
+        .orderBy(desc(schema.practiceSessions.updatedAt))
+        .limit(30),
+      db
+        .select()
+        .from(schema.assessmentBlueprints)
+        .where(eq(schema.assessmentBlueprints.userId, this.userId))
+        .orderBy(desc(schema.assessmentBlueprints.createdAt))
+        .limit(30),
+      db
+        .select()
+        .from(schema.adaptiveAssessmentSessions)
+        .where(eq(schema.adaptiveAssessmentSessions.userId, this.userId))
+        .orderBy(desc(schema.adaptiveAssessmentSessions.updatedAt))
+        .limit(30),
     ]);
 
     const userRow = userRows[0];
@@ -295,6 +635,8 @@ export class PostgresLearningRepository implements LearningRepository {
       passed: e.passed ?? undefined,
       resultingStatus: (e.resultingStatus as Competency['status']) ?? undefined,
       decisionReason: e.decisionReason ?? undefined,
+      evidenceScope: (e.evidenceScope as EvidenceScopeHint) ?? undefined,
+      sessionId: e.sessionId ?? undefined,
       createdAt: e.createdAt.toISOString(),
     }));
 
@@ -478,6 +820,19 @@ export class PostgresLearningRepository implements LearningRepository {
       reviewSchedules,
       reviewAttempts,
       labSubmissions,
+      knowledgeNodes: nodeRows.map(mapPgKnowledgeNodeRow),
+      misconceptions: misconceptionRows.map(mapPgMisconceptionRow),
+      teachingInteractions: interactionRows.map(mapPgTeachingInteractionRow),
+      tutoringSessions: tutoringSessionRows.map(mapPgTutoringSessionRow),
+      practiceSessions: practiceSessionRows
+        .map(mapPgPracticeSessionRow)
+        .map(sanitizePracticeSessionForClient),
+      assessmentBlueprints: assessmentBlueprintRows.map(
+        mapPgAssessmentBlueprintRow
+      ),
+      adaptiveAssessmentSessions: adaptiveAssessmentSessionRows
+        .map(mapPgAdaptiveAssessmentSessionRow)
+        .map(sanitizeAssessmentSessionForClient),
       recommendations,
       storageNotice: {
         engine: 'PostgreSQL + Drizzle ORM',
@@ -488,7 +843,7 @@ export class PostgresLearningRepository implements LearningRepository {
   }
 
   async updateProfile(patch: Partial<LearnerProfile>): Promise<LearnerProfile> {
-    const db = getPgDb();
+    const db = this.dbClient();
     const now = new Date();
     const [updated] = await db
       .update(schema.learnerProfiles)
@@ -523,7 +878,7 @@ export class PostgresLearningRepository implements LearningRepository {
   }
 
   async createGoal(goal: LearningGoal): Promise<LearningGoal> {
-    const db = getPgDb();
+    const db = this.dbClient();
     await db.insert(schema.learningGoals).values({
       id: goal.id,
       userId: this.userId,
@@ -542,7 +897,7 @@ export class PostgresLearningRepository implements LearningRepository {
     competencies: Competency[],
     assessments: Assessment[]
   ): Promise<LearningPath> {
-    const db = getPgDb();
+    const db = this.dbClient();
     await db.transaction(async (tx) => {
       await tx.insert(schema.learningPaths).values({
         id: learningPath.id,
@@ -606,7 +961,7 @@ export class PostgresLearningRepository implements LearningRepository {
     pathId: string,
     updater: (existing: LearningPath) => LearningPath
   ): Promise<LearningPath> {
-    const db = getPgDb();
+    const db = this.dbClient();
     return db.transaction(async (tx) => {
       const [row] = await tx
         .select()
@@ -665,15 +1020,100 @@ export class PostgresLearningRepository implements LearningRepository {
   }
 
   async deleteLearningPath(pathId: string): Promise<void> {
-    const db = getPgDb();
-    await db
-      .delete(schema.learningPaths)
-      .where(
-        and(
-          eq(schema.learningPaths.id, pathId),
-          eq(schema.learningPaths.userId, this.userId)
-        )
-      );
+    const db = this.dbClient();
+    await db.transaction(async (tx) => {
+      const compRows = await tx
+        .select({ id: schema.competencies.id })
+        .from(schema.competencies)
+        .where(
+          and(
+            eq(schema.competencies.learningPathId, pathId),
+            eq(schema.competencies.userId, this.userId)
+          )
+        );
+      const removedCompIds = compRows.map((c) => c.id);
+
+      await tx
+        .delete(schema.assessmentResults)
+        .where(
+          and(
+            eq(schema.assessmentResults.learningPathId, pathId),
+            eq(schema.assessmentResults.userId, this.userId)
+          )
+        );
+      await tx
+        .delete(schema.knowledgeGaps)
+        .where(
+          and(
+            eq(schema.knowledgeGaps.learningPathId, pathId),
+            eq(schema.knowledgeGaps.userId, this.userId)
+          )
+        );
+      await tx
+        .delete(schema.bookmarks)
+        .where(
+          and(
+            eq(schema.bookmarks.learningPathId, pathId),
+            eq(schema.bookmarks.userId, this.userId)
+          )
+        );
+      await tx
+        .delete(schema.aiConversations)
+        .where(
+          and(
+            eq(schema.aiConversations.learningPathId, pathId),
+            eq(schema.aiConversations.userId, this.userId)
+          )
+        );
+      await tx
+        .delete(schema.reviewAttempts)
+        .where(
+          and(
+            eq(schema.reviewAttempts.learningPathId, pathId),
+            eq(schema.reviewAttempts.userId, this.userId)
+          )
+        );
+      await tx
+        .delete(schema.teachingInteractionLogs)
+        .where(
+          and(
+            eq(schema.teachingInteractionLogs.userId, this.userId),
+            removedCompIds.length > 0
+              ? or(
+                  eq(schema.teachingInteractionLogs.learningPathId, pathId),
+                  inArray(
+                    schema.teachingInteractionLogs.competencyId,
+                    removedCompIds
+                  )
+                )
+              : eq(schema.teachingInteractionLogs.learningPathId, pathId)
+          )
+        );
+      await tx
+        .delete(schema.tutoringSessions)
+        .where(
+          and(
+            eq(schema.tutoringSessions.learningPathId, pathId),
+            eq(schema.tutoringSessions.userId, this.userId)
+          )
+        );
+      await tx
+        .delete(schema.practiceSessions)
+        .where(
+          and(
+            eq(schema.practiceSessions.learningPathId, pathId),
+            eq(schema.practiceSessions.userId, this.userId)
+          )
+        );
+      await tx
+        .delete(schema.learningPaths)
+        .where(
+          and(
+            eq(schema.learningPaths.id, pathId),
+            eq(schema.learningPaths.userId, this.userId)
+          )
+        );
+    });
   }
 
   async saveGeneratedLesson(
@@ -706,7 +1146,7 @@ export class PostgresLearningRepository implements LearningRepository {
     completed: boolean,
     timeSpentMinutes = 25
   ): Promise<LearnerProgressRecord> {
-    const db = getPgDb();
+    const db = this.dbClient();
     const now = new Date().toISOString();
     const record: LearnerProgressRecord = {
       id: `prog-${this.userId}-${lessonId}`,
@@ -812,7 +1252,7 @@ export class PostgresLearningRepository implements LearningRepository {
     lessonTitle: string;
     note?: string;
   }): Promise<{ bookmarked: boolean; bookmarks: Bookmark[] }> {
-    const db = getPgDb();
+    const db = this.dbClient();
     const existing = await db
       .select()
       .from(schema.bookmarks)
@@ -858,7 +1298,7 @@ export class PostgresLearningRepository implements LearningRepository {
   }
 
   async saveAssessment(assessment: Assessment): Promise<Assessment> {
-    const db = getPgDb();
+    const db = this.dbClient();
     await db
       .insert(schema.assessments)
       .values({
@@ -883,9 +1323,13 @@ export class PostgresLearningRepository implements LearningRepository {
 
   async recordAssessmentResult(
     result: AssessmentResult,
-    newGaps: KnowledgeGap[]
+    newGaps: KnowledgeGap[],
+    options?: { sessionId?: string }
   ): Promise<AssessmentResult> {
-    const db = getPgDb();
+    const db = this.dbClient();
+    const now = result.evaluatedAt || new Date().toISOString();
+    let updatedAnyComp = false;
+
     await db.transaction(async (tx) => {
       await tx.insert(schema.assessmentResults).values({
         id: result.id,
@@ -906,6 +1350,212 @@ export class PostgresLearningRepository implements LearningRepository {
         evaluatedAt: result.evaluatedAt,
       });
 
+      const [assessRow] = await tx
+        .select()
+        .from(schema.assessments)
+        .where(
+          and(
+            eq(schema.assessments.id, result.assessmentId),
+            eq(schema.assessments.userId, this.userId)
+          )
+        )
+        .limit(1);
+
+      const verifiedHighCompIds = new Set<string>();
+      const assessedTopics = new Set<string>();
+
+      if (assessRow) {
+        const assessment: Assessment = {
+          id: assessRow.id,
+          learningPathId: assessRow.learningPathId,
+          moduleId: assessRow.moduleId,
+          title: assessRow.title,
+          learningObjectives: assessRow.learningObjectives,
+          passThresholdPercent: assessRow.passThresholdPercent,
+          questions: assessRow.questions as Assessment['questions'],
+          createdAt: assessRow.createdAt.toISOString(),
+        };
+
+        for (const q of assessment.questions) {
+          for (const crit of q.expectedCriteria) {
+            assessedTopics.add(crit.toLowerCase());
+          }
+        }
+
+        const compTotals = new Map<string, { earned: number; max: number }>();
+        for (const q of assessment.questions) {
+          const ev = result.questionEvaluations.find(
+            (e) => e.questionId === q.id
+          );
+          if (!ev) continue;
+          const prev = compTotals.get(q.competencyId) ?? { earned: 0, max: 0 };
+          compTotals.set(q.competencyId, {
+            earned: prev.earned + ev.earnedPoints,
+            max: prev.max + ev.maxPoints,
+          });
+        }
+
+        const compIds = [...compTotals.keys()];
+        const compRows =
+          compIds.length > 0
+            ? await tx
+                .select()
+                .from(schema.competencies)
+                .where(
+                  and(
+                    eq(schema.competencies.userId, this.userId),
+                    inArray(schema.competencies.id, compIds)
+                  )
+                )
+            : [];
+
+        for (const [compId, totals] of compTotals.entries()) {
+          const compRow = compRows.find((c) => c.id === compId);
+          if (!compRow) continue;
+          const comp: Competency = {
+            id: compRow.id,
+            learningPathId: compRow.learningPathId,
+            code: compRow.code,
+            title: compRow.title,
+            description: compRow.description,
+            status: compRow.status as Competency['status'],
+            confidenceScore: compRow.confidenceScore,
+            lastEvaluatedAt: compRow.lastEvaluatedAt,
+            dimensionScores:
+              (compRow.dimensionScores as Competency['dimensionScores']) ??
+              undefined,
+            independentDemonstrationsCount:
+              compRow.independentDemonstrationsCount,
+            retentionFailureStreak: compRow.retentionFailureStreak,
+          };
+
+          const pct =
+            totals.max > 0 ? Math.round((totals.earned / totals.max) * 100) : 0;
+          const compProvenance = classifyAssessmentCompetencyProvenance({
+            assessment,
+            result,
+            competencyId: compId,
+          });
+
+          if (pct >= 80 && result.passed && !result.assisted) {
+            verifiedHighCompIds.add(compId);
+          }
+
+          const decision = evaluateCompetencyTransition(comp, {
+            sourceType: 'assessment',
+            score: pct,
+            assisted: result.assisted,
+            passed: result.passed,
+            evidenceScope: compProvenance.evidenceScope,
+            dimensions: {
+              conceptual_understanding: result.conceptualUnderstandingScore,
+              practical_implementation: result.practicalImplementationScore,
+              explanation_reasoning: result.explanationClarityScore,
+            },
+          });
+
+          comp.status = decision.newStatus;
+          comp.confidenceScore = decision.confidenceScore;
+          comp.dimensionScores = decision.dimensionScores;
+          comp.independentDemonstrationsCount =
+            decision.independentDemonstrationsCount;
+          comp.retentionFailureStreak = decision.retentionFailureStreak;
+          comp.lastTransitionReason = decision.decisionReason;
+          comp.lastEvaluatedAt = now;
+          updatedAnyComp = true;
+
+          await tx
+            .update(schema.competencies)
+            .set({
+              status: comp.status,
+              confidenceScore: comp.confidenceScore,
+              dimensionScores: comp.dimensionScores,
+              independentDemonstrationsCount:
+                comp.independentDemonstrationsCount ?? 0,
+              retentionFailureStreak: comp.retentionFailureStreak ?? 0,
+              lastTransitionReason: comp.lastTransitionReason,
+              lastEvaluatedAt: now,
+            })
+            .where(eq(schema.competencies.id, comp.id));
+
+          const ev: CompetencyEvidence = {
+            id: `ev-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+            userId: this.userId,
+            competencyId: compId,
+            sourceType: 'assessment',
+            sourceId: result.id,
+            verificationType: compProvenance.verificationType,
+            assisted: result.assisted,
+            summary: `[${comp.code}] ${comp.title} — Assessment "${assessment.title}" scored ${pct}% (${result.passed ? 'Passed' : 'Needs remediation'}).`,
+            score: pct,
+            dimension: compProvenance.dimension,
+            passed: result.passed,
+            resultingStatus: decision.newStatus,
+            decisionReason: decision.decisionReason,
+            evidenceScope: compProvenance.evidenceScope,
+            ...(options?.sessionId ? { sessionId: options.sessionId } : {}),
+            createdAt: now,
+          };
+
+          await tx.insert(schema.competencyEvidence).values({
+            id: ev.id,
+            userId: this.userId,
+            competencyId: compId,
+            sourceType: ev.sourceType,
+            sourceId: ev.sourceId,
+            verificationType: ev.verificationType,
+            assisted: ev.assisted,
+            summary: ev.summary,
+            score: ev.score,
+            dimension: ev.dimension ?? null,
+            passed: ev.passed ?? null,
+            resultingStatus: ev.resultingStatus ?? null,
+            decisionReason: ev.decisionReason ?? null,
+            evidenceScope: ev.evidenceScope ?? null,
+            sessionId: ev.sessionId ?? null,
+            createdAt: parsePgTimestamp(now),
+          });
+
+          await this.recomputeKnowledgeNodeInTx(tx, comp, { nowIso: now });
+
+          const log = buildBoundedTeachingInteractionLog({
+            userId: this.userId,
+            competencyId: compId,
+            learningPathId: comp.learningPathId,
+            sessionId: options?.sessionId,
+            eventType: 'evidence_recorded',
+            evidenceId: ev.id,
+            reasonSummary: ev.summary,
+            occurredAt: now,
+          });
+          await this.insertTeachingInteractionInTx(tx, log);
+        }
+      }
+
+      if (result.passed && result.scorePercent >= 80 && !result.assisted) {
+        const gapRows = await tx
+          .select()
+          .from(schema.knowledgeGaps)
+          .where(
+            and(
+              eq(schema.knowledgeGaps.userId, this.userId),
+              eq(schema.knowledgeGaps.learningPathId, result.learningPathId),
+              eq(schema.knowledgeGaps.resolved, false)
+            )
+          );
+        for (const gap of gapRows) {
+          const shouldResolve =
+            (gap.competencyId && verifiedHighCompIds.has(gap.competencyId)) ||
+            (!gap.competencyId && assessedTopics.has(gap.topic.toLowerCase()));
+          if (shouldResolve) {
+            await tx
+              .update(schema.knowledgeGaps)
+              .set({ resolved: true })
+              .where(eq(schema.knowledgeGaps.id, gap.id));
+          }
+        }
+      }
+
       for (const gap of newGaps) {
         await tx.insert(schema.knowledgeGaps).values({
           id: gap.id,
@@ -920,7 +1570,12 @@ export class PostgresLearningRepository implements LearningRepository {
           createdAt: gap.createdAt,
         });
       }
+
+      if (updatedAnyComp) {
+        await this.ensureReviewSchedulesInTx(tx);
+      }
     });
+
     return { ...result, userId: this.userId };
   }
 
@@ -928,7 +1583,7 @@ export class PostgresLearningRepository implements LearningRepository {
     gapId: string,
     resolved: boolean
   ): Promise<KnowledgeGap[]> {
-    const db = getPgDb();
+    const db = this.dbClient();
     await db
       .update(schema.knowledgeGaps)
       .set({ resolved })
@@ -957,7 +1612,7 @@ export class PostgresLearningRepository implements LearningRepository {
   }
 
   async addKnowledgeGap(gap: KnowledgeGap): Promise<KnowledgeGap> {
-    const db = getPgDb();
+    const db = this.dbClient();
     await db.insert(schema.knowledgeGaps).values({
       id: gap.id,
       userId: this.userId,
@@ -984,7 +1639,7 @@ export class PostgresLearningRepository implements LearningRepository {
     },
     messages: Omit<AIConversationMessage, 'conversationId'>[]
   ): Promise<AIConversation> {
-    const db = getPgDb();
+    const db = this.dbClient();
     const now = new Date().toISOString();
     const convId = conversationMeta.id ?? `conv-${Date.now()}`;
     const existing = conversationMeta.id
@@ -1045,18 +1700,17 @@ export class PostgresLearningRepository implements LearningRepository {
     };
   }
 
-  async ensureReviewSchedules(): Promise<ReviewSchedule[]> {
-    const db = getPgDb();
-    const [comps, existing] = await Promise.all([
-      db
-        .select()
-        .from(schema.competencies)
-        .where(eq(schema.competencies.userId, this.userId)),
-      db
-        .select()
-        .from(schema.reviewSchedules)
-        .where(eq(schema.reviewSchedules.userId, this.userId)),
-    ]);
+  private async ensureReviewSchedulesInTx(
+    db: PgDbExecutor
+  ): Promise<ReviewSchedule[]> {
+    const comps = await db
+      .select()
+      .from(schema.competencies)
+      .where(eq(schema.competencies.userId, this.userId));
+    const existing = await db
+      .select()
+      .from(schema.reviewSchedules)
+      .where(eq(schema.reviewSchedules.userId, this.userId));
 
     const existingSet = new Set(existing.map((s) => s.competencyId));
     for (const c of comps) {
@@ -1098,6 +1752,10 @@ export class PostgresLearningRepository implements LearningRepository {
     }));
   }
 
+  async ensureReviewSchedules(): Promise<ReviewSchedule[]> {
+    return this.ensureReviewSchedulesInTx(this.dbClient());
+  }
+
   async recordRetentionReview(input: {
     scheduleId: string;
     format: ReviewFormat;
@@ -1110,8 +1768,11 @@ export class PostgresLearningRepository implements LearningRepository {
     criteriaMet: string[];
     criteriaMissed: string[];
     dimensions: Partial<Record<EvidenceDimension, number>>;
+    evidenceScope?: EvidenceScopeHint;
+    verificationType?: CompetencyEvidence['verificationType'];
+    sessionId?: string;
   }) {
-    const db = getPgDb();
+    const db = this.dbClient();
     return db.transaction(async (tx) => {
       const [schedRow] = await tx
         .select()
@@ -1177,12 +1838,19 @@ export class PostgresLearningRepository implements LearningRepository {
       };
 
       const now = new Date().toISOString();
+      const provenance = classifyRetentionReviewProvenance({
+        format: input.format,
+        assisted: input.assisted,
+        evidenceScope: input.evidenceScope,
+        verificationType: input.verificationType,
+      });
+
       const decision = evaluateCompetencyTransition(competency, {
         sourceType: 'retention_review',
         score: input.scorePercent,
         assisted: input.assisted,
         passed: input.passed,
-        evidenceScope: 'mixed_or_practical',
+        evidenceScope: provenance.evidenceScope,
         dimensions: {
           knowledge_retention: input.scorePercent,
           ...input.dimensions,
@@ -1237,7 +1905,7 @@ export class PostgresLearningRepository implements LearningRepository {
         .where(eq(schema.reviewSchedules.id, schedule.id));
 
       const attempt: ReviewAttempt = {
-        id: `revatt-${Date.now()}`,
+        id: `revatt-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
         scheduleId: schedule.id,
         userId: this.userId,
         competencyId: competency.id,
@@ -1261,12 +1929,12 @@ export class PostgresLearningRepository implements LearningRepository {
       await tx.insert(schema.reviewAttempts).values(attempt);
 
       const evidence: CompetencyEvidence = {
-        id: `ev-rev-${Date.now()}`,
+        id: `ev-rev-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
         userId: this.userId,
         competencyId: competency.id,
         sourceType: 'retention_review',
         sourceId: attempt.id,
-        verificationType: 'ai_rubric',
+        verificationType: provenance.verificationType,
         assisted: input.assisted,
         summary: `[${competency.code}] Spaced repetition scored ${input.scorePercent}%`,
         score: input.scorePercent,
@@ -1274,6 +1942,8 @@ export class PostgresLearningRepository implements LearningRepository {
         passed: input.passed,
         resultingStatus: decision.newStatus,
         decisionReason: decision.decisionReason,
+        evidenceScope: provenance.evidenceScope,
+        ...(input.sessionId ? { sessionId: input.sessionId } : {}),
         createdAt: now,
       };
       await tx.insert(schema.competencyEvidence).values({
@@ -1290,6 +1960,9 @@ export class PostgresLearningRepository implements LearningRepository {
         passed: evidence.passed ?? null,
         resultingStatus: evidence.resultingStatus ?? null,
         decisionReason: evidence.decisionReason ?? null,
+        evidenceScope: evidence.evidenceScope ?? null,
+        sessionId: evidence.sessionId ?? null,
+        createdAt: parsePgTimestamp(now),
       });
 
       let gapCreated: KnowledgeGap | undefined;
@@ -1324,7 +1997,33 @@ export class PostgresLearningRepository implements LearningRepository {
         });
       }
 
-      return { schedule: nextSchedule, attempt, competency, evidence, gapCreated };
+      const knowledgeNode = await this.recomputeKnowledgeNodeInTx(
+        tx,
+        competency,
+        { nowIso: now }
+      );
+      await this.insertTeachingInteractionInTx(
+        tx,
+        buildBoundedTeachingInteractionLog({
+          userId: this.userId,
+          competencyId: competency.id,
+          learningPathId: competency.learningPathId,
+          sessionId: input.sessionId,
+          eventType: 'evidence_recorded',
+          evidenceId: evidence.id,
+          reasonSummary: evidence.summary,
+          occurredAt: now,
+        })
+      );
+
+      return {
+        schedule: nextSchedule,
+        attempt,
+        competency,
+        evidence,
+        gapCreated,
+        knowledgeNode,
+      };
     });
   }
 
@@ -1337,8 +2036,9 @@ export class PostgresLearningRepository implements LearningRepository {
     files: LabFile[];
     executionResult: LabExecutionResult;
     aiAdvisoryReview?: string;
+    sessionId?: string;
   }) {
-    const db = getPgDb();
+    const db = this.dbClient();
     const now = input.executionResult.executedAt || new Date().toISOString();
     const submission: LabSubmission = {
       id: input.executionResult.submissionId,
@@ -1356,13 +2056,17 @@ export class PostgresLearningRepository implements LearningRepository {
 
     let evidence: CompetencyEvidence | undefined;
     let updatedComp: Competency | undefined;
+    let knowledgeNode: PersistedKnowledgeNode | undefined;
 
     await db.transaction(async (tx) => {
-      if (
-        input.competencyId &&
-        input.executionResult.status !== 'unavailable_runtime' &&
-        input.executionResult.totalTests > 0
-      ) {
+      const labProv = classifyLabEvidenceProvenance({
+        exerciseId: input.exerciseId,
+        isCuratedExercise: Boolean(findExerciseById(input.exerciseId)),
+        competencyId: input.competencyId,
+        executionResult: input.executionResult,
+      });
+
+      if (input.competencyId && labProv.shouldRecordEvidence) {
         const [compRow] = await tx
           .select()
           .from(schema.competencies)
@@ -1395,55 +2099,69 @@ export class PostgresLearningRepository implements LearningRepository {
               input.executionResult.totalTests) *
               100
           );
-          const decision = evaluateCompetencyTransition(targetComp, {
-            sourceType: 'practical_lab',
-            score: testScore,
-            assisted: false,
-            passed: input.executionResult.passed,
-            evidenceScope: 'mixed_or_practical',
-            dimensions: {
-              practical_implementation: testScore,
-              independent_problem_solving: testScore,
-            },
-          });
-          targetComp.status = decision.newStatus;
-          targetComp.confidenceScore = decision.confidenceScore;
-          targetComp.dimensionScores = decision.dimensionScores;
-          targetComp.independentDemonstrationsCount =
-            decision.independentDemonstrationsCount;
-          targetComp.retentionFailureStreak = decision.retentionFailureStreak;
-          targetComp.lastTransitionReason = decision.decisionReason;
-          targetComp.lastEvaluatedAt = now;
-          updatedComp = targetComp;
 
-          await tx
-            .update(schema.competencies)
-            .set({
-              status: targetComp.status,
-              confidenceScore: targetComp.confidenceScore,
-              dimensionScores: targetComp.dimensionScores,
-              independentDemonstrationsCount:
-                targetComp.independentDemonstrationsCount ?? 0,
-              retentionFailureStreak: targetComp.retentionFailureStreak ?? 0,
-              lastTransitionReason: targetComp.lastTransitionReason,
-              lastEvaluatedAt: now,
-            })
-            .where(eq(schema.competencies.id, targetComp.id));
+          let resultingStatus = targetComp.status;
+          let decisionReason =
+            'Custom/uncurated lab smoke run recorded as self_check only; no mastery promotion.';
+
+          if (labProv.allowLegacyCompetencyPromotion) {
+            const decision = evaluateCompetencyTransition(targetComp, {
+              sourceType: 'practical_lab',
+              score: testScore,
+              assisted: false,
+              passed: input.executionResult.passed,
+              evidenceScope: labProv.evidenceScope,
+              dimensions: {
+                practical_implementation: testScore,
+                independent_problem_solving: testScore,
+              },
+            });
+            targetComp.status = decision.newStatus;
+            targetComp.confidenceScore = decision.confidenceScore;
+            targetComp.dimensionScores = decision.dimensionScores;
+            targetComp.independentDemonstrationsCount =
+              decision.independentDemonstrationsCount;
+            targetComp.retentionFailureStreak = decision.retentionFailureStreak;
+            targetComp.lastTransitionReason = decision.decisionReason;
+            targetComp.lastEvaluatedAt = now;
+            resultingStatus = decision.newStatus;
+            decisionReason = decision.decisionReason;
+
+            await tx
+              .update(schema.competencies)
+              .set({
+                status: targetComp.status,
+                confidenceScore: targetComp.confidenceScore,
+                dimensionScores: targetComp.dimensionScores,
+                independentDemonstrationsCount:
+                  targetComp.independentDemonstrationsCount ?? 0,
+                retentionFailureStreak: targetComp.retentionFailureStreak ?? 0,
+                lastTransitionReason: targetComp.lastTransitionReason,
+                lastEvaluatedAt: now,
+              })
+              .where(eq(schema.competencies.id, targetComp.id));
+          }
+
+          updatedComp = targetComp;
 
           evidence = {
             id: `ev-lab-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
             userId: this.userId,
             competencyId: targetComp.id,
-            sourceType: 'practical_lab',
+            sourceType: labProv.sourceType,
             sourceId: submission.id,
-            verificationType: 'sandbox_execution',
+            verificationType: labProv.verificationType,
             assisted: false,
-            summary: `[${targetComp.code}] Practical lab "${input.exerciseTitle}" (${input.language}): ${input.executionResult.passedTests}/${input.executionResult.totalTests} tests passed (${input.executionResult.status}).`,
+            summary: `[${targetComp.code}] ${labProv.sourceType === 'practical_lab' ? 'Practical lab' : 'Custom lab self-check'} "${input.exerciseTitle}" (${input.language}): ${input.executionResult.passedTests}/${input.executionResult.totalTests} tests passed (${input.executionResult.status}).`,
             score: testScore,
-            dimension: 'practical_implementation',
-            passed: input.executionResult.passed,
-            resultingStatus: decision.newStatus,
-            decisionReason: decision.decisionReason,
+            dimension: labProv.dimension,
+            passed: labProv.allowLegacyCompetencyPromotion
+              ? input.executionResult.passed
+              : false,
+            resultingStatus,
+            decisionReason,
+            evidenceScope: labProv.evidenceScope,
+            ...(input.sessionId ? { sessionId: input.sessionId } : {}),
             createdAt: now,
           };
           submission.competencyEvidenceId = evidence.id;
@@ -1462,7 +2180,29 @@ export class PostgresLearningRepository implements LearningRepository {
             passed: evidence.passed ?? null,
             resultingStatus: evidence.resultingStatus ?? null,
             decisionReason: evidence.decisionReason ?? null,
+            evidenceScope: evidence.evidenceScope ?? null,
+            sessionId: evidence.sessionId ?? null,
+            createdAt: parsePgTimestamp(now),
           });
+
+          knowledgeNode = await this.recomputeKnowledgeNodeInTx(
+            tx,
+            targetComp,
+            { nowIso: now }
+          );
+          await this.insertTeachingInteractionInTx(
+            tx,
+            buildBoundedTeachingInteractionLog({
+              userId: this.userId,
+              competencyId: targetComp.id,
+              learningPathId: targetComp.learningPathId,
+              sessionId: input.sessionId,
+              eventType: 'evidence_recorded',
+              evidenceId: evidence.id,
+              reasonSummary: evidence.summary,
+              occurredAt: now,
+            })
+          );
         }
       }
 
@@ -1499,17 +2239,17 @@ export class PostgresLearningRepository implements LearningRepository {
         sandboxIsolation: input.executionResult.sandboxIsolation,
         executedAt: now,
       });
+
+      if (updatedComp) {
+        await this.ensureReviewSchedulesInTx(tx);
+      }
     });
 
-    if (updatedComp) {
-      await this.ensureReviewSchedules();
-    }
-
-    return { submission, evidence, competency: updatedComp };
+    return { submission, evidence, competency: updatedComp, knowledgeNode };
   }
 
   async attachLabAdvisoryReview(submissionId: string, reviewText: string) {
-    const db = getPgDb();
+    const db = this.dbClient();
     const [updated] = await db
       .update(schema.labSubmissions)
       .set({ aiAdvisoryReview: reviewText })
@@ -1539,7 +2279,7 @@ export class PostgresLearningRepository implements LearningRepository {
   async upsertReferenceChunks(
     chunks: ReferenceDocumentChunk[]
   ): Promise<ReferenceDocumentChunk[]> {
-    const db = getPgDb();
+    const db = this.dbClient();
     for (const ch of chunks) {
       const validVector =
         Array.isArray(ch.embeddingVector) &&
@@ -1646,8 +2386,1386 @@ export class PostgresLearningRepository implements LearningRepository {
     return res.chunks;
   }
 
+  private async upsertKnowledgeNodeInTx(
+    tx: PgDbExecutor,
+    node: PersistedKnowledgeNode,
+    options?: { expectedVersion?: number }
+  ): Promise<PersistedKnowledgeNode> {
+    const [existingRow] = await tx
+      .select()
+      .from(schema.learnerKnowledgeNodes)
+      .where(
+        and(
+          eq(schema.learnerKnowledgeNodes.userId, this.userId),
+          eq(schema.learnerKnowledgeNodes.competencyId, node.competencyId)
+        )
+      )
+      .limit(1);
+
+    const existing = existingRow ? mapPgKnowledgeNodeRow(existingRow) : null;
+    const guard = checkProjectionWriteGuard(
+      existing,
+      node,
+      options?.expectedVersion
+    );
+    if (!guard.allowed) {
+      throw new StaleKnowledgeNodeError(guard.reason);
+    }
+
+    const nextVersion =
+      existing && node.projectionVersion <= existing.projectionVersion
+        ? existing.projectionVersion + 1
+        : node.projectionVersion;
+    const saved: PersistedKnowledgeNode = {
+      ...node,
+      userId: this.userId,
+      projectionVersion: nextVersion,
+    };
+
+    await tx
+      .insert(schema.learnerKnowledgeNodes)
+      .values({
+        id: existing?.id ?? saved.id,
+        userId: this.userId,
+        competencyId: saved.competencyId,
+        learningPathId: saved.learningPathId,
+        subject: saved.subject ?? null,
+        code: saved.code,
+        title: saved.title,
+        proficiency: saved.proficiency,
+        evidenceMaturity: saved.evidenceMaturity,
+        transferStatus: saved.transferStatus,
+        confidenceScore: saved.confidenceScore,
+        freshnessScale: saved.freshnessScale,
+        freshnessStatus: saved.freshnessStatus,
+        retentionFailureStreak: saved.retentionFailureStreak,
+        distinctRichUnaidedSessions: saved.distinctRichUnaidedSessions,
+        activeMisconceptionIds: saved.activeMisconceptionIds,
+        activeMisconceptionSummaries: saved.activeMisconceptionSummaries,
+        hasVerifiedRichUnaidedPass: saved.hasVerifiedRichUnaidedPass,
+        appliedConfidenceCap: saved.appliedConfidenceCap,
+        lastEvaluatedAt: saved.lastEvaluatedAt,
+        lastDemonstratedAt: saved.lastDemonstratedAt,
+        legacyStatusProjection: saved.legacyStatusProjection,
+        projectionVersion: saved.projectionVersion,
+        lastInputTimestamp: saved.lastInputTimestamp,
+        projectedAt: saved.projectedAt,
+        updatedAt: saved.updatedAt,
+      })
+      .onConflictDoUpdate({
+        target: [
+          schema.learnerKnowledgeNodes.userId,
+          schema.learnerKnowledgeNodes.competencyId,
+        ],
+        set: {
+          subject: saved.subject ?? null,
+          proficiency: saved.proficiency,
+          evidenceMaturity: saved.evidenceMaturity,
+          transferStatus: saved.transferStatus,
+          confidenceScore: saved.confidenceScore,
+          freshnessScale: saved.freshnessScale,
+          freshnessStatus: saved.freshnessStatus,
+          retentionFailureStreak: saved.retentionFailureStreak,
+          distinctRichUnaidedSessions: saved.distinctRichUnaidedSessions,
+          activeMisconceptionIds: saved.activeMisconceptionIds,
+          activeMisconceptionSummaries: saved.activeMisconceptionSummaries,
+          hasVerifiedRichUnaidedPass: saved.hasVerifiedRichUnaidedPass,
+          appliedConfidenceCap: saved.appliedConfidenceCap,
+          lastEvaluatedAt: saved.lastEvaluatedAt,
+          lastDemonstratedAt: saved.lastDemonstratedAt,
+          legacyStatusProjection: saved.legacyStatusProjection,
+          projectionVersion: saved.projectionVersion,
+          lastInputTimestamp: saved.lastInputTimestamp,
+          projectedAt: saved.projectedAt,
+          updatedAt: saved.updatedAt,
+        },
+      });
+
+    return saved;
+  }
+
+  private async recomputeKnowledgeNodeInTx(
+    tx: PgDbExecutor,
+    competency: Competency,
+    options?: { nowIso?: string; expectedVersion?: number }
+  ): Promise<PersistedKnowledgeNode> {
+    const evRows = await tx
+      .select()
+      .from(schema.competencyEvidence)
+      .where(
+        and(
+          eq(schema.competencyEvidence.userId, this.userId),
+          eq(schema.competencyEvidence.competencyId, competency.id)
+        )
+      );
+    const misRows = await tx
+      .select()
+      .from(schema.misconceptionRecords)
+      .where(
+        and(
+          eq(schema.misconceptionRecords.userId, this.userId),
+          eq(schema.misconceptionRecords.competencyId, competency.id)
+        )
+      );
+    const existingRows = await tx
+      .select()
+      .from(schema.learnerKnowledgeNodes)
+      .where(
+        and(
+          eq(schema.learnerKnowledgeNodes.userId, this.userId),
+          eq(schema.learnerKnowledgeNodes.competencyId, competency.id)
+        )
+      )
+      .limit(1);
+    const pathRows = await tx
+      .select({ subject: schema.learningPaths.subject })
+      .from(schema.learningPaths)
+      .where(
+        and(
+          eq(schema.learningPaths.id, competency.learningPathId),
+          eq(schema.learningPaths.userId, this.userId)
+        )
+      )
+      .limit(1);
+
+    const evidence: CompetencyEvidence[] = evRows.map((e) => ({
+      id: e.id,
+      userId: e.userId,
+      competencyId: e.competencyId,
+      sourceType: e.sourceType as CompetencyEvidence['sourceType'],
+      sourceId: e.sourceId,
+      verificationType:
+        e.verificationType as CompetencyEvidence['verificationType'],
+      assisted: e.assisted,
+      summary: e.summary,
+      score: e.score,
+      dimension: (e.dimension as EvidenceDimension) ?? undefined,
+      passed: e.passed ?? undefined,
+      resultingStatus: (e.resultingStatus as Competency['status']) ?? undefined,
+      decisionReason: e.decisionReason ?? undefined,
+      evidenceScope: (e.evidenceScope as EvidenceScopeHint) ?? undefined,
+      sessionId: e.sessionId ?? undefined,
+      createdAt:
+        e.createdAt instanceof Date
+          ? e.createdAt.toISOString()
+          : String(e.createdAt),
+    }));
+
+    const existingNode = existingRows[0]
+      ? mapPgKnowledgeNodeRow(existingRows[0])
+      : null;
+
+    const projected = buildPersistedKnowledgeNodeProjection({
+      userId: this.userId,
+      competency,
+      subject: pathRows[0]?.subject,
+      evidence,
+      misconceptions: misRows.map(mapPgMisconceptionRow),
+      nowIso: options?.nowIso ?? new Date().toISOString(),
+      existingNode,
+    });
+
+    return this.upsertKnowledgeNodeInTx(tx, projected, options);
+  }
+
+  private async insertTeachingInteractionInTx(
+    tx: PgDbExecutor,
+    entry: TeachingInteractionLog
+  ): Promise<void> {
+    await tx.insert(schema.teachingInteractionLogs).values({
+      id: entry.id,
+      userId: this.userId,
+      competencyId: entry.competencyId,
+      learningPathId: entry.learningPathId ?? null,
+      sessionId: entry.sessionId ?? null,
+      eventType: entry.eventType,
+      activeTaskKind: entry.activeTaskKind ?? null,
+      postRemediationState: entry.postRemediationState ?? null,
+      ruleId: entry.ruleId ?? null,
+      action: entry.action ?? null,
+      misconceptionId: entry.misconceptionId ?? null,
+      evidenceId: entry.evidenceId ?? null,
+      reasonSummary: entry.reasonSummary,
+      occurredAt: entry.occurredAt,
+    });
+  }
+
+  async getKnowledgeNode(
+    competencyId: string
+  ): Promise<PersistedKnowledgeNode | null> {
+    const db = this.dbClient();
+    const rows = await db
+      .select()
+      .from(schema.learnerKnowledgeNodes)
+      .where(
+        and(
+          eq(schema.learnerKnowledgeNodes.userId, this.userId),
+          eq(schema.learnerKnowledgeNodes.competencyId, competencyId)
+        )
+      )
+      .limit(1);
+    return rows[0] ? mapPgKnowledgeNodeRow(rows[0]) : null;
+  }
+
+  async listKnowledgeNodes(filter?: {
+    learningPathId?: string;
+    subject?: string;
+  }): Promise<PersistedKnowledgeNode[]> {
+    const db = this.dbClient();
+    const conds = [eq(schema.learnerKnowledgeNodes.userId, this.userId)];
+    if (filter?.learningPathId) {
+      conds.push(
+        eq(schema.learnerKnowledgeNodes.learningPathId, filter.learningPathId)
+      );
+    }
+    if (filter?.subject) {
+      conds.push(eq(schema.learnerKnowledgeNodes.subject, filter.subject));
+    }
+    const rows = await db
+      .select()
+      .from(schema.learnerKnowledgeNodes)
+      .where(and(...conds));
+    return rows.map(mapPgKnowledgeNodeRow);
+  }
+
+  async saveKnowledgeNode(
+    node: PersistedKnowledgeNode,
+    options?: { expectedVersion?: number }
+  ): Promise<PersistedKnowledgeNode> {
+    const db = this.dbClient();
+    return db.transaction((tx) =>
+      this.upsertKnowledgeNodeInTx(tx, node, options)
+    );
+  }
+
+  async recomputeKnowledgeNode(
+    competencyId: string,
+    options?: { nowIso?: string; expectedVersion?: number }
+  ): Promise<PersistedKnowledgeNode> {
+    const db = this.dbClient();
+    return db.transaction(async (tx) => {
+      const [compRow] = await tx
+        .select()
+        .from(schema.competencies)
+        .where(
+          and(
+            eq(schema.competencies.id, competencyId),
+            eq(schema.competencies.userId, this.userId)
+          )
+        )
+        .limit(1);
+      if (!compRow) {
+        throw new ProjectionUpdateError(
+          `Competency ${competencyId} not found for knowledge node projection.`,
+          false
+        );
+      }
+      const comp: Competency = {
+        id: compRow.id,
+        learningPathId: compRow.learningPathId,
+        code: compRow.code,
+        title: compRow.title,
+        description: compRow.description,
+        status: compRow.status as Competency['status'],
+        confidenceScore: compRow.confidenceScore,
+        lastEvaluatedAt: compRow.lastEvaluatedAt,
+        dimensionScores:
+          (compRow.dimensionScores as Competency['dimensionScores']) ?? undefined,
+        independentDemonstrationsCount: compRow.independentDemonstrationsCount,
+        retentionFailureStreak: compRow.retentionFailureStreak,
+      };
+      return this.recomputeKnowledgeNodeInTx(tx, comp, options);
+    });
+  }
+
+  async getMisconception(
+    misconceptionId: string
+  ): Promise<PersistedMisconceptionRecord | null> {
+    const db = this.dbClient();
+    const rows = await db
+      .select()
+      .from(schema.misconceptionRecords)
+      .where(
+        and(
+          eq(schema.misconceptionRecords.id, misconceptionId),
+          eq(schema.misconceptionRecords.userId, this.userId)
+        )
+      )
+      .limit(1);
+    return rows[0] ? mapPgMisconceptionRow(rows[0]) : null;
+  }
+
+  async listMisconceptions(filter?: {
+    competencyId?: string;
+    learningPathId?: string;
+    includeResolved?: boolean;
+  }): Promise<PersistedMisconceptionRecord[]> {
+    const db = this.dbClient();
+    const conds = [eq(schema.misconceptionRecords.userId, this.userId)];
+    if (filter?.competencyId) {
+      conds.push(
+        eq(schema.misconceptionRecords.competencyId, filter.competencyId)
+      );
+    }
+    if (filter?.learningPathId) {
+      conds.push(
+        eq(schema.misconceptionRecords.learningPathId, filter.learningPathId)
+      );
+    }
+    const rows = await db
+      .select()
+      .from(schema.misconceptionRecords)
+      .where(and(...conds));
+    const includeResolved = filter?.includeResolved ?? true;
+    return rows
+      .map(mapPgMisconceptionRow)
+      .filter((m) => includeResolved || m.status !== 'resolved');
+  }
+
+  async saveMisconception(
+    input: Omit<PersistedMisconceptionRecord, 'userId' | 'lifecycleStage'> & {
+      userId?: string;
+      lifecycleStage?: MisconceptionLifecycleStage;
+      recomputeNode?: boolean;
+    }
+  ): Promise<PersistedMisconceptionRecord> {
+    const db = this.dbClient();
+    const record = normalizePersistedMisconceptionRecord({
+      ...input,
+      userId: this.userId,
+    });
+    return db.transaction(async (tx) => {
+      await tx
+        .insert(schema.misconceptionRecords)
+        .values({
+          id: record.id,
+          userId: this.userId,
+          competencyId: record.competencyId,
+          learningPathId: record.learningPathId ?? null,
+          subject: record.subject ?? null,
+          label: record.label,
+          description: record.description,
+          severity: record.severity,
+          status: record.status,
+          lifecycleStage: record.lifecycleStage,
+          occurrenceCount: record.occurrenceCount,
+          sourceEvidenceId: record.sourceEvidenceId ?? null,
+          detectedAt: record.detectedAt,
+          lastUpdatedAt: record.lastUpdatedAt,
+          resolvedAt: record.resolvedAt ?? null,
+        })
+        .onConflictDoUpdate({
+          target: schema.misconceptionRecords.id,
+          set: {
+            severity: record.severity,
+            status: record.status,
+            lifecycleStage: record.lifecycleStage,
+            occurrenceCount: record.occurrenceCount,
+            sourceEvidenceId: record.sourceEvidenceId ?? null,
+            lastUpdatedAt: record.lastUpdatedAt,
+            resolvedAt: record.resolvedAt ?? null,
+          },
+        });
+
+      if (input.recomputeNode !== false) {
+        const [compRow] = await tx
+          .select()
+          .from(schema.competencies)
+          .where(
+            and(
+              eq(schema.competencies.id, record.competencyId),
+              eq(schema.competencies.userId, this.userId)
+            )
+          )
+          .limit(1);
+        if (compRow) {
+          await this.recomputeKnowledgeNodeInTx(
+            tx,
+            {
+              id: compRow.id,
+              learningPathId: compRow.learningPathId,
+              code: compRow.code,
+              title: compRow.title,
+              description: compRow.description,
+              status: compRow.status as Competency['status'],
+              confidenceScore: compRow.confidenceScore,
+              lastEvaluatedAt: compRow.lastEvaluatedAt,
+              dimensionScores:
+                (compRow.dimensionScores as Competency['dimensionScores']) ??
+                undefined,
+              independentDemonstrationsCount:
+                compRow.independentDemonstrationsCount,
+              retentionFailureStreak: compRow.retentionFailureStreak,
+            },
+            { nowIso: record.lastUpdatedAt }
+          );
+        }
+      }
+      return record;
+    });
+  }
+
+  async transitionMisconception(
+    misconceptionId: string,
+    action:
+      | 'start_remediation'
+      | 'submit_remediation'
+      | 'verify_resolved'
+      | 'fail_verification'
+      | 're_detect',
+    timestamp?: string
+  ): Promise<PersistedMisconceptionRecord> {
+    const db = this.dbClient();
+    return db.transaction(async (tx) => {
+      const [row] = await tx
+        .select()
+        .from(schema.misconceptionRecords)
+        .where(
+          and(
+            eq(schema.misconceptionRecords.id, misconceptionId),
+            eq(schema.misconceptionRecords.userId, this.userId)
+          )
+        )
+        .limit(1);
+      if (!row) {
+        throw new Error(`Misconception ${misconceptionId} not found`);
+      }
+      const existing = mapPgMisconceptionRow(row);
+      const now = timestamp || new Date().toISOString();
+      const transitioned = transitionMisconceptionRecord(existing, action, now);
+      const updated = normalizePersistedMisconceptionRecord({
+        ...existing,
+        ...transitioned,
+        userId: this.userId,
+      });
+
+      await tx
+        .update(schema.misconceptionRecords)
+        .set({
+          status: updated.status,
+          lifecycleStage: updated.lifecycleStage,
+          occurrenceCount: updated.occurrenceCount,
+          lastUpdatedAt: updated.lastUpdatedAt,
+          resolvedAt: updated.resolvedAt ?? null,
+        })
+        .where(eq(schema.misconceptionRecords.id, updated.id));
+
+      const [compRow] = await tx
+        .select()
+        .from(schema.competencies)
+        .where(
+          and(
+            eq(schema.competencies.id, updated.competencyId),
+            eq(schema.competencies.userId, this.userId)
+          )
+        )
+        .limit(1);
+      if (compRow) {
+        await this.recomputeKnowledgeNodeInTx(
+          tx,
+          {
+            id: compRow.id,
+            learningPathId: compRow.learningPathId,
+            code: compRow.code,
+            title: compRow.title,
+            description: compRow.description,
+            status: compRow.status as Competency['status'],
+            confidenceScore: compRow.confidenceScore,
+            lastEvaluatedAt: compRow.lastEvaluatedAt,
+            dimensionScores:
+              (compRow.dimensionScores as Competency['dimensionScores']) ??
+              undefined,
+            independentDemonstrationsCount:
+              compRow.independentDemonstrationsCount,
+            retentionFailureStreak: compRow.retentionFailureStreak,
+          },
+          { nowIso: now }
+        );
+      }
+
+      await this.insertTeachingInteractionInTx(
+        tx,
+        buildBoundedTeachingInteractionLog({
+          userId: this.userId,
+          competencyId: updated.competencyId,
+          learningPathId: updated.learningPathId,
+          eventType: 'misconception_transition',
+          misconceptionId: updated.id,
+          reasonSummary: `Misconception "${updated.label}" transitioned via ${action} to ${updated.status} (${updated.lifecycleStage}).`,
+          occurredAt: now,
+        })
+      );
+
+      return updated;
+    });
+  }
+
+  async saveTeachingInteraction(
+    entry: Omit<TeachingInteractionLog, 'id' | 'userId' | 'occurredAt'> & {
+      id?: string;
+      userId?: string;
+      occurredAt?: string;
+    }
+  ): Promise<TeachingInteractionLog> {
+    const db = this.dbClient();
+    const log = buildBoundedTeachingInteractionLog({
+      ...entry,
+      userId: this.userId,
+    });
+    await this.insertTeachingInteractionInTx(db, log);
+    return log;
+  }
+
+  async listTeachingInteractions(filter?: {
+    competencyId?: string;
+    learningPathId?: string;
+    limit?: number;
+  }): Promise<TeachingInteractionLog[]> {
+    const db = this.dbClient();
+    const conds = [eq(schema.teachingInteractionLogs.userId, this.userId)];
+    if (filter?.competencyId) {
+      conds.push(
+        eq(schema.teachingInteractionLogs.competencyId, filter.competencyId)
+      );
+    }
+    if (filter?.learningPathId) {
+      conds.push(
+        eq(schema.teachingInteractionLogs.learningPathId, filter.learningPathId)
+      );
+    }
+    const rows = await db
+      .select()
+      .from(schema.teachingInteractionLogs)
+      .where(and(...conds))
+      .orderBy(desc(schema.teachingInteractionLogs.occurredAt))
+      .limit(filter?.limit ?? 100);
+    return rows.map(mapPgTeachingInteractionRow);
+  }
+
+  async recordCompetencyEvidence(input: {
+    id?: string;
+    competencyId?: string;
+    objectiveId?: string;
+    objectiveToCompetencyId?: ReadonlyMap<string, string>;
+    sourceType: CompetencyEvidence['sourceType'];
+    sourceId: string;
+    verificationType: CompetencyEvidence['verificationType'];
+    assisted: boolean;
+    evidenceScope?: EvidenceScopeHint;
+    dimension?: EvidenceDimension;
+    score: number;
+    passed?: boolean;
+    summary: string;
+    sessionId?: string;
+    createdAt?: string;
+  }): Promise<{
+    evidence: CompetencyEvidence;
+    competency: Competency;
+    knowledgeNode: PersistedKnowledgeNode;
+  }> {
+    const db = this.dbClient();
+    const result = await db.transaction(async (tx) => {
+      const allCompsRows = await tx
+        .select()
+        .from(schema.competencies)
+        .where(eq(schema.competencies.userId, this.userId));
+      const allComps: Competency[] = allCompsRows.map((c) => ({
+        id: c.id,
+        learningPathId: c.learningPathId,
+        code: c.code,
+        title: c.title,
+        description: c.description,
+        status: c.status as Competency['status'],
+        confidenceScore: c.confidenceScore,
+        lastEvaluatedAt: c.lastEvaluatedAt,
+        dimensionScores:
+          (c.dimensionScores as Competency['dimensionScores']) ?? undefined,
+        independentDemonstrationsCount: c.independentDemonstrationsCount,
+        retentionFailureStreak: c.retentionFailureStreak,
+      }));
+
+      const comp = resolveCompetencyForEvidenceTarget(allComps, {
+        competencyId: input.competencyId,
+        objectiveId: input.objectiveId,
+        objectiveToCompetencyId: input.objectiveToCompetencyId,
+      });
+      if (!comp) {
+        throw new Error(
+          `Target competency not found for competencyId=${input.competencyId ?? 'none'}, objectiveId=${input.objectiveId ?? 'none'}.`
+        );
+      }
+
+      const now = input.createdAt || new Date().toISOString();
+      const provenance = normalizeExplicitEvidenceProvenance({
+        sourceType: input.sourceType,
+        verificationType: input.verificationType,
+        assisted: input.assisted,
+        evidenceScope: input.evidenceScope,
+        dimension: input.dimension,
+      });
+      const passed = input.passed ?? input.score >= 70;
+
+      let resultingStatus = comp.status;
+      let decisionReason =
+        'Self-check formative evidence recorded without status promotion.';
+
+      if (provenance.allowLegacyCompetencyPromotion) {
+        const legacySourceType =
+          provenance.sourceType === 'mentor_review'
+            ? 'exercise'
+            : provenance.sourceType;
+        const decision = evaluateCompetencyTransition(comp, {
+          sourceType: legacySourceType,
+          score: input.score,
+          assisted: provenance.assisted,
+          passed,
+          evidenceScope: provenance.evidenceScope,
+          dimensions: {
+            [provenance.dimension]: input.score,
+          },
+        });
+        comp.status = decision.newStatus;
+        comp.confidenceScore = decision.confidenceScore;
+        comp.dimensionScores = decision.dimensionScores;
+        comp.independentDemonstrationsCount =
+          decision.independentDemonstrationsCount;
+        comp.retentionFailureStreak = decision.retentionFailureStreak;
+        comp.lastTransitionReason = decision.decisionReason;
+        comp.lastEvaluatedAt = now;
+        resultingStatus = decision.newStatus;
+        decisionReason = decision.decisionReason;
+
+        await tx
+          .update(schema.competencies)
+          .set({
+            status: comp.status,
+            confidenceScore: comp.confidenceScore,
+            dimensionScores: comp.dimensionScores,
+            independentDemonstrationsCount:
+              comp.independentDemonstrationsCount ?? 0,
+            retentionFailureStreak: comp.retentionFailureStreak ?? 0,
+            lastTransitionReason: comp.lastTransitionReason,
+            lastEvaluatedAt: now,
+          })
+          .where(eq(schema.competencies.id, comp.id));
+      }
+
+      const evidence: CompetencyEvidence = {
+        id:
+          input.id ||
+          `ev-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+        userId: this.userId,
+        competencyId: comp.id,
+        sourceType: provenance.sourceType,
+        sourceId: input.sourceId,
+        verificationType: provenance.verificationType,
+        assisted: provenance.assisted,
+        summary: input.summary,
+        score: input.score,
+        dimension: provenance.dimension,
+        passed,
+        resultingStatus,
+        decisionReason,
+        evidenceScope: provenance.evidenceScope,
+        ...(input.sessionId ? { sessionId: input.sessionId } : {}),
+        createdAt: now,
+      };
+
+      await tx.insert(schema.competencyEvidence).values({
+        id: evidence.id,
+        userId: this.userId,
+        competencyId: comp.id,
+        sourceType: evidence.sourceType,
+        sourceId: evidence.sourceId,
+        verificationType: evidence.verificationType,
+        assisted: evidence.assisted,
+        summary: evidence.summary,
+        score: evidence.score,
+        dimension: evidence.dimension ?? null,
+        passed: evidence.passed ?? null,
+        resultingStatus: evidence.resultingStatus ?? null,
+        decisionReason: evidence.decisionReason ?? null,
+        evidenceScope: evidence.evidenceScope ?? null,
+        sessionId: evidence.sessionId ?? null,
+        createdAt: parsePgTimestamp(now),
+      });
+
+      const knowledgeNode = await this.recomputeKnowledgeNodeInTx(tx, comp, {
+        nowIso: now,
+      });
+      await this.insertTeachingInteractionInTx(
+        tx,
+        buildBoundedTeachingInteractionLog({
+          userId: this.userId,
+          competencyId: comp.id,
+          learningPathId: comp.learningPathId,
+          sessionId: input.sessionId,
+          eventType: 'evidence_recorded',
+          evidenceId: evidence.id,
+          reasonSummary: evidence.summary,
+          occurredAt: now,
+        })
+      );
+
+      await this.ensureReviewSchedulesInTx(tx);
+      return { evidence, competency: comp, knowledgeNode };
+    });
+
+    return result;
+  }
+
+  async getTutoringSession(sessionId: string): Promise<TutoringSession | null> {
+    const db = this.dbClient();
+    const rows = await db
+      .select()
+      .from(schema.tutoringSessions)
+      .where(
+        and(
+          eq(schema.tutoringSessions.id, sessionId),
+          eq(schema.tutoringSessions.userId, this.userId)
+        )
+      )
+      .limit(1);
+    return rows[0] ? mapPgTutoringSessionRow(rows[0]) : null;
+  }
+
+  async listTutoringSessions(filter?: {
+    learningPathId?: string;
+    moduleId?: string;
+    lessonId?: string;
+    competencyId?: string;
+    status?: TutoringSessionStatus;
+    limit?: number;
+  }): Promise<TutoringSession[]> {
+    const db = this.dbClient();
+    const conds = [eq(schema.tutoringSessions.userId, this.userId)];
+    if (filter?.learningPathId) {
+      conds.push(eq(schema.tutoringSessions.learningPathId, filter.learningPathId));
+    }
+    if (filter?.moduleId) {
+      conds.push(eq(schema.tutoringSessions.moduleId, filter.moduleId));
+    }
+    if (filter?.lessonId) {
+      conds.push(eq(schema.tutoringSessions.lessonId, filter.lessonId));
+    }
+    if (filter?.competencyId) {
+      conds.push(eq(schema.tutoringSessions.competencyId, filter.competencyId));
+    }
+    if (filter?.status) {
+      conds.push(eq(schema.tutoringSessions.status, filter.status));
+    }
+    const rows = await db
+      .select()
+      .from(schema.tutoringSessions)
+      .where(and(...conds))
+      .orderBy(desc(schema.tutoringSessions.updatedAt))
+      .limit(filter?.limit ?? 30);
+    return rows.map(mapPgTutoringSessionRow);
+  }
+
+  async createTutoringSession(session: TutoringSession): Promise<TutoringSession> {
+    const db = this.dbClient();
+    const normalized = normalizeBoundedTutoringSession(
+      { ...session, version: 1 },
+      this.userId
+    );
+    await db.transaction(async (tx) => {
+      const [pathRow] = await tx
+        .select({ id: schema.learningPaths.id })
+        .from(schema.learningPaths)
+        .where(
+          and(
+            eq(schema.learningPaths.id, normalized.learningPathId),
+            eq(schema.learningPaths.userId, this.userId)
+          )
+        )
+        .limit(1);
+      if (!pathRow) {
+        throw new Error(`Learning path ${normalized.learningPathId} not found`);
+      }
+      const [compRow] = await tx
+        .select({ id: schema.competencies.id })
+        .from(schema.competencies)
+        .where(
+          and(
+            eq(schema.competencies.id, normalized.competencyId),
+            eq(schema.competencies.userId, this.userId)
+          )
+        )
+        .limit(1);
+      if (!compRow) {
+        throw new Error(`Competency ${normalized.competencyId} not found`);
+      }
+
+      await tx.insert(schema.tutoringSessions).values({
+        id: normalized.id,
+        userId: this.userId,
+        learningPathId: normalized.learningPathId,
+        moduleId: normalized.moduleId,
+        lessonId: normalized.lessonId,
+        competencyId: normalized.competencyId,
+        competencyCode: normalized.competencyCode,
+        competencyTitle: normalized.competencyTitle,
+        learningObjective: normalized.learningObjective,
+        subject: normalized.subject,
+        instructionalFormat: normalized.instructionalFormat,
+        selectedStrategyId: normalized.selectedStrategyId,
+        stage: normalized.stage,
+        status: normalized.status,
+        currentHintLevel: normalized.currentHintLevel,
+        maxHintLevelReached: normalized.maxHintLevelReached,
+        substantialAssistanceUsed: normalized.substantialAssistanceUsed,
+        currentQuestion: normalized.currentQuestion,
+        learnerResponses: normalized.learnerResponses,
+        hintsProvided: normalized.hintsProvided,
+        misconceptionsIdentified: normalized.misconceptionsIdentified,
+        turns: normalized.turns,
+        workedSolution: normalized.workedSolution ?? null,
+        verificationTask: normalized.verificationTask ?? null,
+        attemptCount: normalized.attemptCount,
+        maxAttemptsBeforeWorkedSolution: normalized.maxAttemptsBeforeWorkedSolution,
+        verificationAttemptsCount: normalized.verificationAttemptsCount,
+        version: normalized.version,
+        processedRequestIds: normalized.processedRequestIds,
+        createdAt: normalized.createdAt,
+        updatedAt: normalized.updatedAt,
+        completedAt: normalized.completedAt ?? null,
+      });
+    });
+    return normalized;
+  }
+
+  async updateTutoringSession(
+    session: TutoringSession,
+    options?: { expectedVersion?: number }
+  ): Promise<TutoringSession> {
+    const db = this.dbClient();
+    return db.transaction(async (tx) => {
+      const [existingRow] = await tx
+        .select()
+        .from(schema.tutoringSessions)
+        .where(
+          and(
+            eq(schema.tutoringSessions.id, session.id),
+            eq(schema.tutoringSessions.userId, this.userId)
+          )
+        )
+        .limit(1);
+
+      if (!existingRow) {
+        throw new Error(`Tutoring session ${session.id} not found`);
+      }
+
+      const expected = options?.expectedVersion ?? existingRow.version;
+      if (existingRow.version !== expected) {
+        throw new ConcurrentSessionUpdateError(
+          `Tutoring session ${session.id} version mismatch: expected ${expected}, found ${existingRow.version}.`
+        );
+      }
+
+      const saved = normalizeBoundedTutoringSession(
+        {
+          ...session,
+          version: existingRow.version + 1,
+        },
+        this.userId
+      );
+
+      const updatedRows = await tx
+        .update(schema.tutoringSessions)
+        .set({
+          stage: saved.stage,
+          status: saved.status,
+          selectedStrategyId: saved.selectedStrategyId,
+          currentHintLevel: saved.currentHintLevel,
+          maxHintLevelReached: saved.maxHintLevelReached,
+          substantialAssistanceUsed: saved.substantialAssistanceUsed,
+          currentQuestion: saved.currentQuestion,
+          learnerResponses: saved.learnerResponses,
+          hintsProvided: saved.hintsProvided,
+          misconceptionsIdentified: saved.misconceptionsIdentified,
+          turns: saved.turns,
+          workedSolution: saved.workedSolution ?? null,
+          verificationTask: saved.verificationTask ?? null,
+          attemptCount: saved.attemptCount,
+          verificationAttemptsCount: saved.verificationAttemptsCount,
+          version: saved.version,
+          processedRequestIds: saved.processedRequestIds,
+          updatedAt: saved.updatedAt,
+          completedAt: saved.completedAt ?? null,
+        })
+        .where(
+          and(
+            eq(schema.tutoringSessions.id, saved.id),
+            eq(schema.tutoringSessions.userId, this.userId),
+            eq(schema.tutoringSessions.version, expected)
+          )
+        )
+        .returning();
+
+      if (updatedRows.length === 0) {
+        throw new ConcurrentSessionUpdateError(
+          `Tutoring session ${saved.id} was updated by another request.`
+        );
+      }
+
+      return saved;
+    });
+  }
+
+  async getPracticeSession(sessionId: string): Promise<PracticeSession | null> {
+    const db = this.dbClient();
+    const [row] = await db
+      .select()
+      .from(schema.practiceSessions)
+      .where(
+        and(
+          eq(schema.practiceSessions.id, sessionId),
+          eq(schema.practiceSessions.userId, this.userId)
+        )
+      )
+      .limit(1);
+    return row ? mapPgPracticeSessionRow(row) : null;
+  }
+
+  async listPracticeSessions(filter?: {
+    learningPathId?: string;
+    moduleId?: string;
+    lessonId?: string;
+    competencyId?: string;
+    status?: PracticeSessionStatus;
+    limit?: number;
+  }): Promise<PracticeSession[]> {
+    const db = this.dbClient();
+    const conditions = [eq(schema.practiceSessions.userId, this.userId)];
+    if (filter?.learningPathId) {
+      conditions.push(
+        eq(schema.practiceSessions.learningPathId, filter.learningPathId)
+      );
+    }
+    if (filter?.moduleId) {
+      conditions.push(eq(schema.practiceSessions.moduleId, filter.moduleId));
+    }
+    if (filter?.lessonId) {
+      conditions.push(eq(schema.practiceSessions.lessonId, filter.lessonId));
+    }
+    if (filter?.competencyId) {
+      conditions.push(
+        eq(schema.practiceSessions.competencyId, filter.competencyId)
+      );
+    }
+    if (filter?.status) {
+      conditions.push(eq(schema.practiceSessions.status, filter.status));
+    }
+
+    const baseQuery = db
+      .select()
+      .from(schema.practiceSessions)
+      .where(and(...conditions))
+      .orderBy(desc(schema.practiceSessions.updatedAt));
+
+    const rows =
+      typeof filter?.limit === 'number'
+        ? await baseQuery.limit(Math.max(0, filter.limit))
+        : await baseQuery;
+
+    return rows.map(mapPgPracticeSessionRow);
+  }
+
+  async createPracticeSession(
+    session: PracticeSession
+  ): Promise<PracticeSession> {
+    const db = this.dbClient();
+    const normalized = normalizeBoundedPracticeSession(
+      { ...session, version: 1 },
+      this.userId
+    );
+    await db.insert(schema.practiceSessions).values({
+      id: normalized.id,
+      userId: this.userId,
+      learningPathId: normalized.learningPathId,
+      moduleId: normalized.moduleId,
+      lessonId: normalized.lessonId,
+      competencyId: normalized.competencyId,
+      competencyCode: normalized.competencyCode,
+      competencyTitle: normalized.competencyTitle,
+      subject: normalized.subject,
+      instructionalFormat: normalized.instructionalFormat,
+      status: normalized.status,
+      currentMode: normalized.currentMode,
+      currentDifficulty: normalized.currentDifficulty,
+      currentAssistanceLevel: normalized.currentAssistanceLevel,
+      currentHintIndex: normalized.currentHintIndex,
+      workedSolutionRevealedForCurrent:
+        normalized.workedSolutionRevealedForCurrent,
+      currentExerciseSubmitted: normalized.currentExerciseSubmitted,
+      currentExercise: normalized.currentExercise ?? null,
+      attempts: normalized.attempts,
+      recentFingerprints: normalized.recentFingerprints,
+      version: normalized.version,
+      processedRequestIds: normalized.processedRequestIds,
+      createdAt: normalized.createdAt,
+      updatedAt: normalized.updatedAt,
+      completedAt: normalized.completedAt ?? null,
+    });
+    return normalized;
+  }
+
+  async updatePracticeSession(
+    session: PracticeSession,
+    options?: { expectedVersion?: number }
+  ): Promise<PracticeSession> {
+    const db = this.dbClient();
+    return db.transaction(async (tx) => {
+      const [existingRow] = await tx
+        .select()
+        .from(schema.practiceSessions)
+        .where(
+          and(
+            eq(schema.practiceSessions.id, session.id),
+            eq(schema.practiceSessions.userId, this.userId)
+          )
+        )
+        .limit(1);
+
+      if (!existingRow) {
+        throw new Error(`Practice session ${session.id} not found`);
+      }
+
+      const expected = options?.expectedVersion ?? existingRow.version;
+      if (existingRow.version !== expected) {
+        throw new ConcurrentSessionUpdateError(
+          `Practice session ${session.id} version mismatch: expected ${expected}, found ${existingRow.version}.`
+        );
+      }
+
+      const saved = normalizeBoundedPracticeSession(
+        {
+          ...session,
+          version: existingRow.version + 1,
+        },
+        this.userId
+      );
+
+      const updatedRows = await tx
+        .update(schema.practiceSessions)
+        .set({
+          status: saved.status,
+          currentMode: saved.currentMode,
+          currentDifficulty: saved.currentDifficulty,
+          currentAssistanceLevel: saved.currentAssistanceLevel,
+          currentHintIndex: saved.currentHintIndex,
+          workedSolutionRevealedForCurrent:
+            saved.workedSolutionRevealedForCurrent,
+          currentExerciseSubmitted: saved.currentExerciseSubmitted,
+          currentExercise: saved.currentExercise ?? null,
+          attempts: saved.attempts,
+          recentFingerprints: saved.recentFingerprints,
+          version: saved.version,
+          processedRequestIds: saved.processedRequestIds,
+          updatedAt: saved.updatedAt,
+          completedAt: saved.completedAt ?? null,
+        })
+        .where(
+          and(
+            eq(schema.practiceSessions.id, saved.id),
+            eq(schema.practiceSessions.userId, this.userId),
+            eq(schema.practiceSessions.version, expected)
+          )
+        )
+        .returning();
+
+      if (updatedRows.length === 0) {
+        throw new ConcurrentSessionUpdateError(
+          `Practice session ${saved.id} was updated by another request.`
+        );
+      }
+
+      return saved;
+    });
+  }
+
+  async createAssessmentBlueprint(
+    blueprint: AssessmentBlueprint
+  ): Promise<AssessmentBlueprint> {
+    const db = this.dbClient();
+    const normalized = normalizeBoundedAssessmentBlueprint(
+      blueprint,
+      this.userId
+    );
+    await db.insert(schema.assessmentBlueprints).values({
+      id: normalized.id,
+      userId: this.userId,
+      learningPathId: normalized.learningPathId,
+      moduleId: normalized.moduleId ?? null,
+      competencyId: normalized.competencyId ?? null,
+      subject: normalized.subject,
+      instructionalFormat: normalized.instructionalFormat,
+      isProgrammingDomain: normalized.isProgrammingDomain,
+      assessmentType: normalized.assessmentType,
+      title: normalized.title,
+      purpose: normalized.purpose,
+      scopeSummary: normalized.scopeSummary,
+      blueprintPayload: normalized,
+      totalItems: normalized.totalItems,
+      estimatedMinutes: normalized.estimatedMinutes,
+      createdAt: normalized.createdAt,
+      validatedAt: normalized.validatedAt,
+    });
+    return normalized;
+  }
+
+  async getAssessmentBlueprint(
+    blueprintId: string
+  ): Promise<AssessmentBlueprint | null> {
+    const db = this.dbClient();
+    const [row] = await db
+      .select()
+      .from(schema.assessmentBlueprints)
+      .where(
+        and(
+          eq(schema.assessmentBlueprints.id, blueprintId),
+          eq(schema.assessmentBlueprints.userId, this.userId)
+        )
+      )
+      .limit(1);
+    return row ? mapPgAssessmentBlueprintRow(row) : null;
+  }
+
+  async listAssessmentBlueprints(filter?: {
+    learningPathId?: string;
+    moduleId?: string;
+    competencyId?: string;
+    assessmentType?: AdaptiveAssessmentType;
+    limit?: number;
+  }): Promise<AssessmentBlueprint[]> {
+    const db = this.dbClient();
+    const conditions = [eq(schema.assessmentBlueprints.userId, this.userId)];
+    if (filter?.learningPathId) {
+      conditions.push(
+        eq(schema.assessmentBlueprints.learningPathId, filter.learningPathId)
+      );
+    }
+    if (filter?.moduleId) {
+      conditions.push(eq(schema.assessmentBlueprints.moduleId, filter.moduleId));
+    }
+    if (filter?.assessmentType) {
+      conditions.push(
+        eq(schema.assessmentBlueprints.assessmentType, filter.assessmentType)
+      );
+    }
+
+    const rows = await db
+      .select()
+      .from(schema.assessmentBlueprints)
+      .where(and(...conditions))
+      .orderBy(desc(schema.assessmentBlueprints.createdAt));
+
+    const mapped = rows
+      .map(mapPgAssessmentBlueprintRow)
+      .filter(
+        (b) =>
+          !filter?.competencyId ||
+          b.competencyId === filter.competencyId ||
+          b.competencies.some((c) => c.competencyId === filter.competencyId)
+      );
+
+    return typeof filter?.limit === 'number'
+      ? mapped.slice(0, Math.max(0, filter.limit))
+      : mapped;
+  }
+
+  async createAdaptiveAssessmentSession(
+    session: AdaptiveAssessmentSession
+  ): Promise<AdaptiveAssessmentSession> {
+    const db = this.dbClient();
+    const normalized = normalizeBoundedAdaptiveAssessmentSession(
+      { ...session, version: 1 },
+      this.userId
+    );
+    await db.insert(schema.adaptiveAssessmentSessions).values({
+      id: normalized.id,
+      userId: this.userId,
+      blueprintId: normalized.blueprintId,
+      learningPathId: normalized.learningPathId,
+      moduleId: normalized.moduleId ?? null,
+      competencyId: normalized.competencyId ?? null,
+      subject: normalized.subject,
+      assessmentType: normalized.assessmentType,
+      title: normalized.title,
+      status: normalized.status,
+      blueprint: normalized.blueprint,
+      items: normalized.items,
+      responses: normalized.responses,
+      currentItemIndex: normalized.currentItemIndex,
+      hintsUsedByItem: normalized.hintsUsedByItem,
+      selfReportedAssisted: normalized.selfReportedAssisted,
+      itemEvaluations: normalized.itemEvaluations ?? null,
+      report: normalized.report ?? null,
+      evidenceIdsRecorded: normalized.evidenceIdsRecorded,
+      version: normalized.version,
+      processedRequestIds: normalized.processedRequestIds,
+      createdAt: normalized.createdAt,
+      startedAt: normalized.startedAt ?? null,
+      expiresAt: normalized.expiresAt ?? null,
+      submittedAt: normalized.submittedAt ?? null,
+      completedAt: normalized.completedAt ?? null,
+      updatedAt: normalized.updatedAt,
+    });
+    return normalized;
+  }
+
+  async getAdaptiveAssessmentSession(
+    sessionId: string
+  ): Promise<AdaptiveAssessmentSession | null> {
+    const db = this.dbClient();
+    const [row] = await db
+      .select()
+      .from(schema.adaptiveAssessmentSessions)
+      .where(
+        and(
+          eq(schema.adaptiveAssessmentSessions.id, sessionId),
+          eq(schema.adaptiveAssessmentSessions.userId, this.userId)
+        )
+      )
+      .limit(1);
+    return row ? mapPgAdaptiveAssessmentSessionRow(row) : null;
+  }
+
+  async listAdaptiveAssessmentSessions(filter?: {
+    learningPathId?: string;
+    moduleId?: string;
+    competencyId?: string;
+    status?: AdaptiveAssessmentStatus;
+    assessmentType?: AdaptiveAssessmentType;
+    limit?: number;
+  }): Promise<AdaptiveAssessmentSession[]> {
+    const db = this.dbClient();
+    const conditions = [
+      eq(schema.adaptiveAssessmentSessions.userId, this.userId),
+    ];
+    if (filter?.learningPathId) {
+      conditions.push(
+        eq(schema.adaptiveAssessmentSessions.learningPathId, filter.learningPathId)
+      );
+    }
+    if (filter?.moduleId) {
+      conditions.push(
+        eq(schema.adaptiveAssessmentSessions.moduleId, filter.moduleId)
+      );
+    }
+    if (filter?.status) {
+      conditions.push(
+        eq(schema.adaptiveAssessmentSessions.status, filter.status)
+      );
+    }
+    if (filter?.assessmentType) {
+      conditions.push(
+        eq(
+          schema.adaptiveAssessmentSessions.assessmentType,
+          filter.assessmentType
+        )
+      );
+    }
+
+    const rows = await db
+      .select()
+      .from(schema.adaptiveAssessmentSessions)
+      .where(and(...conditions))
+      .orderBy(desc(schema.adaptiveAssessmentSessions.updatedAt));
+
+    const mapped = rows
+      .map(mapPgAdaptiveAssessmentSessionRow)
+      .filter(
+        (s) =>
+          !filter?.competencyId ||
+          s.competencyId === filter.competencyId ||
+          s.blueprint.competencies.some(
+            (c) => c.competencyId === filter.competencyId
+          )
+      );
+
+    return typeof filter?.limit === 'number'
+      ? mapped.slice(0, Math.max(0, filter.limit))
+      : mapped;
+  }
+
+  async updateAdaptiveAssessmentSession(
+    session: AdaptiveAssessmentSession,
+    options?: { expectedVersion?: number }
+  ): Promise<AdaptiveAssessmentSession> {
+    const db = this.dbClient();
+    return db.transaction(async (tx) => {
+      const [existingRow] = await tx
+        .select()
+        .from(schema.adaptiveAssessmentSessions)
+        .where(
+          and(
+            eq(schema.adaptiveAssessmentSessions.id, session.id),
+            eq(schema.adaptiveAssessmentSessions.userId, this.userId)
+          )
+        )
+        .limit(1);
+
+      if (!existingRow) {
+        throw new Error(`Adaptive assessment session ${session.id} not found`);
+      }
+
+      const expected = options?.expectedVersion ?? existingRow.version;
+      if (existingRow.version !== expected) {
+        throw new ConcurrentSessionUpdateError(
+          `Adaptive assessment session ${session.id} version mismatch: expected ${expected}, found ${existingRow.version}.`
+        );
+      }
+
+      const saved = normalizeBoundedAdaptiveAssessmentSession(
+        {
+          ...session,
+          version: existingRow.version + 1,
+        },
+        this.userId
+      );
+
+      const updatedRows = await tx
+        .update(schema.adaptiveAssessmentSessions)
+        .set({
+          status: saved.status,
+          responses: saved.responses,
+          currentItemIndex: saved.currentItemIndex,
+          hintsUsedByItem: saved.hintsUsedByItem,
+          selfReportedAssisted: saved.selfReportedAssisted,
+          itemEvaluations: saved.itemEvaluations ?? null,
+          report: saved.report ?? null,
+          evidenceIdsRecorded: saved.evidenceIdsRecorded,
+          startedAt: saved.startedAt ?? null,
+          expiresAt: saved.expiresAt ?? null,
+          submittedAt: saved.submittedAt ?? null,
+          completedAt: saved.completedAt ?? null,
+          version: saved.version,
+          processedRequestIds: saved.processedRequestIds,
+          updatedAt: saved.updatedAt,
+        })
+        .where(
+          and(
+            eq(schema.adaptiveAssessmentSessions.id, saved.id),
+            eq(schema.adaptiveAssessmentSessions.userId, this.userId),
+            eq(schema.adaptiveAssessmentSessions.version, expected)
+          )
+        )
+        .returning();
+
+      if (updatedRows.length === 0) {
+        throw new ConcurrentSessionUpdateError(
+          `Adaptive assessment session ${saved.id} was updated by another request.`
+        );
+      }
+
+      return saved;
+    });
+  }
+
   async resetToSeed(): Promise<WorkspaceSnapshot> {
-    const db = getPgDb();
+    const db = this.dbClient();
     await db.delete(schema.users).where(eq(schema.users.id, this.userId));
     await this.ensureSeededForUser();
     return this.getSnapshot();

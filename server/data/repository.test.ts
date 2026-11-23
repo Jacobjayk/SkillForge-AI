@@ -34,29 +34,39 @@ test('FileLearningRepository persists full learning evidence lifecycle, spaced r
     const targetComp = snapAfterLesson.competencies.find((c) => c.id === 'comp-middleware-pipeline')!;
     const execRes = await executeLabInSandbox({
       submissionId: 'sub-repo-lab-1',
-      exerciseId: 'lab-js-retry-backoff',
+      exerciseId: 'lab-js-token-bucket',
       language: 'javascript',
       files: [
         {
-          name: 'backoff.js',
+          name: 'rateLimiter.js',
           language: 'javascript',
-          content: `function computeRetryDelayMs(attempt, baseDelayMs, maxDelayMs, jitterRatio) {
-  if (attempt < 0) throw new Error('attempt must be >= 0');
-  const raw = Math.min(maxDelayMs, baseDelayMs * Math.pow(2, attempt));
-  return Math.round(raw + raw * Math.max(0, jitterRatio));
+          content: `function createTokenBucket(capacity, refillPerSec) {
+  let tokens = capacity;
+  let lastRefillMs = null;
+  return {
+    allow(nowMs) {
+      if (lastRefillMs === null) lastRefillMs = nowMs;
+      const elapsedSec = Math.max(0, (nowMs - lastRefillMs) / 1000);
+      tokens = Math.min(capacity, tokens + elapsedSec * refillPerSec);
+      lastRefillMs = nowMs;
+      if (tokens < 1) return { allowed: false, remaining: Number(tokens.toFixed(4)) };
+      tokens -= 1;
+      return { allowed: true, remaining: Number(tokens.toFixed(4)) };
+    },
+  };
 }
-module.exports = { computeRetryDelayMs };`,
+module.exports = { createTokenBucket };`,
         },
       ],
     });
 
     const labOutcome = await repo.recordLabSubmission({
-      exerciseId: 'lab-js-retry-backoff',
-      exerciseTitle: 'Exponential Backoff & Jitter Policy',
+      exerciseId: 'lab-js-token-bucket',
+      exerciseTitle: 'Token Bucket Rate Limiter (JavaScript)',
       learningPathId: targetComp.learningPathId,
       competencyId: targetComp.id,
       language: 'javascript',
-      files: [{ name: 'backoff.js', language: 'javascript', content: '// tested' }],
+      files: [{ name: 'rateLimiter.js', language: 'javascript', content: '// tested' }],
       executionResult: execRes,
     });
     assert.equal(labOutcome.submission.executionResult.passed, true);

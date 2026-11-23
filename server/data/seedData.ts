@@ -1,6 +1,8 @@
 import type {
   AIConversation,
+  AdaptiveAssessmentSession,
   Assessment,
+  AssessmentBlueprint,
   Bookmark,
   Competency,
   CompetencyEvidence,
@@ -11,9 +13,14 @@ import type {
   LearningGoal,
   LearningPath,
   AssessmentResult,
+  PersistedKnowledgeNode,
+  PersistedMisconceptionRecord,
+  PracticeSession,
   ReferenceDocumentChunk,
   ReviewAttempt,
   ReviewSchedule,
+  TeachingInteractionLog,
+  TutoringSession,
   User,
 } from '../../shared/types';
 
@@ -34,6 +41,13 @@ export interface DatabaseState {
   reviewAttempts: ReviewAttempt[];
   labSubmissions: LabSubmission[];
   referenceChunks: ReferenceDocumentChunk[];
+  knowledgeNodes?: PersistedKnowledgeNode[];
+  misconceptions?: PersistedMisconceptionRecord[];
+  teachingInteractions?: TeachingInteractionLog[];
+  tutoringSessions?: TutoringSession[];
+  practiceSessions?: PracticeSession[];
+  assessmentBlueprints?: AssessmentBlueprint[];
+  adaptiveAssessmentSessions?: AdaptiveAssessmentSession[];
 }
 
 export function createSeedState(overrideUser?: Partial<User>): DatabaseState {
@@ -988,5 +1002,12 @@ app.MapHealthChecks("/health/ready", new HealthCheckOptions
     reviewAttempts: [],
     labSubmissions: [],
     referenceChunks,
+    knowledgeNodes: [],
+    misconceptions: [],
+    teachingInteractions: [],
+    tutoringSessions: [],
+    practiceSessions: [],
+    assessmentBlueprints: [],
+    adaptiveAssessmentSessions: [],
   };
 }

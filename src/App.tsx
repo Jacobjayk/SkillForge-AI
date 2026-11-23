@@ -238,6 +238,8 @@ export default function App() {
             workspace={workspace}
             selectedModuleId={selectedModuleId}
             onWorkspaceRefresh={loadWorkspace}
+            onOpenLesson={handleOpenLesson}
+            onOpenRetentionReview={openRetentionReview}
           />
         )}
 

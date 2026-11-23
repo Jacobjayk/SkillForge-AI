@@ -22,6 +22,9 @@ export interface MigrationCounts {
   labSubmissions: number;
   labExecutionResults: number;
   referenceDocumentChunks: number;
+  learnerKnowledgeNodes: number;
+  misconceptionRecords: number;
+  teachingInteractionLogs: number;
 }
 
 export interface JsonToPostgresMigrationPlan {
@@ -72,6 +75,9 @@ export function buildJsonToPostgresMigrationPlan(
       labSubmissions: state.labSubmissions?.length ?? 0,
       labExecutionResults: state.labSubmissions?.length ?? 0,
       referenceDocumentChunks: referenceChunks.length,
+      learnerKnowledgeNodes: state.knowledgeNodes?.length ?? 0,
+      misconceptionRecords: state.misconceptions?.length ?? 0,
+      teachingInteractionLogs: state.teachingInteractions?.length ?? 0,
     },
   };
 }
@@ -179,6 +185,7 @@ export async function migrateJsonStateToPostgres(
     }
 
     for (const ev of state.competencyEvidence ?? []) {
+      const parsedCreatedAtMs = ev.createdAt ? Date.parse(ev.createdAt) : Number.NaN;
       await tx
         .insert(schema.competencyEvidence)
         .values({
@@ -195,6 +202,11 @@ export async function migrateJsonStateToPostgres(
           passed: ev.passed ?? null,
           resultingStatus: ev.resultingStatus ?? null,
           decisionReason: ev.decisionReason ?? null,
+          evidenceScope: ev.evidenceScope ?? null,
+          sessionId: ev.sessionId ?? null,
+          ...(Number.isFinite(parsedCreatedAtMs)
+            ? { createdAt: new Date(parsedCreatedAtMs) }
+            : {}),
         })
         .onConflictDoNothing();
     }
@@ -426,6 +438,85 @@ export async function migrateJsonStateToPostgres(
             ch.embeddingDimensions ?? (validVec ? VECTOR_DIMENSIONS : null),
           embeddingVector: validVec,
           embedding: validVec,
+        })
+        .onConflictDoNothing();
+    }
+
+    for (const node of state.knowledgeNodes ?? []) {
+      await tx
+        .insert(schema.learnerKnowledgeNodes)
+        .values({
+          id: node.id,
+          userId,
+          competencyId: node.competencyId,
+          learningPathId: node.learningPathId,
+          subject: node.subject ?? null,
+          code: node.code,
+          title: node.title,
+          proficiency: node.proficiency,
+          evidenceMaturity: node.evidenceMaturity,
+          transferStatus: node.transferStatus,
+          confidenceScore: node.confidenceScore,
+          freshnessScale: node.freshnessScale,
+          freshnessStatus: node.freshnessStatus,
+          retentionFailureStreak: node.retentionFailureStreak,
+          distinctRichUnaidedSessions: node.distinctRichUnaidedSessions,
+          activeMisconceptionIds: node.activeMisconceptionIds,
+          activeMisconceptionSummaries: node.activeMisconceptionSummaries,
+          hasVerifiedRichUnaidedPass: node.hasVerifiedRichUnaidedPass,
+          appliedConfidenceCap: node.appliedConfidenceCap,
+          lastEvaluatedAt: node.lastEvaluatedAt,
+          lastDemonstratedAt: node.lastDemonstratedAt,
+          legacyStatusProjection: node.legacyStatusProjection,
+          projectionVersion: node.projectionVersion,
+          lastInputTimestamp: node.lastInputTimestamp,
+          projectedAt: node.projectedAt,
+          updatedAt: node.updatedAt,
+        })
+        .onConflictDoNothing();
+    }
+
+    for (const mis of state.misconceptions ?? []) {
+      await tx
+        .insert(schema.misconceptionRecords)
+        .values({
+          id: mis.id,
+          userId,
+          competencyId: mis.competencyId,
+          learningPathId: mis.learningPathId ?? null,
+          subject: mis.subject ?? null,
+          label: mis.label,
+          description: mis.description,
+          severity: mis.severity,
+          status: mis.status,
+          lifecycleStage: mis.lifecycleStage,
+          occurrenceCount: mis.occurrenceCount,
+          sourceEvidenceId: mis.sourceEvidenceId ?? null,
+          detectedAt: mis.detectedAt,
+          lastUpdatedAt: mis.lastUpdatedAt,
+          resolvedAt: mis.resolvedAt ?? null,
+        })
+        .onConflictDoNothing();
+    }
+
+    for (const log of state.teachingInteractions ?? []) {
+      await tx
+        .insert(schema.teachingInteractionLogs)
+        .values({
+          id: log.id,
+          userId,
+          competencyId: log.competencyId,
+          learningPathId: log.learningPathId ?? null,
+          sessionId: log.sessionId ?? null,
+          eventType: log.eventType,
+          activeTaskKind: log.activeTaskKind ?? null,
+          postRemediationState: log.postRemediationState ?? null,
+          ruleId: log.ruleId ?? null,
+          action: log.action ?? null,
+          misconceptionId: log.misconceptionId ?? null,
+          evidenceId: log.evidenceId ?? null,
+          reasonSummary: log.reasonSummary,
+          occurredAt: log.occurredAt,
         })
         .onConflictDoNothing();
     }

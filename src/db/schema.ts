@@ -1,14 +1,31 @@
 import {
   boolean,
   customType,
+  doublePrecision,
+  index,
   integer,
   jsonb,
   numeric,
   pgTable,
   text,
   timestamp,
+  uniqueIndex,
   uuid,
 } from 'drizzle-orm/pg-core';
+import type {
+  ActiveMisconceptionSummary,
+  AssessmentBlueprint,
+  AssessmentEvaluationReport,
+  AssessmentItemEvaluation,
+  AssessmentItemFull,
+  AssessmentResponseRecord,
+  PracticeAttemptRecord,
+  PracticeExerciseFull,
+  TutoringHintEntry,
+  TutoringTurnEntry,
+  TutoringVerificationTask,
+  TutoringWorkedSolution,
+} from '../../shared/types';
 
 export const pgVector768 = customType<{
   data: number[] | null;
@@ -138,6 +155,8 @@ export const competencyEvidence = pgTable('competency_evidence', {
   passed: boolean('passed'),
   resultingStatus: text('resulting_status'),
   decisionReason: text('decision_reason'),
+  evidenceScope: text('evidence_scope'),
+  sessionId: text('session_id'),
   createdAt: timestamp('created_at', { withTimezone: true }).notNull().defaultNow(),
 });
 
@@ -345,3 +364,374 @@ export const referenceDocumentChunks = pgTable('reference_document_chunks', {
   createdAt: timestamp('created_at', { withTimezone: true }).notNull().defaultNow(),
   metadataUuid: uuid('metadata_uuid'),
 });
+
+export const learnerKnowledgeNodes = pgTable(
+  'learner_knowledge_nodes',
+  {
+    id: text('id').primaryKey(),
+    userId: text('user_id')
+      .notNull()
+      .references(() => users.id, { onDelete: 'cascade' }),
+    competencyId: text('competency_id')
+      .notNull()
+      .references(() => competencies.id, { onDelete: 'cascade' }),
+    learningPathId: text('learning_path_id')
+      .notNull()
+      .references(() => learningPaths.id, { onDelete: 'cascade' }),
+    subject: text('subject'),
+    code: text('code').notNull(),
+    title: text('title').notNull(),
+    proficiency: text('proficiency').notNull(),
+    evidenceMaturity: text('evidence_maturity').notNull(),
+    transferStatus: text('transfer_status').notNull(),
+    confidenceScore: integer('confidence_score').notNull().default(0),
+    freshnessScale: doublePrecision('freshness_scale').notNull().default(0),
+    freshnessStatus: text('freshness_status')
+      .notNull()
+      .default('needs_reassessment'),
+    retentionFailureStreak: integer('retention_failure_streak')
+      .notNull()
+      .default(0),
+    distinctRichUnaidedSessions: integer('distinct_rich_unaided_sessions')
+      .notNull()
+      .default(0),
+    activeMisconceptionIds: jsonb('active_misconception_ids')
+      .$type<string[]>()
+      .notNull()
+      .default([]),
+    activeMisconceptionSummaries: jsonb('active_misconception_summaries')
+      .$type<ActiveMisconceptionSummary[]>()
+      .notNull()
+      .default([]),
+    hasVerifiedRichUnaidedPass: boolean('has_verified_rich_unaided_pass')
+      .notNull()
+      .default(false),
+    appliedConfidenceCap: integer('applied_confidence_cap').notNull().default(0),
+    lastEvaluatedAt: text('last_evaluated_at'),
+    lastDemonstratedAt: text('last_demonstrated_at'),
+    legacyStatusProjection: text('legacy_status_projection')
+      .notNull()
+      .default('not_started'),
+    projectionVersion: integer('projection_version').notNull().default(1),
+    lastInputTimestamp: text('last_input_timestamp'),
+    projectedAt: text('projected_at').notNull(),
+    updatedAt: text('updated_at').notNull(),
+  },
+  (table) => [
+    uniqueIndex('uq_knowledge_nodes_user_comp').on(
+      table.userId,
+      table.competencyId
+    ),
+    index('idx_knowledge_nodes_user_path').on(
+      table.userId,
+      table.learningPathId
+    ),
+  ]
+);
+
+export const misconceptionRecords = pgTable(
+  'misconception_records',
+  {
+    id: text('id').primaryKey(),
+    userId: text('user_id')
+      .notNull()
+      .references(() => users.id, { onDelete: 'cascade' }),
+    competencyId: text('competency_id')
+      .notNull()
+      .references(() => competencies.id, { onDelete: 'cascade' }),
+    learningPathId: text('learning_path_id').references(
+      () => learningPaths.id,
+      { onDelete: 'cascade' }
+    ),
+    subject: text('subject'),
+    label: text('label').notNull(),
+    description: text('description').notNull(),
+    severity: text('severity').notNull(),
+    status: text('status').notNull(),
+    lifecycleStage: text('lifecycle_stage').notNull(),
+    occurrenceCount: integer('occurrence_count').notNull().default(1),
+    sourceEvidenceId: text('source_evidence_id'),
+    detectedAt: text('detected_at').notNull(),
+    lastUpdatedAt: text('last_updated_at').notNull(),
+    resolvedAt: text('resolved_at'),
+  },
+  (table) => [
+    index('idx_misconceptions_user_comp').on(table.userId, table.competencyId),
+    index('idx_misconceptions_user_status').on(table.userId, table.status),
+  ]
+);
+
+export const teachingInteractionLogs = pgTable(
+  'teaching_interaction_logs',
+  {
+    id: text('id').primaryKey(),
+    userId: text('user_id')
+      .notNull()
+      .references(() => users.id, { onDelete: 'cascade' }),
+    competencyId: text('competency_id').notNull(),
+    learningPathId: text('learning_path_id'),
+    sessionId: text('session_id'),
+    eventType: text('event_type').notNull(),
+    activeTaskKind: text('active_task_kind'),
+    postRemediationState: text('post_remediation_state'),
+    ruleId: text('rule_id'),
+    action: text('action'),
+    misconceptionId: text('misconception_id'),
+    evidenceId: text('evidence_id'),
+    reasonSummary: text('reason_summary').notNull(),
+    occurredAt: text('occurred_at').notNull(),
+  },
+  (table) => [
+    index('idx_teaching_logs_user_comp_time').on(
+      table.userId,
+      table.competencyId,
+      table.occurredAt
+    ),
+  ]
+);
+
+export const tutoringSessions = pgTable(
+  'tutoring_sessions',
+  {
+    id: text('id').primaryKey(),
+    userId: text('user_id')
+      .notNull()
+      .references(() => users.id, { onDelete: 'cascade' }),
+    learningPathId: text('learning_path_id')
+      .notNull()
+      .references(() => learningPaths.id, { onDelete: 'cascade' }),
+    moduleId: text('module_id').notNull(),
+    lessonId: text('lesson_id').notNull(),
+    competencyId: text('competency_id')
+      .notNull()
+      .references(() => competencies.id, { onDelete: 'cascade' }),
+    competencyCode: text('competency_code').notNull(),
+    competencyTitle: text('competency_title').notNull(),
+    learningObjective: text('learning_objective').notNull(),
+    subject: text('subject').notNull(),
+    instructionalFormat: text('instructional_format').notNull(),
+    selectedStrategyId: text('selected_strategy_id').notNull(),
+    stage: text('stage').notNull(),
+    status: text('status').notNull(),
+    currentHintLevel: integer('current_hint_level').notNull().default(0),
+    maxHintLevelReached: integer('max_hint_level_reached').notNull().default(0),
+    substantialAssistanceUsed: boolean('substantial_assistance_used')
+      .notNull()
+      .default(false),
+    currentQuestion: text('current_question').notNull(),
+    learnerResponses: jsonb('learner_responses')
+      .$type<string[]>()
+      .notNull()
+      .default([]),
+    hintsProvided: jsonb('hints_provided')
+      .$type<TutoringHintEntry[]>()
+      .notNull()
+      .default([]),
+    misconceptionsIdentified: jsonb('misconceptions_identified')
+      .$type<string[]>()
+      .notNull()
+      .default([]),
+    turns: jsonb('turns')
+      .$type<TutoringTurnEntry[]>()
+      .notNull()
+      .default([]),
+    workedSolution: jsonb('worked_solution').$type<TutoringWorkedSolution | null>(),
+    verificationTask: jsonb('verification_task').$type<TutoringVerificationTask | null>(),
+    attemptCount: integer('attempt_count').notNull().default(0),
+    maxAttemptsBeforeWorkedSolution: integer('max_attempts_before_worked_solution')
+      .notNull()
+      .default(3),
+    verificationAttemptsCount: integer('verification_attempts_count')
+      .notNull()
+      .default(0),
+    version: integer('version').notNull().default(1),
+    processedRequestIds: jsonb('processed_request_ids')
+      .$type<string[]>()
+      .notNull()
+      .default([]),
+    createdAt: text('created_at').notNull(),
+    updatedAt: text('updated_at').notNull(),
+    completedAt: text('completed_at'),
+  },
+  (table) => [
+    index('idx_tutoring_sessions_user_comp').on(table.userId, table.competencyId),
+    index('idx_tutoring_sessions_user_status').on(
+      table.userId,
+      table.status,
+      table.updatedAt
+    ),
+  ]
+);
+
+export const practiceSessions = pgTable(
+  'practice_sessions',
+  {
+    id: text('id').primaryKey(),
+    userId: text('user_id')
+      .notNull()
+      .references(() => users.id, { onDelete: 'cascade' }),
+    learningPathId: text('learning_path_id')
+      .notNull()
+      .references(() => learningPaths.id, { onDelete: 'cascade' }),
+    moduleId: text('module_id').notNull(),
+    lessonId: text('lesson_id').notNull(),
+    competencyId: text('competency_id')
+      .notNull()
+      .references(() => competencies.id, { onDelete: 'cascade' }),
+    competencyCode: text('competency_code').notNull(),
+    competencyTitle: text('competency_title').notNull(),
+    subject: text('subject').notNull(),
+    instructionalFormat: text('instructional_format').notNull(),
+    status: text('status').notNull(),
+    currentMode: text('current_mode').notNull(),
+    currentDifficulty: text('current_difficulty').notNull(),
+    currentAssistanceLevel: text('current_assistance_level').notNull(),
+    currentHintIndex: integer('current_hint_index').notNull().default(0),
+    workedSolutionRevealedForCurrent: boolean(
+      'worked_solution_revealed_for_current'
+    )
+      .notNull()
+      .default(false),
+    currentExerciseSubmitted: boolean('current_exercise_submitted')
+      .notNull()
+      .default(false),
+    currentExercise: jsonb('current_exercise').$type<PracticeExerciseFull | null>(),
+    attempts: jsonb('attempts')
+      .$type<PracticeAttemptRecord[]>()
+      .notNull()
+      .default([]),
+    recentFingerprints: jsonb('recent_fingerprints')
+      .$type<string[]>()
+      .notNull()
+      .default([]),
+    version: integer('version').notNull().default(1),
+    processedRequestIds: jsonb('processed_request_ids')
+      .$type<string[]>()
+      .notNull()
+      .default([]),
+    createdAt: text('created_at').notNull(),
+    updatedAt: text('updated_at').notNull(),
+    completedAt: text('completed_at'),
+  },
+  (table) => [
+    index('idx_practice_sessions_user_comp').on(table.userId, table.competencyId),
+    index('idx_practice_sessions_user_status').on(
+      table.userId,
+      table.status,
+      table.updatedAt
+    ),
+  ]
+);
+
+export const assessmentBlueprints = pgTable(
+  'assessment_blueprints',
+  {
+    id: text('id').primaryKey(),
+    userId: text('user_id')
+      .notNull()
+      .references(() => users.id, { onDelete: 'cascade' }),
+    learningPathId: text('learning_path_id')
+      .notNull()
+      .references(() => learningPaths.id, { onDelete: 'cascade' }),
+    moduleId: text('module_id'),
+    competencyId: text('competency_id').references(() => competencies.id, {
+      onDelete: 'set null',
+    }),
+    subject: text('subject').notNull(),
+    instructionalFormat: text('instructional_format').notNull(),
+    isProgrammingDomain: boolean('is_programming_domain')
+      .notNull()
+      .default(false),
+    assessmentType: text('assessment_type').notNull(),
+    title: text('title').notNull(),
+    purpose: text('purpose').notNull(),
+    scopeSummary: text('scope_summary').notNull(),
+    blueprintPayload: jsonb('blueprint_payload')
+      .$type<AssessmentBlueprint>()
+      .notNull(),
+    totalItems: integer('total_items').notNull(),
+    estimatedMinutes: integer('estimated_minutes').notNull(),
+    createdAt: text('created_at').notNull(),
+    validatedAt: text('validated_at').notNull(),
+  },
+  (table) => [
+    index('idx_assessment_blueprints_user_path').on(
+      table.userId,
+      table.learningPathId,
+      table.createdAt
+    ),
+  ]
+);
+
+export const adaptiveAssessmentSessions = pgTable(
+  'adaptive_assessment_sessions',
+  {
+    id: text('id').primaryKey(),
+    userId: text('user_id')
+      .notNull()
+      .references(() => users.id, { onDelete: 'cascade' }),
+    blueprintId: text('blueprint_id')
+      .notNull()
+      .references(() => assessmentBlueprints.id, { onDelete: 'cascade' }),
+    learningPathId: text('learning_path_id')
+      .notNull()
+      .references(() => learningPaths.id, { onDelete: 'cascade' }),
+    moduleId: text('module_id'),
+    competencyId: text('competency_id').references(() => competencies.id, {
+      onDelete: 'set null',
+    }),
+    subject: text('subject').notNull(),
+    assessmentType: text('assessment_type').notNull(),
+    title: text('title').notNull(),
+    status: text('status').notNull(),
+    blueprint: jsonb('blueprint').$type<AssessmentBlueprint>().notNull(),
+    items: jsonb('items').$type<AssessmentItemFull[]>().notNull().default([]),
+    responses: jsonb('responses')
+      .$type<Record<string, AssessmentResponseRecord>>()
+      .notNull()
+      .default({}),
+    currentItemIndex: integer('current_item_index').notNull().default(0),
+    hintsUsedByItem: jsonb('hints_used_by_item')
+      .$type<Record<string, number>>()
+      .notNull()
+      .default({}),
+    selfReportedAssisted: boolean('self_reported_assisted')
+      .notNull()
+      .default(false),
+    itemEvaluations: jsonb('item_evaluations').$type<
+      AssessmentItemEvaluation[] | null
+    >(),
+    report: jsonb('report').$type<AssessmentEvaluationReport | null>(),
+    evidenceIdsRecorded: jsonb('evidence_ids_recorded')
+      .$type<string[]>()
+      .notNull()
+      .default([]),
+    version: integer('version').notNull().default(1),
+    processedRequestIds: jsonb('processed_request_ids')
+      .$type<string[]>()
+      .notNull()
+      .default([]),
+    createdAt: text('created_at').notNull(),
+    startedAt: text('started_at'),
+    expiresAt: text('expires_at'),
+    submittedAt: text('submitted_at'),
+    completedAt: text('completed_at'),
+    updatedAt: text('updated_at').notNull(),
+  },
+  (table) => [
+    index('idx_adaptive_assessment_sessions_user_path').on(
+      table.userId,
+      table.learningPathId,
+      table.updatedAt
+    ),
+    index('idx_adaptive_assessment_sessions_user_status').on(
+      table.userId,
+      table.status,
+      table.updatedAt
+    ),
+  ]
+);
+
+
+
+

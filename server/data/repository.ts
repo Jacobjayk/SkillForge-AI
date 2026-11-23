@@ -1,14 +1,19 @@
 import fs from 'fs';
 import path from 'path';
 import type {
+  AdaptiveAssessmentSession,
+  AdaptiveAssessmentStatus,
+  AdaptiveAssessmentType,
   AIConversation,
   AIConversationMessage,
   Assessment,
+  AssessmentBlueprint,
   AssessmentResult,
   Bookmark,
   Competency,
   CompetencyEvidence,
   EvidenceDimension,
+  EvidenceScopeHint,
   KnowledgeGap,
   LabExecutionResult,
   LabFile,
@@ -18,12 +23,37 @@ import type {
   LearnerProgressRecord,
   LearningGoal,
   LearningPath,
+  MisconceptionLifecycleStage,
+  PersistedKnowledgeNode,
+  PersistedMisconceptionRecord,
+  PracticeSession,
+  PracticeSessionStatus,
   ReferenceDocumentChunk,
   ReviewAttempt,
   ReviewFormat,
   ReviewSchedule,
+  TeachingInteractionLog,
+  TutoringSession,
+  TutoringSessionStatus,
   WorkspaceSnapshot,
 } from '../../shared/types';
+import { sanitizePracticeSessionForClient } from '../adaptive/practiceSelector';
+import { sanitizeAssessmentSessionForClient } from '../adaptive/assessmentLifecycle';
+import {
+  appendBoundedTeachingInteractionInList,
+  buildBoundedTeachingInteractionLog,
+  buildPersistedKnowledgeNodeProjection,
+  classifyAssessmentCompetencyProvenance,
+  classifyLabEvidenceProvenance,
+  classifyRetentionReviewProvenance,
+  normalizeExplicitEvidenceProvenance,
+  normalizePersistedMisconceptionRecord,
+  ProjectionUpdateError,
+  resolveCompetencyForEvidenceTarget,
+  upsertPersistedKnowledgeNodeInList,
+} from '../adaptive/knowledgeProjectionService';
+import { transitionMisconceptionRecord } from '../adaptive/knowledgeModel';
+import { findExerciseById } from '../labs/exercises';
 import {
   buildRecommendations,
   evaluateCompetencyTransition,
@@ -70,7 +100,8 @@ export interface LearningRepository {
   saveAssessment(assessment: Assessment): Promise<Assessment>;
   recordAssessmentResult(
     result: AssessmentResult,
-    newGaps: KnowledgeGap[]
+    newGaps: KnowledgeGap[],
+    options?: { sessionId?: string }
   ): Promise<AssessmentResult>;
   resolveKnowledgeGap(gapId: string, resolved: boolean): Promise<KnowledgeGap[]>;
   addKnowledgeGap(gap: KnowledgeGap): Promise<KnowledgeGap>;
@@ -98,12 +129,16 @@ export interface LearningRepository {
     criteriaMet: string[];
     criteriaMissed: string[];
     dimensions: Partial<Record<EvidenceDimension, number>>;
+    evidenceScope?: EvidenceScopeHint;
+    verificationType?: CompetencyEvidence['verificationType'];
+    sessionId?: string;
   }): Promise<{
     schedule: ReviewSchedule;
     attempt: ReviewAttempt;
     competency: Competency;
     evidence: CompetencyEvidence;
     gapCreated?: KnowledgeGap;
+    knowledgeNode?: PersistedKnowledgeNode;
   }>;
   recordLabSubmission(input: {
     exerciseId: string;
@@ -114,10 +149,12 @@ export interface LearningRepository {
     files: LabFile[];
     executionResult: LabExecutionResult;
     aiAdvisoryReview?: string;
+    sessionId?: string;
   }): Promise<{
     submission: LabSubmission;
     evidence?: CompetencyEvidence;
     competency?: Competency;
+    knowledgeNode?: PersistedKnowledgeNode;
   }>;
   attachLabAdvisoryReview(
     submissionId: string,
@@ -134,18 +171,349 @@ export interface LearningRepository {
     allowKeywordFallback?: boolean;
     limit?: number;
   }): Promise<ReferenceDocumentChunk[]>;
+  getKnowledgeNode(competencyId: string): Promise<PersistedKnowledgeNode | null>;
+  listKnowledgeNodes(filter?: {
+    learningPathId?: string;
+    subject?: string;
+  }): Promise<PersistedKnowledgeNode[]>;
+  saveKnowledgeNode(
+    node: PersistedKnowledgeNode,
+    options?: { expectedVersion?: number }
+  ): Promise<PersistedKnowledgeNode>;
+  recomputeKnowledgeNode(
+    competencyId: string,
+    options?: { nowIso?: string; expectedVersion?: number }
+  ): Promise<PersistedKnowledgeNode>;
+  getMisconception(
+    misconceptionId: string
+  ): Promise<PersistedMisconceptionRecord | null>;
+  listMisconceptions(filter?: {
+    competencyId?: string;
+    learningPathId?: string;
+    includeResolved?: boolean;
+  }): Promise<PersistedMisconceptionRecord[]>;
+  saveMisconception(
+    input: Omit<PersistedMisconceptionRecord, 'userId' | 'lifecycleStage'> & {
+      userId?: string;
+      lifecycleStage?: MisconceptionLifecycleStage;
+      recomputeNode?: boolean;
+    }
+  ): Promise<PersistedMisconceptionRecord>;
+  transitionMisconception(
+    misconceptionId: string,
+    action:
+      | 'start_remediation'
+      | 'submit_remediation'
+      | 'verify_resolved'
+      | 'fail_verification'
+      | 're_detect',
+    timestamp?: string
+  ): Promise<PersistedMisconceptionRecord>;
+  saveTeachingInteraction(
+    entry: Omit<TeachingInteractionLog, 'id' | 'userId' | 'occurredAt'> & {
+      id?: string;
+      userId?: string;
+      occurredAt?: string;
+    }
+  ): Promise<TeachingInteractionLog>;
+  listTeachingInteractions(filter?: {
+    competencyId?: string;
+    learningPathId?: string;
+    limit?: number;
+  }): Promise<TeachingInteractionLog[]>;
+  recordCompetencyEvidence(input: {
+    id?: string;
+    competencyId?: string;
+    objectiveId?: string;
+    objectiveToCompetencyId?: ReadonlyMap<string, string>;
+    sourceType: CompetencyEvidence['sourceType'];
+    sourceId: string;
+    verificationType: CompetencyEvidence['verificationType'];
+    assisted: boolean;
+    evidenceScope?: EvidenceScopeHint;
+    dimension?: EvidenceDimension;
+    score: number;
+    passed?: boolean;
+    summary: string;
+    sessionId?: string;
+    createdAt?: string;
+  }): Promise<{
+    evidence: CompetencyEvidence;
+    competency: Competency;
+    knowledgeNode: PersistedKnowledgeNode;
+  }>;
+  getTutoringSession(sessionId: string): Promise<TutoringSession | null>;
+  listTutoringSessions(filter?: {
+    learningPathId?: string;
+    moduleId?: string;
+    lessonId?: string;
+    competencyId?: string;
+    status?: TutoringSessionStatus;
+    limit?: number;
+  }): Promise<TutoringSession[]>;
+  createTutoringSession(session: TutoringSession): Promise<TutoringSession>;
+  updateTutoringSession(
+    session: TutoringSession,
+    options?: { expectedVersion?: number }
+  ): Promise<TutoringSession>;
+  getPracticeSession(sessionId: string): Promise<PracticeSession | null>;
+  listPracticeSessions(filter?: {
+    learningPathId?: string;
+    moduleId?: string;
+    lessonId?: string;
+    competencyId?: string;
+    status?: PracticeSessionStatus;
+    limit?: number;
+  }): Promise<PracticeSession[]>;
+  createPracticeSession(session: PracticeSession): Promise<PracticeSession>;
+  updatePracticeSession(
+    session: PracticeSession,
+    options?: { expectedVersion?: number }
+  ): Promise<PracticeSession>;
+  createAssessmentBlueprint(
+    blueprint: AssessmentBlueprint
+  ): Promise<AssessmentBlueprint>;
+  getAssessmentBlueprint(blueprintId: string): Promise<AssessmentBlueprint | null>;
+  listAssessmentBlueprints(filter?: {
+    learningPathId?: string;
+    moduleId?: string;
+    competencyId?: string;
+    assessmentType?: AdaptiveAssessmentType;
+    limit?: number;
+  }): Promise<AssessmentBlueprint[]>;
+  createAdaptiveAssessmentSession(
+    session: AdaptiveAssessmentSession
+  ): Promise<AdaptiveAssessmentSession>;
+  getAdaptiveAssessmentSession(
+    sessionId: string
+  ): Promise<AdaptiveAssessmentSession | null>;
+  listAdaptiveAssessmentSessions(filter?: {
+    learningPathId?: string;
+    moduleId?: string;
+    competencyId?: string;
+    status?: AdaptiveAssessmentStatus;
+    assessmentType?: AdaptiveAssessmentType;
+    limit?: number;
+  }): Promise<AdaptiveAssessmentSession[]>;
+  updateAdaptiveAssessmentSession(
+    session: AdaptiveAssessmentSession,
+    options?: { expectedVersion?: number }
+  ): Promise<AdaptiveAssessmentSession>;
   resetToSeed(): Promise<WorkspaceSnapshot>;
+}
+
+export class ConcurrentSessionUpdateError extends Error {
+  readonly statusCode = 409;
+  readonly code = 'CONCURRENT_SESSION_UPDATE';
+  constructor(message = 'Tutoring session was modified concurrently. Please reload and retry.') {
+    super(message);
+    this.name = 'ConcurrentSessionUpdateError';
+  }
+}
+
+export const MAX_TUTORING_SESSIONS_IN_STATE = 50;
+export const MAX_TUTORING_TURNS = 40;
+export const MAX_TUTORING_HINTS = 20;
+export const MAX_TUTORING_RESPONSES = 25;
+export const MAX_TUTORING_MISCONCEPTIONS = 20;
+export const MAX_TUTORING_REQUEST_IDS = 30;
+
+export function normalizeBoundedTutoringSession(
+  session: TutoringSession,
+  userIdOverride?: string
+): TutoringSession {
+  const uniqueMisconceptions = Array.from(
+    new Set(
+      (session.misconceptionsIdentified ?? [])
+        .map((m) => String(m).trim().slice(0, 200))
+        .filter(Boolean)
+    )
+  ).slice(-MAX_TUTORING_MISCONCEPTIONS);
+
+  const uniqueReqIds = Array.from(
+    new Set(
+      (session.processedRequestIds ?? [])
+        .map((id) => String(id).trim().slice(0, 128))
+        .filter(Boolean)
+    )
+  ).slice(-MAX_TUTORING_REQUEST_IDS);
+
+  return {
+    ...session,
+    userId: userIdOverride ?? session.userId,
+    currentQuestion: String(session.currentQuestion ?? '').slice(0, 2000),
+    learnerResponses: (session.learnerResponses ?? [])
+      .map((r) => String(r).slice(0, 4000))
+      .slice(-MAX_TUTORING_RESPONSES),
+    hintsProvided: (session.hintsProvided ?? []).slice(-MAX_TUTORING_HINTS),
+    misconceptionsIdentified: uniqueMisconceptions,
+    turns: (session.turns ?? []).slice(-MAX_TUTORING_TURNS),
+    processedRequestIds: uniqueReqIds,
+    version:
+      typeof session.version === 'number' && Number.isFinite(session.version) && session.version >= 1
+        ? Math.floor(session.version)
+        : 1,
+  };
+}
+
+export const MAX_PRACTICE_SESSIONS_IN_STATE = 50;
+export const MAX_PRACTICE_ATTEMPTS = 30;
+export const MAX_PRACTICE_FINGERPRINTS = 25;
+export const MAX_PRACTICE_REQUEST_IDS = 40;
+
+export function normalizeBoundedPracticeSession(
+  session: PracticeSession,
+  userIdOverride?: string
+): PracticeSession {
+  const uniqueFingerprints = Array.from(
+    new Set(
+      (session.recentFingerprints ?? [])
+        .map((fp) => String(fp).trim().slice(0, 180))
+        .filter(Boolean)
+    )
+  ).slice(-MAX_PRACTICE_FINGERPRINTS);
+
+  const uniqueReqIds = Array.from(
+    new Set(
+      (session.processedRequestIds ?? [])
+        .map((id) => String(id).trim().slice(0, 128))
+        .filter(Boolean)
+    )
+  ).slice(-MAX_PRACTICE_REQUEST_IDS);
+
+  return {
+    ...session,
+    userId: userIdOverride ?? session.userId,
+    attempts: (session.attempts ?? []).slice(-MAX_PRACTICE_ATTEMPTS),
+    recentFingerprints: uniqueFingerprints,
+    processedRequestIds: uniqueReqIds,
+    version:
+      typeof session.version === 'number' &&
+      Number.isFinite(session.version) &&
+      session.version >= 1
+        ? Math.floor(session.version)
+        : 1,
+  };
+}
+
+export const MAX_ASSESSMENT_BLUEPRINTS_IN_STATE = 50;
+export const MAX_ADAPTIVE_ASSESSMENT_SESSIONS_IN_STATE = 50;
+export const MAX_ASSESSMENT_REQUEST_IDS = 50;
+
+export function normalizeBoundedAssessmentBlueprint(
+  blueprint: AssessmentBlueprint,
+  userIdOverride?: string
+): AssessmentBlueprint {
+  return {
+    ...blueprint,
+    userId: userIdOverride ?? blueprint.userId,
+    title: String(blueprint.title ?? '').trim().slice(0, 200),
+    purpose: String(blueprint.purpose ?? '').trim().slice(0, 600),
+    scopeSummary: String(blueprint.scopeSummary ?? '').trim().slice(0, 600),
+    objectives: (blueprint.objectives ?? []).slice(0, 32),
+  };
+}
+
+export function normalizeBoundedAdaptiveAssessmentSession(
+  session: AdaptiveAssessmentSession,
+  userIdOverride?: string
+): AdaptiveAssessmentSession {
+  const uniqueReqIds = Array.from(
+    new Set(
+      (session.processedRequestIds ?? [])
+        .map((id) => String(id).trim().slice(0, 128))
+        .filter(Boolean)
+    )
+  ).slice(-MAX_ASSESSMENT_REQUEST_IDS);
+
+  const uniqueEvidenceIds = Array.from(
+    new Set(
+      (session.evidenceIdsRecorded ?? [])
+        .map((id) => String(id).trim().slice(0, 128))
+        .filter(Boolean)
+    )
+  ).slice(-40);
+
+  return {
+    ...session,
+    userId: userIdOverride ?? session.userId,
+    title: String(session.title ?? '').trim().slice(0, 200),
+    blueprint: normalizeBoundedAssessmentBlueprint(
+      session.blueprint,
+      userIdOverride ?? session.userId
+    ),
+    items: (session.items ?? []).slice(0, 20),
+    responses: session.responses ?? {},
+    hintsUsedByItem: session.hintsUsedByItem ?? {},
+    evidenceIdsRecorded: uniqueEvidenceIds,
+    ...(session.itemEvaluations
+      ? { itemEvaluations: session.itemEvaluations.slice(0, 20) }
+      : {}),
+    processedRequestIds: uniqueReqIds,
+    version:
+      typeof session.version === 'number' &&
+      Number.isFinite(session.version) &&
+      session.version >= 1
+        ? Math.floor(session.version)
+        : 1,
+  };
 }
 
 const DEFAULT_DATA_DIR = path.resolve(process.cwd(), '.skillforge-data');
 const DEFAULT_DB_FILE = path.join(DEFAULT_DATA_DIR, 'db.json');
 
-export function ensureReviewSchedulesInState(db: DatabaseState): boolean {
-  let changed = false;
+export function ensureAdaptiveStateCollections(db: DatabaseState): void {
   db.reviewSchedules ??= [];
   db.reviewAttempts ??= [];
   db.labSubmissions ??= [];
   db.referenceChunks ??= [];
+  db.knowledgeNodes ??= [];
+  db.misconceptions ??= [];
+  db.teachingInteractions ??= [];
+  db.tutoringSessions ??= [];
+  db.practiceSessions ??= [];
+  db.assessmentBlueprints ??= [];
+  db.adaptiveAssessmentSessions ??= [];
+}
+
+export function recomputeKnowledgeNodeInState(
+  db: DatabaseState,
+  competencyId: string,
+  options?: { nowIso?: string; expectedVersion?: number }
+): PersistedKnowledgeNode {
+  ensureAdaptiveStateCollections(db);
+  const comp = db.competencies.find((c) => c.id === competencyId);
+  if (!comp) {
+    throw new ProjectionUpdateError(
+      `Competency ${competencyId} not found for knowledge node projection.`,
+      false
+    );
+  }
+  const parentPath = db.learningPaths.find((p) => p.id === comp.learningPathId);
+  const existingNode = db.knowledgeNodes!.find(
+    (n) => n.competencyId === competencyId
+  );
+  const projected = buildPersistedKnowledgeNodeProjection({
+    userId: db.user.id,
+    competency: comp,
+    subject: parentPath?.subject,
+    evidence: db.competencyEvidence,
+    misconceptions: db.misconceptions,
+    nowIso: options?.nowIso ?? new Date().toISOString(),
+    existingNode,
+  });
+  return upsertPersistedKnowledgeNodeInList(
+    db.knowledgeNodes!,
+    projected,
+    options?.expectedVersion !== undefined
+      ? { expectedVersion: options.expectedVersion }
+      : undefined
+  );
+}
+
+export function ensureReviewSchedulesInState(db: DatabaseState): boolean {
+  let changed = false;
+  ensureAdaptiveStateCollections(db);
 
   const existingByComp = new Set(db.reviewSchedules.map((s) => s.competencyId));
   for (const comp of db.competencies) {
@@ -196,7 +564,7 @@ export class FileLearningRepository implements LearningRepository {
     const parsed = JSON.parse(raw) as DatabaseState;
     const seed = createSeedState();
 
-    // Non-destructive Phase 3 schema upgrade for existing local workspaces
+    // Non-destructive schema upgrade for existing local workspaces (preserves historical evidence as-is)
     parsed.reviewSchedules ??= seed.reviewSchedules;
     parsed.reviewAttempts ??= [];
     parsed.labSubmissions ??= [];
@@ -249,6 +617,17 @@ export class FileLearningRepository implements LearningRepository {
       reviewSchedules: db.reviewSchedules,
       reviewAttempts: db.reviewAttempts,
       labSubmissions: db.labSubmissions,
+      knowledgeNodes: db.knowledgeNodes ?? [],
+      misconceptions: db.misconceptions ?? [],
+      teachingInteractions: db.teachingInteractions ?? [],
+      tutoringSessions: db.tutoringSessions ?? [],
+      practiceSessions: (db.practiceSessions ?? []).map(
+        sanitizePracticeSessionForClient
+      ),
+      assessmentBlueprints: db.assessmentBlueprints ?? [],
+      adaptiveAssessmentSessions: (db.adaptiveAssessmentSessions ?? []).map(
+        sanitizeAssessmentSessionForClient
+      ),
       recommendations,
       authMode: 'local_workspace',
       storageNotice: {
@@ -343,6 +722,27 @@ export class FileLearningRepository implements LearningRepository {
       );
       db.reviewAttempts = db.reviewAttempts.filter(
         (a) => a.learningPathId !== pathId
+      );
+      db.knowledgeNodes = (db.knowledgeNodes ?? []).filter(
+        (n) => n.learningPathId !== pathId && !removedCompIds.has(n.competencyId)
+      );
+      db.misconceptions = (db.misconceptions ?? []).filter(
+        (m) => m.learningPathId !== pathId && !removedCompIds.has(m.competencyId)
+      );
+      db.teachingInteractions = (db.teachingInteractions ?? []).filter(
+        (t) => t.learningPathId !== pathId && !removedCompIds.has(t.competencyId)
+      );
+      db.tutoringSessions = (db.tutoringSessions ?? []).filter(
+        (s) => s.learningPathId !== pathId && !removedCompIds.has(s.competencyId)
+      );
+      db.practiceSessions = (db.practiceSessions ?? []).filter(
+        (s) => s.learningPathId !== pathId && !removedCompIds.has(s.competencyId)
+      );
+      db.assessmentBlueprints = (db.assessmentBlueprints ?? []).filter(
+        (b) => b.learningPathId !== pathId
+      );
+      db.adaptiveAssessmentSessions = (db.adaptiveAssessmentSessions ?? []).filter(
+        (s) => s.learningPathId !== pathId
       );
     });
   }
@@ -489,9 +889,11 @@ export class FileLearningRepository implements LearningRepository {
 
   async recordAssessmentResult(
     result: AssessmentResult,
-    newGaps: KnowledgeGap[]
+    newGaps: KnowledgeGap[],
+    options?: { sessionId?: string }
   ): Promise<AssessmentResult> {
     return this.mutate((db) => {
+      ensureAdaptiveStateCollections(db);
       db.assessmentResults.unshift(result);
 
       const assessment = db.assessments.find((a) => a.id === result.assessmentId);
@@ -506,13 +908,6 @@ export class FileLearningRepository implements LearningRepository {
             assessedTopics.add(crit.toLowerCase());
           }
         }
-        const hasRubricVerification = result.questionEvaluations.some(
-          (q) => q.verificationMethod === 'ai_rubric'
-        );
-        const evidenceScope =
-          hasRubricVerification && result.questionEvaluations.length >= 2
-            ? 'mixed_or_practical'
-            : 'objective_only';
 
         const competencyScores = new Map<
           string,
@@ -538,6 +933,12 @@ export class FileLearningRepository implements LearningRepository {
           if (!comp) continue;
           const pct =
             totals.max > 0 ? Math.round((totals.earned / totals.max) * 100) : 0;
+          const compProvenance = classifyAssessmentCompetencyProvenance({
+            assessment,
+            result,
+            competencyId: compId,
+          });
+
           if (pct >= 80 && result.passed && !result.assisted) {
             verifiedHighCompIds.add(compId);
           }
@@ -547,7 +948,7 @@ export class FileLearningRepository implements LearningRepository {
             score: pct,
             assisted: result.assisted,
             passed: result.passed,
-            evidenceScope,
+            evidenceScope: compProvenance.evidenceScope,
             dimensions: {
               conceptual_understanding: result.conceptualUnderstandingScore,
               practical_implementation: result.practicalImplementationScore,
@@ -570,24 +971,34 @@ export class FileLearningRepository implements LearningRepository {
             competencyId: compId,
             sourceType: 'assessment',
             sourceId: result.id,
-            verificationType: result.questionEvaluations.every(
-              (q) => q.verificationMethod === 'deterministic'
-            )
-              ? 'deterministic'
-              : 'ai_rubric',
+            verificationType: compProvenance.verificationType,
             assisted: result.assisted,
             summary: `[${comp.code}] ${comp.title} — Assessment "${assessment.title}" scored ${pct}% (${result.passed ? 'Passed' : 'Needs remediation'}).`,
             score: pct,
-            dimension:
-              evidenceScope === 'objective_only'
-                ? 'conceptual_understanding'
-                : 'practical_implementation',
+            dimension: compProvenance.dimension,
             passed: result.passed,
             resultingStatus: decision.newStatus,
             decisionReason: decision.decisionReason,
+            evidenceScope: compProvenance.evidenceScope,
+            ...(options?.sessionId ? { sessionId: options.sessionId } : {}),
             createdAt: now,
           };
           db.competencyEvidence.unshift(ev);
+
+          recomputeKnowledgeNodeInState(db, compId, { nowIso: now });
+          db.teachingInteractions = appendBoundedTeachingInteractionInList(
+            db.teachingInteractions!,
+            buildBoundedTeachingInteractionLog({
+              userId: db.user.id,
+              competencyId: compId,
+              learningPathId: comp.learningPathId,
+              sessionId: options?.sessionId,
+              eventType: 'evidence_recorded',
+              evidenceId: ev.id,
+              reasonSummary: ev.summary,
+              occurredAt: now,
+            })
+          );
         }
 
         ensureReviewSchedulesInState(db);
@@ -706,14 +1117,19 @@ export class FileLearningRepository implements LearningRepository {
     criteriaMet: string[];
     criteriaMissed: string[];
     dimensions: Partial<Record<EvidenceDimension, number>>;
+    evidenceScope?: EvidenceScopeHint;
+    verificationType?: CompetencyEvidence['verificationType'];
+    sessionId?: string;
   }): Promise<{
     schedule: ReviewSchedule;
     attempt: ReviewAttempt;
     competency: Competency;
     evidence: CompetencyEvidence;
     gapCreated?: KnowledgeGap;
+    knowledgeNode?: PersistedKnowledgeNode;
   }> {
     return this.mutate((db) => {
+      ensureAdaptiveStateCollections(db);
       const schedIdx = db.reviewSchedules.findIndex(
         (s) => s.id === input.scheduleId
       );
@@ -727,12 +1143,19 @@ export class FileLearningRepository implements LearningRepository {
       }
 
       const now = new Date().toISOString();
+      const provenance = classifyRetentionReviewProvenance({
+        format: input.format,
+        assisted: input.assisted,
+        evidenceScope: input.evidenceScope,
+        verificationType: input.verificationType,
+      });
+
       const decision = evaluateCompetencyTransition(comp, {
         sourceType: 'retention_review',
         score: input.scorePercent,
         assisted: input.assisted,
         passed: input.passed,
-        evidenceScope: 'mixed_or_practical',
+        evidenceScope: provenance.evidenceScope,
         dimensions: {
           knowledge_retention: input.scorePercent,
           ...input.dimensions,
@@ -788,7 +1211,7 @@ export class FileLearningRepository implements LearningRepository {
         competencyId: comp.id,
         sourceType: 'retention_review',
         sourceId: attempt.id,
-        verificationType: 'ai_rubric',
+        verificationType: provenance.verificationType,
         assisted: input.assisted,
         summary: `[${comp.code}] Spaced repetition (${input.format.replace(/_/g, ' ')}) scored ${input.scorePercent}% — ${decision.decisionReason}`,
         score: input.scorePercent,
@@ -796,6 +1219,8 @@ export class FileLearningRepository implements LearningRepository {
         passed: input.passed,
         resultingStatus: decision.newStatus,
         decisionReason: decision.decisionReason,
+        evidenceScope: provenance.evidenceScope,
+        ...(input.sessionId ? { sessionId: input.sessionId } : {}),
         createdAt: now,
       };
       db.competencyEvidence.unshift(evidence);
@@ -826,12 +1251,30 @@ export class FileLearningRepository implements LearningRepository {
         }
       }
 
+      const knowledgeNode = recomputeKnowledgeNodeInState(db, comp.id, {
+        nowIso: now,
+      });
+      db.teachingInteractions = appendBoundedTeachingInteractionInList(
+        db.teachingInteractions!,
+        buildBoundedTeachingInteractionLog({
+          userId: db.user.id,
+          competencyId: comp.id,
+          learningPathId: comp.learningPathId,
+          sessionId: input.sessionId,
+          eventType: 'evidence_recorded',
+          evidenceId: evidence.id,
+          reasonSummary: evidence.summary,
+          occurredAt: now,
+        })
+      );
+
       return {
         schedule: nextSchedule,
         attempt,
         competency: comp,
         evidence,
         gapCreated,
+        knowledgeNode,
       };
     });
   }
@@ -845,12 +1288,15 @@ export class FileLearningRepository implements LearningRepository {
     files: LabFile[];
     executionResult: LabExecutionResult;
     aiAdvisoryReview?: string;
+    sessionId?: string;
   }): Promise<{
     submission: LabSubmission;
     evidence?: CompetencyEvidence;
     competency?: Competency;
+    knowledgeNode?: PersistedKnowledgeNode;
   }> {
     return this.mutate((db) => {
+      ensureAdaptiveStateCollections(db);
       const now = input.executionResult.executedAt || new Date().toISOString();
       const submission: LabSubmission = {
         id: input.executionResult.submissionId,
@@ -867,60 +1313,94 @@ export class FileLearningRepository implements LearningRepository {
       };
 
       let evidence: CompetencyEvidence | undefined;
-      let targetComp = input.competencyId
+      let knowledgeNode: PersistedKnowledgeNode | undefined;
+      const targetComp = input.competencyId
         ? db.competencies.find((c) => c.id === input.competencyId)
         : undefined;
 
-      if (
-        targetComp &&
-        input.executionResult.status !== 'unavailable_runtime' &&
-        input.executionResult.totalTests > 0
-      ) {
+      const labProv = classifyLabEvidenceProvenance({
+        exerciseId: input.exerciseId,
+        isCuratedExercise: Boolean(findExerciseById(input.exerciseId)),
+        competencyId: targetComp?.id,
+        executionResult: input.executionResult,
+      });
+
+      if (targetComp && labProv.shouldRecordEvidence) {
         const testScore = Math.round(
           (input.executionResult.passedTests /
             input.executionResult.totalTests) *
             100
         );
-        const decision = evaluateCompetencyTransition(targetComp, {
-          sourceType: 'practical_lab',
-          score: testScore,
-          assisted: false,
-          passed: input.executionResult.passed,
-          evidenceScope: 'mixed_or_practical',
-          dimensions: {
-            practical_implementation: testScore,
-            independent_problem_solving: testScore,
-          },
-        });
 
-        targetComp.status = decision.newStatus;
-        targetComp.confidenceScore = decision.confidenceScore;
-        targetComp.dimensionScores = decision.dimensionScores;
-        targetComp.independentDemonstrationsCount =
-          decision.independentDemonstrationsCount;
-        targetComp.retentionFailureStreak = decision.retentionFailureStreak;
-        targetComp.lastTransitionReason = decision.decisionReason;
-        targetComp.lastEvaluatedAt = now;
+        let resultingStatus = targetComp.status;
+        let decisionReason =
+          'Custom/uncurated lab smoke run recorded as self_check only; no mastery promotion.';
+
+        if (labProv.allowLegacyCompetencyPromotion) {
+          const decision = evaluateCompetencyTransition(targetComp, {
+            sourceType: 'practical_lab',
+            score: testScore,
+            assisted: false,
+            passed: input.executionResult.passed,
+            evidenceScope: labProv.evidenceScope,
+            dimensions: {
+              practical_implementation: testScore,
+              independent_problem_solving: testScore,
+            },
+          });
+
+          targetComp.status = decision.newStatus;
+          targetComp.confidenceScore = decision.confidenceScore;
+          targetComp.dimensionScores = decision.dimensionScores;
+          targetComp.independentDemonstrationsCount =
+            decision.independentDemonstrationsCount;
+          targetComp.retentionFailureStreak = decision.retentionFailureStreak;
+          targetComp.lastTransitionReason = decision.decisionReason;
+          targetComp.lastEvaluatedAt = now;
+          resultingStatus = decision.newStatus;
+          decisionReason = decision.decisionReason;
+        }
 
         evidence = {
           id: `ev-lab-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
           userId: db.user.id,
           competencyId: targetComp.id,
-          sourceType: 'practical_lab',
+          sourceType: labProv.sourceType,
           sourceId: submission.id,
-          verificationType: 'sandbox_execution',
+          verificationType: labProv.verificationType,
           assisted: false,
-          summary: `[${targetComp.code}] Practical lab "${input.exerciseTitle}" (${input.language}): ${input.executionResult.passedTests}/${input.executionResult.totalTests} tests passed (${input.executionResult.status}).`,
+          summary: `[${targetComp.code}] ${labProv.sourceType === 'practical_lab' ? 'Practical lab' : 'Custom lab self-check'} "${input.exerciseTitle}" (${input.language}): ${input.executionResult.passedTests}/${input.executionResult.totalTests} tests passed (${input.executionResult.status}).`,
           score: testScore,
-          dimension: 'practical_implementation',
-          passed: input.executionResult.passed,
-          resultingStatus: decision.newStatus,
-          decisionReason: decision.decisionReason,
+          dimension: labProv.dimension,
+          passed: labProv.allowLegacyCompetencyPromotion
+            ? input.executionResult.passed
+            : false,
+          resultingStatus,
+          decisionReason,
+          evidenceScope: labProv.evidenceScope,
+          ...(input.sessionId ? { sessionId: input.sessionId } : {}),
           createdAt: now,
         };
         submission.competencyEvidenceId = evidence.id;
         db.competencyEvidence.unshift(evidence);
         ensureReviewSchedulesInState(db);
+
+        knowledgeNode = recomputeKnowledgeNodeInState(db, targetComp.id, {
+          nowIso: now,
+        });
+        db.teachingInteractions = appendBoundedTeachingInteractionInList(
+          db.teachingInteractions!,
+          buildBoundedTeachingInteractionLog({
+            userId: db.user.id,
+            competencyId: targetComp.id,
+            learningPathId: targetComp.learningPathId,
+            sessionId: input.sessionId,
+            eventType: 'evidence_recorded',
+            evidenceId: evidence.id,
+            reasonSummary: evidence.summary,
+            occurredAt: now,
+          })
+        );
       }
 
       db.labSubmissions.unshift(submission);
@@ -928,7 +1408,7 @@ export class FileLearningRepository implements LearningRepository {
         db.labSubmissions = db.labSubmissions.slice(0, 40);
       }
 
-      return { submission, evidence, competency: targetComp };
+      return { submission, evidence, competency: targetComp, knowledgeNode };
     });
   }
 
@@ -993,10 +1473,667 @@ export class FileLearningRepository implements LearningRepository {
       .map((x) => x.chunk);
   }
 
+  async getKnowledgeNode(
+    competencyId: string
+  ): Promise<PersistedKnowledgeNode | null> {
+    const db = this.ensureFile();
+    return (
+      (db.knowledgeNodes ?? []).find((n) => n.competencyId === competencyId) ??
+      null
+    );
+  }
+
+  async listKnowledgeNodes(filter?: {
+    learningPathId?: string;
+    subject?: string;
+  }): Promise<PersistedKnowledgeNode[]> {
+    const db = this.ensureFile();
+    return (db.knowledgeNodes ?? []).filter(
+      (n) =>
+        (!filter?.learningPathId || n.learningPathId === filter.learningPathId) &&
+        (!filter?.subject || n.subject === filter.subject)
+    );
+  }
+
+  async saveKnowledgeNode(
+    node: PersistedKnowledgeNode,
+    options?: { expectedVersion?: number }
+  ): Promise<PersistedKnowledgeNode> {
+    return this.mutate((db) => {
+      ensureAdaptiveStateCollections(db);
+      return upsertPersistedKnowledgeNodeInList(
+        db.knowledgeNodes!,
+        { ...node, userId: db.user.id },
+        options
+      );
+    });
+  }
+
+  async recomputeKnowledgeNode(
+    competencyId: string,
+    options?: { nowIso?: string; expectedVersion?: number }
+  ): Promise<PersistedKnowledgeNode> {
+    return this.mutate((db) =>
+      recomputeKnowledgeNodeInState(db, competencyId, options)
+    );
+  }
+
+  async getMisconception(
+    misconceptionId: string
+  ): Promise<PersistedMisconceptionRecord | null> {
+    const db = this.ensureFile();
+    return (
+      (db.misconceptions ?? []).find((m) => m.id === misconceptionId) ?? null
+    );
+  }
+
+  async listMisconceptions(filter?: {
+    competencyId?: string;
+    learningPathId?: string;
+    includeResolved?: boolean;
+  }): Promise<PersistedMisconceptionRecord[]> {
+    const db = this.ensureFile();
+    const includeResolved = filter?.includeResolved ?? true;
+    return (db.misconceptions ?? []).filter(
+      (m) =>
+        (!filter?.competencyId || m.competencyId === filter.competencyId) &&
+        (!filter?.learningPathId || m.learningPathId === filter.learningPathId) &&
+        (includeResolved || m.status !== 'resolved')
+    );
+  }
+
+  async saveMisconception(
+    input: Omit<PersistedMisconceptionRecord, 'userId' | 'lifecycleStage'> & {
+      userId?: string;
+      lifecycleStage?: MisconceptionLifecycleStage;
+      recomputeNode?: boolean;
+    }
+  ): Promise<PersistedMisconceptionRecord> {
+    return this.mutate((db) => {
+      ensureAdaptiveStateCollections(db);
+      const record = normalizePersistedMisconceptionRecord({
+        ...input,
+        userId: db.user.id,
+      });
+      const idx = db.misconceptions!.findIndex((m) => m.id === record.id);
+      if (idx >= 0) {
+        db.misconceptions![idx] = record;
+      } else {
+        db.misconceptions!.unshift(record);
+      }
+
+      if (input.recomputeNode !== false) {
+        if (db.competencies.some((c) => c.id === record.competencyId)) {
+          recomputeKnowledgeNodeInState(db, record.competencyId, {
+            nowIso: record.lastUpdatedAt,
+          });
+        }
+      }
+      return record;
+    });
+  }
+
+  async transitionMisconception(
+    misconceptionId: string,
+    action:
+      | 'start_remediation'
+      | 'submit_remediation'
+      | 'verify_resolved'
+      | 'fail_verification'
+      | 're_detect',
+    timestamp?: string
+  ): Promise<PersistedMisconceptionRecord> {
+    return this.mutate((db) => {
+      ensureAdaptiveStateCollections(db);
+      const idx = db.misconceptions!.findIndex((m) => m.id === misconceptionId);
+      if (idx === -1) {
+        throw new Error(`Misconception ${misconceptionId} not found`);
+      }
+      const existing = db.misconceptions![idx];
+      const now = timestamp || new Date().toISOString();
+      const transitioned = transitionMisconceptionRecord(existing, action, now);
+      const updated = normalizePersistedMisconceptionRecord({
+        ...existing,
+        ...transitioned,
+        userId: db.user.id,
+      });
+      db.misconceptions![idx] = updated;
+
+      if (db.competencies.some((c) => c.id === updated.competencyId)) {
+        recomputeKnowledgeNodeInState(db, updated.competencyId, { nowIso: now });
+      }
+      db.teachingInteractions = appendBoundedTeachingInteractionInList(
+        db.teachingInteractions!,
+        buildBoundedTeachingInteractionLog({
+          userId: db.user.id,
+          competencyId: updated.competencyId,
+          learningPathId: updated.learningPathId,
+          eventType: 'misconception_transition',
+          misconceptionId: updated.id,
+          reasonSummary: `Misconception "${updated.label}" transitioned via ${action} to ${updated.status} (${updated.lifecycleStage}).`,
+          occurredAt: now,
+        })
+      );
+
+      return updated;
+    });
+  }
+
+  async saveTeachingInteraction(
+    entry: Omit<TeachingInteractionLog, 'id' | 'userId' | 'occurredAt'> & {
+      id?: string;
+      userId?: string;
+      occurredAt?: string;
+    }
+  ): Promise<TeachingInteractionLog> {
+    return this.mutate((db) => {
+      ensureAdaptiveStateCollections(db);
+      const log = buildBoundedTeachingInteractionLog({
+        ...entry,
+        userId: db.user.id,
+      });
+      db.teachingInteractions = appendBoundedTeachingInteractionInList(
+        db.teachingInteractions!,
+        log
+      );
+      return log;
+    });
+  }
+
+  async listTeachingInteractions(filter?: {
+    competencyId?: string;
+    learningPathId?: string;
+    limit?: number;
+  }): Promise<TeachingInteractionLog[]> {
+    const db = this.ensureFile();
+    const filtered = (db.teachingInteractions ?? []).filter(
+      (t) =>
+        (!filter?.competencyId || t.competencyId === filter.competencyId) &&
+        (!filter?.learningPathId || t.learningPathId === filter.learningPathId)
+    );
+    return typeof filter?.limit === 'number'
+      ? filtered.slice(0, Math.max(0, filter.limit))
+      : filtered;
+  }
+
+  async recordCompetencyEvidence(input: {
+    id?: string;
+    competencyId?: string;
+    objectiveId?: string;
+    objectiveToCompetencyId?: ReadonlyMap<string, string>;
+    sourceType: CompetencyEvidence['sourceType'];
+    sourceId: string;
+    verificationType: CompetencyEvidence['verificationType'];
+    assisted: boolean;
+    evidenceScope?: EvidenceScopeHint;
+    dimension?: EvidenceDimension;
+    score: number;
+    passed?: boolean;
+    summary: string;
+    sessionId?: string;
+    createdAt?: string;
+  }): Promise<{
+    evidence: CompetencyEvidence;
+    competency: Competency;
+    knowledgeNode: PersistedKnowledgeNode;
+  }> {
+    return this.mutate((db) => {
+      ensureAdaptiveStateCollections(db);
+      const comp = resolveCompetencyForEvidenceTarget(db.competencies, {
+        competencyId: input.competencyId,
+        objectiveId: input.objectiveId,
+        objectiveToCompetencyId: input.objectiveToCompetencyId,
+      });
+      if (!comp) {
+        throw new Error(
+          `Target competency not found for competencyId=${input.competencyId ?? 'none'}, objectiveId=${input.objectiveId ?? 'none'}.`
+        );
+      }
+
+      const now = input.createdAt || new Date().toISOString();
+      const provenance = normalizeExplicitEvidenceProvenance({
+        sourceType: input.sourceType,
+        verificationType: input.verificationType,
+        assisted: input.assisted,
+        evidenceScope: input.evidenceScope,
+        dimension: input.dimension,
+      });
+      const passed = input.passed ?? input.score >= 70;
+
+      let resultingStatus = comp.status;
+      let decisionReason = 'Self-check formative evidence recorded without status promotion.';
+
+      if (provenance.allowLegacyCompetencyPromotion) {
+        const legacySourceType =
+          provenance.sourceType === 'mentor_review'
+            ? 'exercise'
+            : provenance.sourceType;
+        const decision = evaluateCompetencyTransition(comp, {
+          sourceType: legacySourceType,
+          score: input.score,
+          assisted: provenance.assisted,
+          passed,
+          evidenceScope: provenance.evidenceScope,
+          dimensions: {
+            [provenance.dimension]: input.score,
+          },
+        });
+        comp.status = decision.newStatus;
+        comp.confidenceScore = decision.confidenceScore;
+        comp.dimensionScores = decision.dimensionScores;
+        comp.independentDemonstrationsCount =
+          decision.independentDemonstrationsCount;
+        comp.retentionFailureStreak = decision.retentionFailureStreak;
+        comp.lastTransitionReason = decision.decisionReason;
+        comp.lastEvaluatedAt = now;
+        resultingStatus = decision.newStatus;
+        decisionReason = decision.decisionReason;
+      }
+
+      const evidence: CompetencyEvidence = {
+        id:
+          input.id ||
+          `ev-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+        userId: db.user.id,
+        competencyId: comp.id,
+        sourceType: provenance.sourceType,
+        sourceId: input.sourceId,
+        verificationType: provenance.verificationType,
+        assisted: provenance.assisted,
+        summary: input.summary,
+        score: input.score,
+        dimension: provenance.dimension,
+        passed,
+        resultingStatus,
+        decisionReason,
+        evidenceScope: provenance.evidenceScope,
+        ...(input.sessionId ? { sessionId: input.sessionId } : {}),
+        createdAt: now,
+      };
+      db.competencyEvidence.unshift(evidence);
+      ensureReviewSchedulesInState(db);
+
+      const knowledgeNode = recomputeKnowledgeNodeInState(db, comp.id, {
+        nowIso: now,
+      });
+      db.teachingInteractions = appendBoundedTeachingInteractionInList(
+        db.teachingInteractions!,
+        buildBoundedTeachingInteractionLog({
+          userId: db.user.id,
+          competencyId: comp.id,
+          learningPathId: comp.learningPathId,
+          sessionId: input.sessionId,
+          eventType: 'evidence_recorded',
+          evidenceId: evidence.id,
+          reasonSummary: evidence.summary,
+          occurredAt: now,
+        })
+      );
+
+      return { evidence, competency: comp, knowledgeNode };
+    });
+  }
+
+  async getTutoringSession(sessionId: string): Promise<TutoringSession | null> {
+    const db = this.ensureFile();
+    return (
+      (db.tutoringSessions ?? []).find(
+        (s) => s.id === sessionId && s.userId === db.user.id
+      ) ?? null
+    );
+  }
+
+  async listTutoringSessions(filter?: {
+    learningPathId?: string;
+    moduleId?: string;
+    lessonId?: string;
+    competencyId?: string;
+    status?: TutoringSessionStatus;
+    limit?: number;
+  }): Promise<TutoringSession[]> {
+    const db = this.ensureFile();
+    const filtered = (db.tutoringSessions ?? [])
+      .filter(
+        (s) =>
+          s.userId === db.user.id &&
+          (!filter?.learningPathId || s.learningPathId === filter.learningPathId) &&
+          (!filter?.moduleId || s.moduleId === filter.moduleId) &&
+          (!filter?.lessonId || s.lessonId === filter.lessonId) &&
+          (!filter?.competencyId || s.competencyId === filter.competencyId) &&
+          (!filter?.status || s.status === filter.status)
+      )
+      .sort((a, b) => b.updatedAt.localeCompare(a.updatedAt));
+    return typeof filter?.limit === 'number'
+      ? filtered.slice(0, Math.max(0, filter.limit))
+      : filtered;
+  }
+
+  async createTutoringSession(session: TutoringSession): Promise<TutoringSession> {
+    return this.mutate((db) => {
+      ensureAdaptiveStateCollections(db);
+      if (!db.learningPaths.some((p) => p.id === session.learningPathId)) {
+        throw new Error(`Learning path ${session.learningPathId} not found`);
+      }
+      if (!db.competencies.some((c) => c.id === session.competencyId)) {
+        throw new Error(`Competency ${session.competencyId} not found`);
+      }
+      if (db.tutoringSessions!.some((s) => s.id === session.id)) {
+        throw new ConcurrentSessionUpdateError(
+          `Tutoring session ${session.id} already exists.`
+        );
+      }
+      const normalized = normalizeBoundedTutoringSession(
+        { ...session, version: 1 },
+        db.user.id
+      );
+      db.tutoringSessions = [normalized, ...db.tutoringSessions!].slice(
+        0,
+        MAX_TUTORING_SESSIONS_IN_STATE
+      );
+      return normalized;
+    });
+  }
+
+  async updateTutoringSession(
+    session: TutoringSession,
+    options?: { expectedVersion?: number }
+  ): Promise<TutoringSession> {
+    return this.mutate((db) => {
+      ensureAdaptiveStateCollections(db);
+      const idx = db.tutoringSessions!.findIndex(
+        (s) => s.id === session.id && s.userId === db.user.id
+      );
+      if (idx === -1) {
+        throw new Error(`Tutoring session ${session.id} not found`);
+      }
+      const existing = db.tutoringSessions![idx];
+      const expected = options?.expectedVersion ?? existing.version;
+      if (existing.version !== expected) {
+        throw new ConcurrentSessionUpdateError(
+          `Tutoring session ${session.id} version mismatch: expected ${expected}, found ${existing.version}.`
+        );
+      }
+      const saved = normalizeBoundedTutoringSession(
+        {
+          ...session,
+          version: existing.version + 1,
+        },
+        db.user.id
+      );
+      db.tutoringSessions![idx] = saved;
+      db.tutoringSessions = [...db.tutoringSessions!]
+        .sort((a, b) => b.updatedAt.localeCompare(a.updatedAt))
+        .slice(0, MAX_TUTORING_SESSIONS_IN_STATE);
+      return saved;
+    });
+  }
+
+  async getPracticeSession(sessionId: string): Promise<PracticeSession | null> {
+    const db = this.ensureFile();
+    return (
+      (db.practiceSessions ?? []).find(
+        (s) => s.id === sessionId && s.userId === db.user.id
+      ) ?? null
+    );
+  }
+
+  async listPracticeSessions(filter?: {
+    learningPathId?: string;
+    moduleId?: string;
+    lessonId?: string;
+    competencyId?: string;
+    status?: PracticeSessionStatus;
+    limit?: number;
+  }): Promise<PracticeSession[]> {
+    const db = this.ensureFile();
+    const filtered = (db.practiceSessions ?? [])
+      .filter(
+        (s) =>
+          s.userId === db.user.id &&
+          (!filter?.learningPathId || s.learningPathId === filter.learningPathId) &&
+          (!filter?.moduleId || s.moduleId === filter.moduleId) &&
+          (!filter?.lessonId || s.lessonId === filter.lessonId) &&
+          (!filter?.competencyId || s.competencyId === filter.competencyId) &&
+          (!filter?.status || s.status === filter.status)
+      )
+      .sort((a, b) => b.updatedAt.localeCompare(a.updatedAt));
+    return typeof filter?.limit === 'number'
+      ? filtered.slice(0, Math.max(0, filter.limit))
+      : filtered;
+  }
+
+  async createPracticeSession(
+    session: PracticeSession
+  ): Promise<PracticeSession> {
+    return this.mutate((db) => {
+      ensureAdaptiveStateCollections(db);
+      if (!db.learningPaths.some((p) => p.id === session.learningPathId)) {
+        throw new Error(`Learning path ${session.learningPathId} not found`);
+      }
+      if (!db.competencies.some((c) => c.id === session.competencyId)) {
+        throw new Error(`Competency ${session.competencyId} not found`);
+      }
+      if (db.practiceSessions!.some((s) => s.id === session.id)) {
+        throw new ConcurrentSessionUpdateError(
+          `Practice session ${session.id} already exists.`
+        );
+      }
+      const normalized = normalizeBoundedPracticeSession(
+        { ...session, version: 1 },
+        db.user.id
+      );
+      db.practiceSessions = [normalized, ...db.practiceSessions!].slice(
+        0,
+        MAX_PRACTICE_SESSIONS_IN_STATE
+      );
+      return normalized;
+    });
+  }
+
+  async updatePracticeSession(
+    session: PracticeSession,
+    options?: { expectedVersion?: number }
+  ): Promise<PracticeSession> {
+    return this.mutate((db) => {
+      ensureAdaptiveStateCollections(db);
+      const idx = db.practiceSessions!.findIndex(
+        (s) => s.id === session.id && s.userId === db.user.id
+      );
+      if (idx === -1) {
+        throw new Error(`Practice session ${session.id} not found`);
+      }
+      const existing = db.practiceSessions![idx];
+      const expected = options?.expectedVersion ?? existing.version;
+      if (existing.version !== expected) {
+        throw new ConcurrentSessionUpdateError(
+          `Practice session ${session.id} version mismatch: expected ${expected}, found ${existing.version}.`
+        );
+      }
+      const saved = normalizeBoundedPracticeSession(
+        {
+          ...session,
+          version: existing.version + 1,
+        },
+        db.user.id
+      );
+      db.practiceSessions![idx] = saved;
+      db.practiceSessions = [...db.practiceSessions!]
+        .sort((a, b) => b.updatedAt.localeCompare(a.updatedAt))
+        .slice(0, MAX_PRACTICE_SESSIONS_IN_STATE);
+      return saved;
+    });
+  }
+
+  async createAssessmentBlueprint(
+    blueprint: AssessmentBlueprint
+  ): Promise<AssessmentBlueprint> {
+    return this.mutate((db) => {
+      ensureAdaptiveStateCollections(db);
+      if (!db.learningPaths.some((p) => p.id === blueprint.learningPathId)) {
+        throw new Error(`Learning path ${blueprint.learningPathId} not found`);
+      }
+      const normalized = normalizeBoundedAssessmentBlueprint(blueprint, db.user.id);
+      const existingIdx = db.assessmentBlueprints!.findIndex(
+        (b) => b.id === normalized.id
+      );
+      if (existingIdx >= 0) {
+        db.assessmentBlueprints![existingIdx] = normalized;
+      } else {
+        db.assessmentBlueprints = [normalized, ...db.assessmentBlueprints!].slice(
+          0,
+          MAX_ASSESSMENT_BLUEPRINTS_IN_STATE
+        );
+      }
+      return normalized;
+    });
+  }
+
+  async getAssessmentBlueprint(
+    blueprintId: string
+  ): Promise<AssessmentBlueprint | null> {
+    const db = this.ensureFile();
+    return (
+      (db.assessmentBlueprints ?? []).find(
+        (b) => b.id === blueprintId && b.userId === db.user.id
+      ) ?? null
+    );
+  }
+
+  async listAssessmentBlueprints(filter?: {
+    learningPathId?: string;
+    moduleId?: string;
+    competencyId?: string;
+    assessmentType?: AdaptiveAssessmentType;
+    limit?: number;
+  }): Promise<AssessmentBlueprint[]> {
+    const db = this.ensureFile();
+    const filtered = (db.assessmentBlueprints ?? [])
+      .filter(
+        (b) =>
+          b.userId === db.user.id &&
+          (!filter?.learningPathId || b.learningPathId === filter.learningPathId) &&
+          (!filter?.moduleId || b.moduleId === filter.moduleId) &&
+          (!filter?.competencyId ||
+            b.competencyId === filter.competencyId ||
+            b.competencies.some((c) => c.competencyId === filter.competencyId)) &&
+          (!filter?.assessmentType || b.assessmentType === filter.assessmentType)
+      )
+      .sort((a, b) => b.createdAt.localeCompare(a.createdAt));
+    return typeof filter?.limit === 'number'
+      ? filtered.slice(0, Math.max(0, filter.limit))
+      : filtered;
+  }
+
+  async createAdaptiveAssessmentSession(
+    session: AdaptiveAssessmentSession
+  ): Promise<AdaptiveAssessmentSession> {
+    return this.mutate((db) => {
+      ensureAdaptiveStateCollections(db);
+      if (!db.learningPaths.some((p) => p.id === session.learningPathId)) {
+        throw new Error(`Learning path ${session.learningPathId} not found`);
+      }
+      if (db.adaptiveAssessmentSessions!.some((s) => s.id === session.id)) {
+        throw new ConcurrentSessionUpdateError(
+          `Adaptive assessment session ${session.id} already exists.`
+        );
+      }
+      const normalized = normalizeBoundedAdaptiveAssessmentSession(
+        { ...session, version: 1 },
+        db.user.id
+      );
+      db.adaptiveAssessmentSessions = [
+        normalized,
+        ...db.adaptiveAssessmentSessions!,
+      ].slice(0, MAX_ADAPTIVE_ASSESSMENT_SESSIONS_IN_STATE);
+      return normalized;
+    });
+  }
+
+  async getAdaptiveAssessmentSession(
+    sessionId: string
+  ): Promise<AdaptiveAssessmentSession | null> {
+    const db = this.ensureFile();
+    return (
+      (db.adaptiveAssessmentSessions ?? []).find(
+        (s) => s.id === sessionId && s.userId === db.user.id
+      ) ?? null
+    );
+  }
+
+  async listAdaptiveAssessmentSessions(filter?: {
+    learningPathId?: string;
+    moduleId?: string;
+    competencyId?: string;
+    status?: AdaptiveAssessmentStatus;
+    assessmentType?: AdaptiveAssessmentType;
+    limit?: number;
+  }): Promise<AdaptiveAssessmentSession[]> {
+    const db = this.ensureFile();
+    const filtered = (db.adaptiveAssessmentSessions ?? [])
+      .filter(
+        (s) =>
+          s.userId === db.user.id &&
+          (!filter?.learningPathId || s.learningPathId === filter.learningPathId) &&
+          (!filter?.moduleId || s.moduleId === filter.moduleId) &&
+          (!filter?.competencyId ||
+            s.competencyId === filter.competencyId ||
+            s.blueprint.competencies.some(
+              (c) => c.competencyId === filter.competencyId
+            )) &&
+          (!filter?.status || s.status === filter.status) &&
+          (!filter?.assessmentType || s.assessmentType === filter.assessmentType)
+      )
+      .sort((a, b) => b.updatedAt.localeCompare(a.updatedAt));
+    return typeof filter?.limit === 'number'
+      ? filtered.slice(0, Math.max(0, filter.limit))
+      : filtered;
+  }
+
+  async updateAdaptiveAssessmentSession(
+    session: AdaptiveAssessmentSession,
+    options?: { expectedVersion?: number }
+  ): Promise<AdaptiveAssessmentSession> {
+    return this.mutate((db) => {
+      ensureAdaptiveStateCollections(db);
+      const idx = db.adaptiveAssessmentSessions!.findIndex(
+        (s) => s.id === session.id && s.userId === db.user.id
+      );
+      if (idx === -1) {
+        throw new Error(`Adaptive assessment session ${session.id} not found`);
+      }
+      const existing = db.adaptiveAssessmentSessions![idx];
+      const expected = options?.expectedVersion ?? existing.version;
+      if (existing.version !== expected) {
+        throw new ConcurrentSessionUpdateError(
+          `Adaptive assessment session ${session.id} version mismatch: expected ${expected}, found ${existing.version}.`
+        );
+      }
+      const saved = normalizeBoundedAdaptiveAssessmentSession(
+        {
+          ...session,
+          version: existing.version + 1,
+        },
+        db.user.id
+      );
+      db.adaptiveAssessmentSessions![idx] = saved;
+      db.adaptiveAssessmentSessions = [...db.adaptiveAssessmentSessions!]
+        .sort((a, b) => b.updatedAt.localeCompare(a.updatedAt))
+        .slice(0, MAX_ADAPTIVE_ASSESSMENT_SESSIONS_IN_STATE);
+      return saved;
+    });
+  }
+
   async resetToSeed(): Promise<WorkspaceSnapshot> {
     await this.mutate((db) => {
       const seed = createSeedState();
       Object.assign(db, seed);
+      db.knowledgeNodes = [];
+      db.misconceptions = [];
+      db.teachingInteractions = [];
+      db.tutoringSessions = [];
+      db.practiceSessions = [];
+      db.assessmentBlueprints = [];
+      db.adaptiveAssessmentSessions = [];
     });
     return this.getSnapshot();
   }

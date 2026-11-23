@@ -1,0 +1,483 @@
+import type {
+  LabExecutionResult,
+  PracticeCriterionEvaluation,
+  PracticeEvaluationResult,
+  PracticeExerciseFull,
+  PracticeSubmissionPayload,
+} from '../../shared/types';
+import {
+  evaluateWrittenPracticeResponse,
+  type PracticeGeminiClientLike,
+} from '../ai/services/adaptivePracticeService';
+import { executePracticeCodeInSandbox } from '../labs/sandboxRunner';
+
+export type PracticeSandboxRunnerFn = typeof executePracticeCodeInSandbox;
+
+/**
+ * Deterministic scoring for multiple_choice and multiple_select formats.
+ * Supports partial credit for multiple_select without letting score drop below 0.
+ */
+export function evaluateObjectiveSubmission(params: {
+  exercise: PracticeExerciseFull;
+  selectedOptionIds: string[];
+  nowIso?: string;
+}): PracticeEvaluationResult {
+  const nowIso = params.nowIso ?? new Date().toISOString();
+  const expectedSet = new Set(
+    (params.exercise.correctOptionIds ?? []).map((id) => id.trim())
+  );
+  const selectedSet = new Set(
+    params.selectedOptionIds.map((id) => id.trim()).filter(Boolean)
+  );
+
+  if (expectedSet.size === 0) {
+    return {
+      outcome: 'ambiguous',
+      scorePercent: 0,
+      passed: false,
+      verificationMethod: 'deterministic',
+      feedbackSummary:
+        'This objective item has no valid answer key configured; marking as ambiguous without penalty.',
+      criterionResults: [],
+      reasoningGaps: [],
+      detectedMisconceptions: [],
+      suggestedNextSteps: ['Request the next recommended exercise.'],
+      explanation: params.exercise.explanation,
+      referenceSolution: params.exercise.referenceSolution,
+      uncertaintyNote: 'Missing server answer key for objective item.',
+      evaluatedAt: nowIso,
+    };
+  }
+
+  let truePositives = 0;
+  let falsePositives = 0;
+  for (const sel of selectedSet) {
+    if (expectedSet.has(sel)) truePositives += 1;
+    else falsePositives += 1;
+  }
+  const missedCount = expectedSet.size - truePositives;
+
+  let scorePercent: number;
+  if (params.exercise.format === 'multiple_choice') {
+    scorePercent =
+      truePositives === 1 && falsePositives === 0 && selectedSet.size === 1
+        ? 100
+        : 0;
+  } else {
+    // Multi-select partial credit: (TP - 0.5 * FP) / expectedSize clamped to [0, 100]
+    const rawRatio = (truePositives - 0.5 * falsePositives) / expectedSet.size;
+    scorePercent = Math.max(0, Math.min(100, Math.round(rawRatio * 100)));
+  }
+
+  const outcome =
+    scorePercent === 100
+      ? 'correct'
+      : scorePercent > 0
+        ? 'partially_correct'
+        : 'incorrect';
+
+  const criterionResults: PracticeCriterionEvaluation[] =
+    params.exercise.rubricCriteria.map((c) => ({
+      criterionId: c.id,
+      description: c.description,
+      met:
+        outcome === 'correct'
+          ? 'full'
+          : outcome === 'partially_correct'
+            ? 'partial'
+            : 'missed',
+      scorePercent,
+      feedback:
+        outcome === 'correct'
+          ? 'Selected option(s) match the expected answer.'
+          : `Matched ${truePositives}/${expectedSet.size} expected option(s) with ${falsePositives} extra selection(s).`,
+    }));
+
+  const reasoningGaps: string[] = [];
+  if (missedCount > 0) {
+    reasoningGaps.push(
+      `Missed ${missedCount} required option(s) from the expected answer set.`
+    );
+  }
+  if (falsePositives > 0) {
+    reasoningGaps.push(
+      `Included ${falsePositives} distractor option(s) that do not hold under the problem constraints.`
+    );
+  }
+
+  return {
+    outcome,
+    scorePercent,
+    passed: outcome === 'correct',
+    verificationMethod: 'deterministic',
+    feedbackSummary:
+      outcome === 'correct'
+        ? 'Correct selection. Review the explanation to reinforce why the distractors fail.'
+        : outcome === 'partially_correct'
+          ? `Partially correct (${scorePercent}%): you identified ${truePositives} of ${expectedSet.size} expected option(s), with ${falsePositives} incorrect selection(s).`
+          : 'Incorrect selection. Compare your choice against the explanation below and watch for the underlying conceptual distinction.',
+    criterionResults,
+    reasoningGaps,
+    detectedMisconceptions: [],
+    suggestedNextSteps:
+      outcome === 'correct'
+        ? [
+            'Progress to an applied or open-response exercise to build deeper independent evidence.',
+          ]
+        : [
+            'Review why the expected option(s) satisfy all constraints and retry with a follow-up exercise.',
+          ],
+    explanation: params.exercise.explanation,
+    referenceSolution: params.exercise.referenceSolution,
+    evaluatedAt: nowIso,
+  };
+}
+
+/**
+ * Parses a learner numeric response (supporting leading/trailing units, commas,
+ * percentages, and scientific notation).
+ */
+export function parseNumericSubmission(raw: string): number | null {
+  const cleaned = raw.trim().replace(/,/g, '');
+  if (!cleaned) return null;
+  const match = cleaned.match(/^[-+]?(?:\d+\.?\d*|\.\d+)(?:[eE][-+]?\d+)?/);
+  if (!match) return null;
+  const parsed = Number(match[0]);
+  return Number.isFinite(parsed) ? parsed : null;
+}
+
+/**
+ * Deterministic scoring for numerical exercises with tolerance band and near-miss partial credit.
+ */
+export function evaluateNumericalSubmission(params: {
+  exercise: PracticeExerciseFull;
+  numericResponse: string;
+  nowIso?: string;
+}): PracticeEvaluationResult {
+  const nowIso = params.nowIso ?? new Date().toISOString();
+  const expected = params.exercise.expectedNumericValue;
+  const tolerance = Math.max(0, params.exercise.numericTolerance ?? 0.01);
+
+  if (typeof expected !== 'number' || !Number.isFinite(expected)) {
+    return {
+      outcome: 'ambiguous',
+      scorePercent: 0,
+      passed: false,
+      verificationMethod: 'numeric_tolerance',
+      feedbackSummary:
+        'Numerical reference value is not configured; marked ambiguous without penalty.',
+      criterionResults: [],
+      reasoningGaps: [],
+      detectedMisconceptions: [],
+      suggestedNextSteps: ['Request the next recommended exercise.'],
+      explanation: params.exercise.explanation,
+      referenceSolution: params.exercise.referenceSolution,
+      uncertaintyNote: 'Missing finite expectedNumericValue on exercise.',
+      evaluatedAt: nowIso,
+    };
+  }
+
+  const submittedValue = parseNumericSubmission(params.numericResponse);
+  if (submittedValue === null) {
+    return {
+      outcome: 'ambiguous',
+      scorePercent: 0,
+      passed: false,
+      verificationMethod: 'numeric_tolerance',
+      feedbackSummary:
+        'Could not parse a numeric value from your response. Enter a number (e.g., 42.5) and resubmit.',
+      criterionResults: [],
+      reasoningGaps: ['Response did not contain a parseable numeric value.'],
+      detectedMisconceptions: [],
+      suggestedNextSteps: ['Enter a numerical value with optional unit suffix.'],
+      explanation: params.exercise.explanation,
+      referenceSolution: params.exercise.referenceSolution,
+      uncertaintyNote:
+        'Response was not parseable as a number; no penalty recorded.',
+      evaluatedAt: nowIso,
+    };
+  }
+
+  const diff = Math.abs(submittedValue - expected);
+  const nearMissBand = Math.max(tolerance * 3, Math.abs(expected) * 0.05);
+
+  let outcome: PracticeEvaluationResult['outcome'];
+  let scorePercent: number;
+
+  if (diff <= tolerance + 1e-12) {
+    outcome = 'correct';
+    scorePercent = 100;
+  } else if (diff <= nearMissBand) {
+    outcome = 'partially_correct';
+    scorePercent = 60;
+  } else {
+    outcome = 'incorrect';
+    scorePercent = 0;
+  }
+
+  const unitSuffix = params.exercise.numericUnit
+    ? ` ${params.exercise.numericUnit}`
+    : '';
+
+  return {
+    outcome,
+    scorePercent,
+    passed: outcome === 'correct',
+    verificationMethod: 'numeric_tolerance',
+    feedbackSummary:
+      outcome === 'correct'
+        ? `Correct! Your value (${submittedValue}${unitSuffix}) is within the accepted tolerance (±${tolerance}) of ${expected}${unitSuffix}.`
+        : outcome === 'partially_correct'
+          ? `Close (${submittedValue}${unitSuffix} vs expected ${expected}${unitSuffix}, tolerance ±${tolerance}). Check rounding or intermediate precision.`
+          : `Incorrect (${submittedValue}${unitSuffix} vs expected ${expected}${unitSuffix}, tolerance ±${tolerance}). Review the derivation steps below.`,
+    criterionResults: params.exercise.rubricCriteria.map((c) => ({
+      criterionId: c.id,
+      description: c.description,
+      met:
+        outcome === 'correct'
+          ? 'full'
+          : outcome === 'partially_correct'
+            ? 'partial'
+            : 'missed',
+      scorePercent,
+      feedback: `Absolute error: ${Number(diff.toFixed(6))} (tolerance ±${tolerance}).`,
+    })),
+    reasoningGaps:
+      outcome === 'correct'
+        ? []
+        : [
+            `Submitted ${submittedValue}${unitSuffix}, which differs from ${expected}${unitSuffix} by ${Number(diff.toFixed(6))}.`,
+          ],
+    detectedMisconceptions: [],
+    suggestedNextSteps:
+      outcome === 'correct'
+        ? ['Try a derivation or applied scenario next to verify underlying reasoning.']
+        : ['Check unit conversions, sign conventions, and intermediate arithmetic steps.'],
+    explanation: params.exercise.explanation,
+    referenceSolution: params.exercise.referenceSolution,
+    evaluatedAt: nowIso,
+  };
+}
+
+function buildSandboxEvaluationResult(params: {
+  exercise: PracticeExerciseFull;
+  execResult: LabExecutionResult;
+  nowIso: string;
+}): PracticeEvaluationResult {
+  const { exercise, execResult, nowIso } = params;
+  const total = execResult.totalTests;
+  const passedCount = execResult.passedTests;
+  const scorePercent =
+    total > 0 ? Math.round((passedCount / total) * 100) : 0;
+
+  const outcome: PracticeEvaluationResult['outcome'] =
+    execResult.passed && scorePercent === 100
+      ? 'correct'
+      : scorePercent >= 50
+        ? 'partially_correct'
+        : 'incorrect';
+
+  const criterionResults: PracticeCriterionEvaluation[] =
+    execResult.testResults.length > 0
+      ? execResult.testResults.map((t, idx) => ({
+          criterionId: `test-${idx + 1}`,
+          description: t.name,
+          met: t.passed ? 'full' : 'missed',
+          scorePercent: t.passed ? 100 : 0,
+          feedback: t.passed
+            ? `Passed in ${t.durationMs}ms.`
+            : t.message || 'Assertion failed.',
+        }))
+      : exercise.rubricCriteria.map((c) => ({
+          criterionId: c.id,
+          description: c.description,
+          met: 'missed',
+          scorePercent: 0,
+          feedback:
+            execResult.stderr ||
+            execResult.blockedReason ||
+            `Sandbox execution finished with status ${execResult.status}.`,
+        }));
+
+  const reasoningGaps = execResult.testResults
+    .filter((t) => !t.passed)
+    .map((t) => `Test "${t.name}" failed: ${t.message || 'assertion error'}`);
+
+  if (reasoningGaps.length === 0 && !execResult.passed) {
+    reasoningGaps.push(
+      execResult.stderr.trim() ||
+        execResult.blockedReason ||
+        `Execution failed (${execResult.status}).`
+    );
+  }
+
+  return {
+    outcome,
+    scorePercent,
+    passed: execResult.passed,
+    verificationMethod: 'sandbox_execution',
+    feedbackSummary: execResult.passed
+      ? `Sandbox tests passed (${passedCount}/${total} in ${execResult.durationMs}ms).`
+      : execResult.status === 'security_blocked'
+        ? `Sandbox blocked execution for security policy reasons: ${execResult.blockedReason ?? 'restricted primitive detected'}.`
+        : `Sandbox execution completed (${execResult.status}): ${passedCount}/${total} tests passed.`,
+    criterionResults,
+    reasoningGaps,
+    detectedMisconceptions: [],
+    suggestedNextSteps: execResult.passed
+      ? ['Inspect the reference solution for alternative idioms or edge-case handling.']
+      : [
+          'Inspect the failing test assertions and stderr output above, then refine your logic.',
+        ],
+    explanation: exercise.explanation,
+    referenceSolution: exercise.referenceSolution,
+    sandboxSummary: {
+      executed: true,
+      language: execResult.language,
+      status: execResult.status,
+      passedTests: passedCount,
+      totalTests: total,
+      stdout: execResult.stdout,
+      stderr: execResult.stderr,
+      durationMs: execResult.durationMs,
+      isolationMode: execResult.sandboxIsolation.mode,
+      note:
+        execResult.sandboxIsolation.mode === 'dev_subprocess'
+          ? 'Executed in isolated local subprocess sandbox (not multi-tenant container).'
+          : 'Executed in container sandbox.',
+    },
+    evaluatedAt: nowIso,
+  };
+}
+
+/**
+ * Evaluates a learner's practice submission using the appropriate verification method:
+ * - multiple_choice / multiple_select -> deterministic exact & partial credit
+ * - numerical -> deterministic numeric parser + tolerance band
+ * - code_writing / debugging -> real sandbox execution when runtime & harness are available;
+ *   explicitly labeled AI advisory review (`ai_advisory_unexecuted`) when not executed
+ * - written / derivation / scenario / error_identification / architecture / config / practical_task
+ *   -> Gemini structured rubric evaluation with partial credit & misconception extraction
+ */
+export async function evaluatePracticeSubmission(params: {
+  exercise: PracticeExerciseFull;
+  submission: PracticeSubmissionPayload;
+  subject: string;
+  attemptId: string;
+  client?: PracticeGeminiClientLike;
+  sandboxRunner?: PracticeSandboxRunnerFn;
+  nowIso?: string;
+}): Promise<PracticeEvaluationResult> {
+  const nowIso = params.nowIso ?? new Date().toISOString();
+  const { exercise, submission } = params;
+
+  if (
+    exercise.format === 'multiple_choice' ||
+    exercise.format === 'multiple_select'
+  ) {
+    return evaluateObjectiveSubmission({
+      exercise,
+      selectedOptionIds: submission.selectedOptionIds ?? [],
+      nowIso,
+    });
+  }
+
+  if (exercise.format === 'numerical') {
+    const rawNum =
+      submission.numericResponse ?? submission.textResponse ?? '';
+    return evaluateNumericalSubmission({
+      exercise,
+      numericResponse: rawNum,
+      nowIso,
+    });
+  }
+
+  if (exercise.format === 'code_writing' || exercise.format === 'debugging') {
+    const learnerCode = (
+      submission.codeResponse ??
+      submission.textResponse ??
+      ''
+    ).trim();
+    const language = exercise.codeLanguage;
+    const harnessCode = exercise.sandboxTestCode?.trim();
+
+    if (language && harnessCode) {
+      const runner = params.sandboxRunner ?? executePracticeCodeInSandbox;
+      const execResult = await runner({
+        submissionId: params.attemptId,
+        language,
+        learnerCode,
+        harnessCode,
+        allowDevSubprocessInTest: process.env.NODE_ENV === 'test',
+      });
+
+      // If runtime is available and ran (even if failed/timed out/security_blocked), return real sandbox results
+      if (execResult.status !== 'unavailable_runtime') {
+        return buildSandboxEvaluationResult({
+          exercise,
+          execResult,
+          nowIso,
+        });
+      }
+
+      // Runtime unavailable -> fall back honestly to AI advisory unexecuted review
+      const advisory = await evaluateWrittenPracticeResponse({
+        exercise,
+        submission: { codeResponse: learnerCode },
+        subject: params.subject,
+        isUnexecutedCodeAdvisory: true,
+        sandboxUnavailabilityReason: execResult.stderr,
+        client: params.client,
+        nowIso,
+      });
+      advisory.sandboxSummary = {
+        executed: false,
+        language,
+        status: 'unavailable_runtime',
+        passedTests: 0,
+        totalTests: 0,
+        stdout: '',
+        stderr: execResult.stderr,
+        durationMs: 0,
+        note: `Runtime for ${language} is unavailable on this server; evaluated via AI static code review only (NOT executed).`,
+      };
+      return advisory;
+    }
+
+    // No executable harness -> honest AI advisory unexecuted review
+    const advisory = await evaluateWrittenPracticeResponse({
+      exercise,
+      submission: { codeResponse: learnerCode },
+      subject: params.subject,
+      isUnexecutedCodeAdvisory: true,
+      sandboxUnavailabilityReason:
+        'Exercise has no automated test harness configured.',
+      client: params.client,
+      nowIso,
+    });
+    if (language) {
+      advisory.sandboxSummary = {
+        executed: false,
+        language,
+        status: 'unavailable_runtime',
+        passedTests: 0,
+        totalTests: 0,
+        stdout: '',
+        stderr: '',
+        durationMs: 0,
+        note: 'Evaluated via AI static code review only; code was NOT executed in a runtime.',
+      };
+    }
+    return advisory;
+  }
+
+  // All written, derivation, scenario, error_identification, architecture, config, practical tasks
+  return evaluateWrittenPracticeResponse({
+    exercise,
+    submission,
+    subject: params.subject,
+    isUnexecutedCodeAdvisory: false,
+    client: params.client,
+    nowIso,
+  });
+}

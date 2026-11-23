@@ -1,0 +1,986 @@
+import type {
+  AdaptivePracticeContext,
+  CompetencyEvidence,
+  EvidenceDimension,
+  EvidenceScopeHint,
+  KnowledgeNode,
+  LabLanguage,
+  MisconceptionRecord,
+  PracticeAssistanceLevel,
+  PracticeDifficulty,
+  PracticeEvaluationResult,
+  PracticeExerciseFormat,
+  PracticeExerciseFull,
+  PracticeExercisePublic,
+  PracticeMode,
+  PracticeSelectionDecision,
+  PracticeSession,
+  PracticeSessionPublic,
+  SubjectAdapter,
+} from '../../shared/types';
+import { defaultSubjectAdapterRegistry } from './subjectAdapters';
+import {
+  createInitialTaskState,
+  decideNextTeachingStep,
+} from './teachingOrchestrator';
+
+export const PRACTICE_DIFFICULTY_SCALE: readonly PracticeDifficulty[] = [
+  'Beginner',
+  'Developing',
+  'Intermediate',
+  'Advanced',
+  'Expert',
+];
+
+const PROGRAMMING_ONLY_FORMATS = new Set<PracticeExerciseFormat>([
+  'code_writing',
+  'debugging',
+]);
+
+const OBJECTIVE_ONLY_FORMATS = new Set<PracticeExerciseFormat>([
+  'multiple_choice',
+  'multiple_select',
+  'numerical',
+]);
+
+export function difficultyToIndex(diff: PracticeDifficulty): number {
+  const idx = PRACTICE_DIFFICULTY_SCALE.indexOf(diff);
+  return idx === -1 ? 1 : idx;
+}
+
+export function indexToDifficulty(idx: number): PracticeDifficulty {
+  const clamped = Math.max(
+    0,
+    Math.min(PRACTICE_DIFFICULTY_SCALE.length - 1, Math.round(idx))
+  );
+  return PRACTICE_DIFFICULTY_SCALE[clamped];
+}
+
+/**
+ * Classifies learner assistance level from hint usage and worked-solution exposure.
+ * Preserves Phase 4.0/4.2 rule: small hints, substantial assistance, and worked solutions
+ * are tracked explicitly and never treated as independent demonstrations.
+ */
+export function classifyPracticeAssistance(params: {
+  hintsRevealedCount: number;
+  workedSolutionViewed: boolean;
+}): PracticeAssistanceLevel {
+  if (params.workedSolutionViewed) return 'worked_solution';
+  if (params.hintsRevealedCount >= 2) return 'substantial_assistance';
+  if (params.hintsRevealedCount === 1) return 'small_hint';
+  return 'independent';
+}
+
+/**
+ * Computes a normalized structural fingerprint for an exercise prompt/pattern so
+ * repeated question structures can be detected and avoided across turns.
+ */
+export function computeExerciseFingerprint(params: {
+  format: PracticeExerciseFormat;
+  mode: PracticeMode;
+  title: string;
+  prompt: string;
+}): string {
+  const tokens = `${params.title} ${params.prompt}`
+    .toLowerCase()
+    .replace(/[^a-z0-9\s]/g, ' ')
+    .split(/\s+/)
+    .filter((w) => w.length >= 4)
+    .slice(0, 12);
+  const uniqueCore = [...new Set(tokens)].slice(0, 8).join('-');
+  return `${params.format}:${params.mode}:${uniqueCore || 'general'}`;
+}
+
+function tokenizeSemantic(text: string): Set<string> {
+  const stopWords = new Set([
+    'that',
+    'this',
+    'with',
+    'from',
+    'your',
+    'have',
+    'will',
+    'into',
+    'about',
+    'which',
+    'when',
+    'where',
+    'what',
+    'explain',
+    'describe',
+    'using',
+    'should',
+    'would',
+    'could',
+    'because',
+    'given',
+    'following',
+  ]);
+  return new Set(
+    text
+      .toLowerCase()
+      .replace(/[^a-z0-9\s]/g, ' ')
+      .split(/\s+/)
+      .filter((w) => w.length >= 4 && !stopWords.has(w))
+  );
+}
+
+/**
+ * Checks whether a candidate exercise prompt is meaningfully distinct from prior
+ * prompts (and lesson excerpts for transfer exercises).
+ */
+export function computePromptOverlapRatio(
+  candidateText: string,
+  referenceText: string
+): number {
+  const a = tokenizeSemantic(candidateText);
+  const b = tokenizeSemantic(referenceText);
+  if (a.size === 0 || b.size === 0) return 0;
+  let overlap = 0;
+  for (const token of a) {
+    if (b.has(token)) overlap += 1;
+  }
+  return overlap / Math.min(a.size, b.size);
+}
+
+export function isPracticeExerciseDistinctFromRecent(params: {
+  candidatePrompt: string;
+  candidateFingerprint: string;
+  recentPrompts: string[];
+  recentFingerprints: string[];
+  maxOverlapRatio?: number;
+}): boolean {
+  if (params.recentFingerprints.includes(params.candidateFingerprint)) {
+    return false;
+  }
+  const threshold = params.maxOverlapRatio ?? 0.78;
+  for (const prev of params.recentPrompts) {
+    if (!prev.trim()) continue;
+    if (computePromptOverlapRatio(params.candidatePrompt, prev) >= threshold) {
+      return false;
+    }
+  }
+  return true;
+}
+
+export function isPracticeExerciseNovelForTransfer(params: {
+  candidatePrompt: string;
+  candidateScenario?: string;
+  lessonTitle: string;
+  lessonExcerptText: string;
+  recentPrompts: string[];
+}): boolean {
+  const combinedCandidate = `${params.candidatePrompt} ${params.candidateScenario ?? ''}`.trim();
+  const lessonRef = `${params.lessonTitle} ${params.lessonExcerptText}`.trim();
+
+  if (lessonRef.length >= 20) {
+    // Transfer tasks must introduce a genuinely new scenario/context rather than paraphrasing the lesson
+    const lessonOverlap = computePromptOverlapRatio(combinedCandidate, lessonRef);
+    if (lessonOverlap >= 0.72) {
+      return false;
+    }
+  }
+  for (const prev of params.recentPrompts) {
+    if (!prev.trim()) continue;
+    if (computePromptOverlapRatio(combinedCandidate, prev) >= 0.65) {
+      return false;
+    }
+  }
+  return true;
+}
+
+/**
+ * Detects subject-specific domain cues so exercise formats match real disciplines
+ * (programming, math, networking/cloud/security, systems architecture, humanities/general)
+ * without forcing programming formats on non-programming subjects.
+ */
+function inferSubjectDomainCategory(
+  subject: string,
+  adapter: SubjectAdapter
+): 'programming' | 'math_quantitative' | 'infra_security_networking' | 'architecture_systems' | 'general_non_programming' {
+  const lower = subject.toLowerCase();
+  if (
+    /\b(math|calculus|algebra|statistics|probability|physics|chemistry|finance|econometrics|linear algebra|differential)\b/.test(
+      lower
+    )
+  ) {
+    return 'math_quantitative';
+  }
+  if (
+    /\b(network|networking|tcp|ip|bgp|dns|kubernetes|k8s|docker|cloud|aws|azure|gcp|terraform|devops|cybersecurity|security|iam|linux|sre)\b/.test(
+      lower
+    )
+  ) {
+    return 'infra_security_networking';
+  }
+  if (adapter.format === 'architecture_and_design') {
+    return 'architecture_systems';
+  }
+  if (adapter.isProgrammingDomain) {
+    return 'programming';
+  }
+  return 'general_non_programming';
+}
+
+export function inferPreferredCodeLanguage(subject: string): LabLanguage {
+  const lower = subject.toLowerCase();
+  if (/\b(python|django|fastapi|flask|pandas|numpy|pytorch)\b/.test(lower)) {
+    return 'python';
+  }
+  if (/\b(typescript|angular|nest|deno|tsx|next\.js|react)\b/.test(lower)) {
+    return 'typescript';
+  }
+  if (/\b(c#|csharp|\.net|asp\.net|dotnet)\b/.test(lower)) {
+    return 'csharp';
+  }
+  if (/\b(golang|\bgo\b)\b/.test(lower)) {
+    return 'go';
+  }
+  return 'javascript';
+}
+
+/**
+ * Deterministically selects an appropriate exercise format for the subject adapter,
+ * practice mode, and recent format history (avoiding monotonous repetition).
+ */
+export function selectExerciseFormatForContext(params: {
+  subject: string;
+  adapter: SubjectAdapter;
+  mode: PracticeMode;
+  difficulty: PracticeDifficulty;
+  recentFormats: PracticeExerciseFormat[];
+}): {
+  format: PracticeExerciseFormat;
+  avoidedFormats: PracticeExerciseFormat[];
+} {
+  const category = inferSubjectDomainCategory(params.subject, params.adapter);
+  const { mode } = params;
+
+  let candidates: PracticeExerciseFormat[];
+
+  switch (category) {
+    case 'programming':
+      switch (mode) {
+        case 'foundational':
+          candidates = ['multiple_choice', 'short_written', 'error_identification'];
+          break;
+        case 'guided':
+          candidates = ['debugging', 'short_written', 'multiple_select', 'code_writing'];
+          break;
+        case 'misconception_targeted':
+          candidates = ['error_identification', 'debugging', 'short_written'];
+          break;
+        case 'transfer':
+          candidates = ['scenario', 'code_writing', 'architecture_decision'];
+          break;
+        case 'challenge':
+          candidates = ['code_writing', 'debugging', 'architecture_decision'];
+          break;
+        case 'retention':
+          candidates = ['short_written', 'error_identification', 'debugging'];
+          break;
+        case 'application':
+        default:
+          candidates = ['code_writing', 'debugging', 'scenario', 'short_written'];
+          break;
+      }
+      break;
+
+    case 'math_quantitative':
+      switch (mode) {
+        case 'foundational':
+          candidates = ['numerical', 'multiple_choice', 'short_written'];
+          break;
+        case 'guided':
+          candidates = ['numerical', 'mathematical_derivation', 'short_written'];
+          break;
+        case 'misconception_targeted':
+          candidates = ['error_identification', 'numerical', 'short_written'];
+          break;
+        case 'transfer':
+          candidates = ['scenario', 'mathematical_derivation', 'numerical'];
+          break;
+        case 'challenge':
+          candidates = ['mathematical_derivation', 'extended_written', 'numerical'];
+          break;
+        case 'retention':
+          candidates = ['numerical', 'short_written', 'error_identification'];
+          break;
+        case 'application':
+        default:
+          candidates = ['numerical', 'mathematical_derivation', 'scenario'];
+          break;
+      }
+      break;
+
+    case 'infra_security_networking':
+      switch (mode) {
+        case 'foundational':
+          candidates = ['multiple_choice', 'configuration_analysis', 'short_written'];
+          break;
+        case 'guided':
+          candidates = ['configuration_analysis', 'scenario', 'multiple_select'];
+          break;
+        case 'misconception_targeted':
+          candidates = ['error_identification', 'configuration_analysis', 'scenario'];
+          break;
+        case 'transfer':
+          candidates = ['scenario', 'architecture_decision', 'configuration_analysis'];
+          break;
+        case 'challenge':
+          candidates = ['architecture_decision', 'configuration_analysis', 'practical_task'];
+          break;
+        case 'retention':
+          candidates = ['configuration_analysis', 'short_written', 'error_identification'];
+          break;
+        case 'application':
+        default:
+          candidates = ['configuration_analysis', 'scenario', 'practical_task'];
+          break;
+      }
+      break;
+
+    case 'architecture_systems':
+      switch (mode) {
+        case 'foundational':
+          candidates = ['multiple_choice', 'short_written', 'scenario'];
+          break;
+        case 'guided':
+          candidates = ['scenario', 'multiple_select', 'short_written'];
+          break;
+        case 'misconception_targeted':
+          candidates = ['error_identification', 'scenario', 'short_written'];
+          break;
+        case 'transfer':
+          candidates = ['architecture_decision', 'scenario', 'extended_written'];
+          break;
+        case 'challenge':
+          candidates = ['architecture_decision', 'extended_written', 'practical_task'];
+          break;
+        case 'retention':
+          candidates = ['short_written', 'scenario', 'error_identification'];
+          break;
+        case 'application':
+        default:
+          candidates = ['architecture_decision', 'scenario', 'short_written'];
+          break;
+      }
+      break;
+
+    case 'general_non_programming':
+    default:
+      switch (mode) {
+        case 'foundational':
+          candidates = ['multiple_choice', 'short_written', 'scenario'];
+          break;
+        case 'guided':
+          candidates = ['short_written', 'multiple_select', 'scenario'];
+          break;
+        case 'misconception_targeted':
+          candidates = ['error_identification', 'short_written', 'scenario'];
+          break;
+        case 'transfer':
+          candidates = ['scenario', 'extended_written', 'practical_task'];
+          break;
+        case 'challenge':
+          candidates = ['extended_written', 'scenario', 'practical_task'];
+          break;
+        case 'retention':
+          candidates = ['short_written', 'scenario', 'error_identification'];
+          break;
+        case 'application':
+        default:
+          candidates = ['scenario', 'short_written', 'practical_task', 'extended_written'];
+          break;
+      }
+      break;
+  }
+
+  // Hard safeguard: non-programming domains must NEVER select programming-only formats
+  if (!params.adapter.isProgrammingDomain) {
+    candidates = candidates.filter((f) => !PROGRAMMING_ONLY_FORMATS.has(f));
+  }
+
+  const lastFormat = params.recentFormats[0];
+  const lastTwoFormats = new Set(params.recentFormats.slice(0, 2));
+  const avoidedFormats: PracticeExerciseFormat[] = [];
+
+  // Prefer a format not used on the immediately preceding attempt
+  const nonImmediateRepeat = candidates.filter((f) => f !== lastFormat);
+  const freshFormat = candidates.find((f) => !lastTwoFormats.has(f));
+
+  if (freshFormat) {
+    for (const f of candidates) {
+      if (lastTwoFormats.has(f) && f !== freshFormat) avoidedFormats.push(f);
+    }
+    return { format: freshFormat, avoidedFormats };
+  }
+
+  if (nonImmediateRepeat.length > 0) {
+    if (lastFormat) avoidedFormats.push(lastFormat);
+    return { format: nonImmediateRepeat[0], avoidedFormats };
+  }
+
+  return { format: candidates[0] ?? 'short_written', avoidedFormats };
+}
+
+/**
+ * Selects gradual 5-level practice difficulty strictly from demonstrated evidence,
+ * knowledge state, and recent practice performance (never self-reported confidence).
+ * Guarantees max +/- 1 step adjustment from the previous attempt's difficulty.
+ */
+export function selectPracticeDifficulty(params: {
+  context: AdaptivePracticeContext;
+  mode: PracticeMode;
+}): PracticeDifficulty {
+  const { knowledgeState } = params.context.baseContext;
+  const {
+    consecutivePracticeFailures,
+    consecutiveIndependentPasses,
+    lastDifficulty,
+    recentPracticeAttempts,
+  } = params.context;
+
+  // Baseline from demonstrated proficiency & evidence maturity
+  let baselineIdx: number;
+  switch (knowledgeState.proficiency) {
+    case 'not_started':
+    case 'attempted':
+    case 'introduced':
+      baselineIdx = 0; // Beginner
+      break;
+    case 'practising':
+    case 'demonstrated_with_guidance':
+      baselineIdx = 1; // Developing
+      break;
+    case 'demonstrated_with_assistance':
+      baselineIdx = knowledgeState.confidenceScore >= 65 ? 2 : 1;
+      break;
+    case 'demonstrated_independently':
+      baselineIdx =
+        knowledgeState.confidenceScore >= 80 &&
+        knowledgeState.hasVerifiedRichUnaidedPass
+          ? 3
+          : 2;
+      break;
+    case 'demonstrated_repeatedly':
+      baselineIdx = 3; // Advanced
+      break;
+    case 'mastered':
+      baselineIdx = knowledgeState.freshnessStatus === 'fresh' ? 4 : 3;
+      break;
+    default:
+      baselineIdx = 1;
+  }
+
+  // Mode-based calibration
+  if (params.mode === 'foundational') {
+    baselineIdx = Math.min(baselineIdx, 1);
+  } else if (params.mode === 'misconception_targeted') {
+    baselineIdx = Math.min(baselineIdx, 2);
+  } else if (params.mode === 'challenge') {
+    baselineIdx = Math.min(4, Math.max(baselineIdx, 3));
+  }
+
+  if (!lastDifficulty) {
+    return indexToDifficulty(baselineIdx);
+  }
+
+  const lastIdx = difficultyToIndex(lastDifficulty);
+  const latestAttempt = recentPracticeAttempts[0];
+
+  // Step down gradually on struggle or worked-solution reliance
+  if (
+    consecutivePracticeFailures >= 2 ||
+    latestAttempt?.outcome === 'incorrect' ||
+    latestAttempt?.assistanceLevel === 'worked_solution'
+  ) {
+    return indexToDifficulty(Math.max(0, lastIdx - 1));
+  }
+
+  // Hold steady if learner needed substantial assistance or got partial credit
+  if (
+    latestAttempt &&
+    (latestAttempt.outcome === 'partially_correct' ||
+      latestAttempt.assistanceLevel === 'substantial_assistance' ||
+      latestAttempt.assistanceLevel === 'small_hint')
+  ) {
+    return indexToDifficulty(lastIdx);
+  }
+
+  // Gradual upward progression: require consistent independent passes (>= 2) or
+  // strong independent pass (>= 85%) with baseline already higher — never jump > 1 step.
+  if (
+    consecutiveIndependentPasses >= 2 &&
+    params.context.baseContext.activeMisconceptions.length === 0 &&
+    params.context.baseContext.prerequisiteHealth.allHealthy
+  ) {
+    const desiredIdx = Math.min(4, Math.max(lastIdx + 1, baselineIdx));
+    return indexToDifficulty(Math.min(lastIdx + 1, desiredIdx));
+  }
+
+  if (
+    latestAttempt &&
+    latestAttempt.assistanceLevel === 'independent' &&
+    latestAttempt.outcome === 'correct' &&
+    latestAttempt.scorePercent >= 85 &&
+    baselineIdx > lastIdx
+  ) {
+    return indexToDifficulty(lastIdx + 1);
+  }
+
+  // Clamp any baseline shift to at most +/- 1 step from lastDifficulty
+  const delta = baselineIdx - lastIdx;
+  if (delta > 1) return indexToDifficulty(lastIdx + 1);
+  if (delta < -1) return indexToDifficulty(lastIdx - 1);
+  return indexToDifficulty(baselineIdx);
+}
+
+/**
+ * Deterministically selects the next adaptive practice mode, difficulty, format,
+ * and target competency/prerequisite/misconception using Phase 4.0 knowledge state
+ * and teaching orchestrator decisions.
+ */
+export function selectAdaptivePractice(
+  context: AdaptivePracticeContext,
+  options?: {
+    preferredMode?: PracticeMode;
+    nowIso?: string;
+  }
+): PracticeSelectionDecision {
+  const { baseContext } = context;
+  const { knowledgeState, prerequisiteHealth, activeMisconceptions } = baseContext;
+  const nowIso = options?.nowIso ?? new Date().toISOString();
+
+  const adapter = defaultSubjectAdapterRegistry.getAdapter(
+    baseContext.instructionalFormat
+  );
+
+  // Build Phase 4.0 KnowledgeNode + TaskState to align with teachingOrchestrator
+  const node: KnowledgeNode = {
+    competencyId: baseContext.targetCompetency.id,
+    learningPathId: baseContext.learningPathId,
+    code: baseContext.targetCompetency.code,
+    title: baseContext.targetCompetency.title,
+    proficiency: knowledgeState.proficiency,
+    evidenceMaturity: knowledgeState.evidenceMaturity,
+    transferStatus: knowledgeState.transferStatus,
+    confidenceScore: knowledgeState.confidenceScore,
+    freshnessScale: knowledgeState.freshnessScale,
+    retentionFailureStreak: knowledgeState.retentionFailureStreak,
+    distinctRichUnaidedSessions: baseContext.provenanceSummary.richUnaidedPassCount,
+    activeMisconceptionIds: activeMisconceptions.map((m) => m.id),
+    hasVerifiedRichUnaidedPass: knowledgeState.hasVerifiedRichUnaidedPass,
+    appliedConfidenceCap: knowledgeState.appliedConfidenceCap,
+    lastEvaluatedAt: knowledgeState.lastDemonstratedAt,
+    legacyStatusProjection: 'practising',
+  };
+
+  const taskState = createInitialTaskState({
+    taskId: `prac-task-${baseContext.targetCompetency.id}`,
+    competencyId: baseContext.targetCompetency.id,
+    format: baseContext.instructionalFormat,
+    sessionId: `prac-ctx-${nowIso.slice(0, 10)}`,
+    nowIso,
+  });
+  taskState.consecutiveFailures = context.consecutivePracticeFailures;
+
+  const misconceptionsForOrch: MisconceptionRecord[] = activeMisconceptions.map(
+    (m) => ({
+      id: m.id,
+      competencyId: baseContext.targetCompetency.id,
+      label: m.label,
+      description: m.description,
+      severity: m.severity,
+      status: m.status,
+      occurrenceCount: m.occurrenceCount,
+      detectedAt: nowIso,
+      lastUpdatedAt: nowIso,
+    })
+  );
+
+  const orchestratorDecision = decideNextTeachingStep({
+    node,
+    taskState,
+    prerequisiteHealth,
+    misconceptions: misconceptionsForOrch,
+    nowIso,
+    adapterRegistry: defaultSubjectAdapterRegistry,
+  });
+
+  const hasUnhealthyPrereqs = !prerequisiteHealth.allHealthy;
+  const hasActiveMisconceptions = activeMisconceptions.length > 0;
+  const hasPriorDemonstration =
+    knowledgeState.proficiency === 'demonstrated_independently' ||
+    knowledgeState.proficiency === 'demonstrated_repeatedly' ||
+    knowledgeState.proficiency === 'mastered';
+  const isStaleOrNeedsReassessment =
+    knowledgeState.freshnessStatus === 'stale' ||
+    knowledgeState.freshnessStatus === 'needs_reassessment' ||
+    knowledgeState.retentionFailureStreak > 0;
+
+  let mode: PracticeMode;
+  let rationale: string;
+  let targetPrerequisiteId: string | undefined;
+
+  // Deterministic pedagogical priority rules
+  if (hasUnhealthyPrereqs) {
+    mode = 'foundational';
+    targetPrerequisiteId = prerequisiteHealth.unhealthyPrerequisites[0]?.competencyId;
+    const unmetSummary = prerequisiteHealth.unhealthyPrerequisites
+      .map((p) => p.reason)
+      .slice(0, 2)
+      .join('; ');
+    rationale = `Foundational practice selected because prerequisite readiness is incomplete (${unmetSummary}).`;
+  } else if (hasPriorDemonstration && isStaleOrNeedsReassessment) {
+    mode = 'retention';
+    rationale =
+      knowledgeState.retentionFailureStreak > 0
+        ? `Retention practice selected to rebuild recall after ${knowledgeState.retentionFailureStreak} retention slippage event(s).`
+        : `Retention practice selected because prior evidence is ${knowledgeState.freshnessStatus.replace(/_/g, ' ')} (freshness ${(knowledgeState.freshnessScale * 100).toFixed(0)}%).`;
+  } else if (hasActiveMisconceptions) {
+    mode = 'misconception_targeted';
+    const topMis = activeMisconceptions[0];
+    rationale = `Misconception-targeted practice selected to confront and repair "${topMis.label}" (${topMis.severity} severity).`;
+  } else if (
+    context.consecutivePracticeFailures >= 2 ||
+    baseContext.provenanceSummary.failedAttemptCount >= 2
+  ) {
+    mode = 'guided';
+    rationale = `Guided practice selected with structured scaffolding after recent unsuccessful attempts (${Math.max(context.consecutivePracticeFailures, baseContext.provenanceSummary.failedAttemptCount)}).`;
+  } else if (
+    hasPriorDemonstration &&
+    knowledgeState.hasVerifiedRichUnaidedPass &&
+    (knowledgeState.transferStatus === 'not_tested' ||
+      knowledgeState.transferStatus === 'transfer_failing' ||
+      knowledgeState.transferStatus === 'transfer_emerging')
+  ) {
+    mode = 'transfer';
+    rationale = `Transfer practice selected because core understanding is established (${knowledgeState.proficiency.replace(/_/g, ' ')}) and transfer status is ${knowledgeState.transferStatus.replace(/_/g, ' ')}.`;
+  } else if (
+    (knowledgeState.proficiency === 'demonstrated_repeatedly' ||
+      knowledgeState.proficiency === 'mastered' ||
+      (knowledgeState.proficiency === 'demonstrated_independently' &&
+        knowledgeState.confidenceScore >= 80 &&
+        context.consecutiveIndependentPasses >= 2)) &&
+    knowledgeState.hasVerifiedRichUnaidedPass
+  ) {
+    mode = 'challenge';
+    rationale = `Challenge practice selected because competency evidence is strong (${knowledgeState.confidenceScore}% confidence, ${knowledgeState.proficiency.replace(/_/g, ' ')}).`;
+  } else if (
+    knowledgeState.proficiency === 'not_started' ||
+    knowledgeState.proficiency === 'attempted' ||
+    knowledgeState.proficiency === 'introduced'
+  ) {
+    mode = 'guided';
+    rationale = `Guided practice selected for an early-stage competency (${knowledgeState.proficiency.replace(/_/g, ' ')}) to build core mental models before independent application.`;
+  } else {
+    mode = 'application';
+    rationale = `Application practice selected to move "${baseContext.targetCompetency.title}" from ${knowledgeState.proficiency.replace(/_/g, ' ')} toward independent demonstration.`;
+  }
+
+  // Respect explicit learner mode preference ONLY when it does not bypass critical prerequisites
+  if (options?.preferredMode && !hasUnhealthyPrereqs) {
+    // Allow opting into misconception_targeted only if misconceptions exist, or allow foundational/guided/application/retention/transfer/challenge when safe
+    const requested = options.preferredMode;
+    if (
+      requested === 'foundational' ||
+      requested === 'guided' ||
+      requested === 'application' ||
+      requested === 'retention' ||
+      (requested === 'misconception_targeted' && hasActiveMisconceptions) ||
+      (requested === 'transfer' &&
+        (hasPriorDemonstration || knowledgeState.confidenceScore >= 60)) ||
+      (requested === 'challenge' &&
+        (hasPriorDemonstration || knowledgeState.confidenceScore >= 70))
+    ) {
+      if (requested !== mode) {
+        mode = requested;
+        rationale = `Learner requested ${requested.replace(/_/g, ' ')} practice (validated against prerequisites and current readiness).`;
+      }
+    }
+  }
+
+  const difficulty = selectPracticeDifficulty({ context, mode });
+  const { format, avoidedFormats } = selectExerciseFormatForContext({
+    subject: baseContext.subject,
+    adapter,
+    mode,
+    difficulty,
+    recentFormats: context.recentFormats,
+  });
+
+  return {
+    mode,
+    difficulty,
+    format,
+    targetCompetencyId: baseContext.targetCompetency.id,
+    targetCompetencyCode: baseContext.targetCompetency.code,
+    targetCompetencyTitle: baseContext.targetCompetency.title,
+    ...(targetPrerequisiteId ? { targetPrerequisiteId } : {}),
+    targetMisconceptionIds: activeMisconceptions.map((m) => m.id),
+    rationale,
+    orchestratorDecision,
+    adapterId: adapter.id,
+    adapterLabel: adapter.label,
+    isProgrammingDomain: adapter.isProgrammingDomain,
+    avoidedFormats,
+    avoidedPatternFingerprints: context.recentPatternFingerprints,
+    requiresTransferNovelty: mode === 'transfer',
+  };
+}
+
+export interface PracticeEvidenceMappingSpec {
+  shouldRecord: boolean;
+  reason: string;
+  competencyId: string;
+  sourceType: CompetencyEvidence['sourceType'];
+  verificationType: CompetencyEvidence['verificationType'];
+  assisted: boolean;
+  evidenceScope: EvidenceScopeHint;
+  dimension: EvidenceDimension;
+  score: number;
+  passed: boolean;
+  summary: string;
+}
+
+/**
+ * Maps an evaluated practice attempt into a Phase 4.0-compliant CompetencyEvidence
+ * specification.
+ *
+ * Enforces all Phase 4.0 anti-inflation & provenance guarantees:
+ * - Ambiguous responses are NEVER recorded as pass or failure evidence.
+ * - Viewing a worked solution before submitting is formative-only (no mastery promotion).
+ * - Small hints & substantial assistance set `assisted: true` (Phase 4.0 caps <= 70, blocks independent mastery).
+ * - Objective-only formats set `evidenceScope: 'objective_only'` (Phase 4.0 caps <= 65, blocks independent mastery).
+ * - Unexecuted AI code review is NEVER labeled `sandbox_execution` or `practical_lab`.
+ * - Transfer evidence is tagged `dimension: 'transfer_unfamiliar'` only when independent.
+ */
+export function mapPracticeAttemptToEvidenceSpec(params: {
+  exercise: PracticeExerciseFull;
+  evaluation: PracticeEvaluationResult;
+  assistanceLevel: PracticeAssistanceLevel;
+  attemptId: string;
+}): PracticeEvidenceMappingSpec {
+  const { exercise, evaluation, assistanceLevel } = params;
+  const targetCompetencyId = exercise.targetCompetencyId;
+
+  if (evaluation.outcome === 'ambiguous') {
+    return {
+      shouldRecord: false,
+      reason:
+        'Ambiguous learner response was not recorded as competency evidence to avoid unfair penalty or false mastery credit.',
+      competencyId: targetCompetencyId,
+      sourceType: 'exercise',
+      verificationType: 'self_check',
+      assisted: true,
+      evidenceScope: 'objective_only',
+      dimension: 'conceptual_understanding',
+      score: evaluation.scorePercent,
+      passed: false,
+      summary: `[${exercise.targetCompetencyCode}] Ambiguous practice response — clarification needed.`,
+    };
+  }
+
+  if (assistanceLevel === 'worked_solution') {
+    return {
+      shouldRecord: false,
+      reason:
+        'Worked solution was revealed prior to submission; recorded as formative study only with no competency mastery credit.',
+      competencyId: targetCompetencyId,
+      sourceType: 'exercise',
+      verificationType: 'self_check',
+      assisted: true,
+      evidenceScope: 'objective_only',
+      dimension: 'conceptual_understanding',
+      score: evaluation.scorePercent,
+      passed: false,
+      summary: `[${exercise.targetCompetencyCode}] Formative worked-solution practice "${exercise.title}" (no mastery promotion).`,
+    };
+  }
+
+  const assisted = assistanceLevel !== 'independent';
+  const isObjectiveFormat = OBJECTIVE_ONLY_FORMATS.has(exercise.format);
+
+  let sourceType: CompetencyEvidence['sourceType'] = 'exercise';
+  let verificationType: CompetencyEvidence['verificationType'] = 'ai_rubric';
+  let evidenceScope: EvidenceScopeHint = 'mixed_or_practical';
+  let dimension: EvidenceDimension = 'independent_problem_solving';
+
+  if (evaluation.verificationMethod === 'sandbox_execution') {
+    sourceType = 'practical_lab';
+    verificationType = 'sandbox_execution';
+    evidenceScope = 'mixed_or_practical';
+    dimension =
+      exercise.mode === 'transfer' && !assisted
+        ? 'transfer_unfamiliar'
+        : 'practical_implementation';
+  } else if (isObjectiveFormat) {
+    sourceType = exercise.mode === 'retention' ? 'retention_review' : 'exercise';
+    verificationType = 'deterministic';
+    evidenceScope = 'objective_only';
+    dimension =
+      exercise.mode === 'retention'
+        ? 'knowledge_retention'
+        : 'conceptual_understanding';
+  } else if (evaluation.verificationMethod === 'ai_advisory_unexecuted') {
+    // Strictly never claim sandbox execution or practical lab credit for unexecuted code
+    sourceType = 'exercise';
+    verificationType = 'ai_rubric';
+    evidenceScope = 'mixed_or_practical';
+    dimension = 'explanation_reasoning';
+  } else {
+    sourceType = exercise.mode === 'retention' ? 'retention_review' : 'exercise';
+    verificationType = 'ai_rubric';
+    evidenceScope = 'mixed_or_practical';
+    if (exercise.mode === 'transfer' && !assisted) {
+      dimension = 'transfer_unfamiliar';
+    } else if (exercise.mode === 'retention') {
+      dimension = 'knowledge_retention';
+    } else if (
+      exercise.format === 'architecture_decision' ||
+      exercise.format === 'scenario' ||
+      exercise.format === 'configuration_analysis' ||
+      exercise.format === 'practical_task'
+    ) {
+      dimension = 'practical_implementation';
+    } else {
+      dimension = 'explanation_reasoning';
+    }
+  }
+
+  const assistanceNote = assisted
+    ? ` (${assistanceLevel.replace(/_/g, ' ')})`
+    : ' (independent)';
+  const verificationNote =
+    evaluation.verificationMethod === 'ai_advisory_unexecuted'
+      ? ' [AI advisory review — code not executed]'
+      : evaluation.verificationMethod === 'sandbox_execution'
+        ? ' [sandbox verified]'
+        : '';
+
+  return {
+    shouldRecord: true,
+    reason: assisted
+      ? `Recorded as assisted ${sourceType} evidence (${evidenceScope}); cannot establish independent mastery.`
+      : isObjectiveFormat
+        ? `Recorded as objective-only ${sourceType} evidence (capped at 65 confidence, cannot establish independent mastery alone).`
+        : `Recorded as independent ${sourceType} evidence (${dimension}, ${verificationType}).`,
+    competencyId: targetCompetencyId,
+    sourceType,
+    verificationType,
+    assisted,
+    evidenceScope,
+    dimension,
+    score: evaluation.scorePercent,
+    passed: evaluation.passed,
+    summary: `[${exercise.targetCompetencyCode}] Adaptive ${exercise.mode.replace(/_/g, ' ')} practice "${exercise.title}" (${exercise.format.replace(/_/g, ' ')})${assistanceNote}: ${evaluation.scorePercent}%${verificationNote}.`,
+  };
+}
+
+/**
+ * Strips all server-only evaluation secrets (correctOptionIds, expectedNumericValue,
+ * numericTolerance, expectedAnswer, rubricCriteria, partialCreditGuidance,
+ * referenceSolution, explanation, sandboxTestCode) from an exercise before sending
+ * it to the learner client.
+ *
+ * Reference solution & explanation are included ONLY if `workedSolutionRevealed`
+ * or `submitted` is true.
+ */
+export function sanitizeExerciseForLearner(
+  exercise: PracticeExerciseFull | null,
+  state: {
+    currentHintIndex: number;
+    workedSolutionRevealed: boolean;
+    submitted: boolean;
+  }
+): PracticeExercisePublic | null {
+  if (!exercise) return null;
+
+  const revealWorked = state.workedSolutionRevealed || state.submitted;
+  const revealedHints = exercise.hints.slice(
+    0,
+    Math.max(0, Math.min(exercise.hints.length, state.currentHintIndex))
+  );
+
+  return {
+    id: exercise.id,
+    mode: exercise.mode,
+    difficulty: exercise.difficulty,
+    format: exercise.format,
+    title: exercise.title,
+    prompt: exercise.prompt,
+    ...(exercise.scenarioContext
+      ? { scenarioContext: exercise.scenarioContext }
+      : {}),
+    instructions: [...exercise.instructions],
+    estimatedMinutes: exercise.estimatedMinutes,
+    targetCompetencyId: exercise.targetCompetencyId,
+    targetCompetencyCode: exercise.targetCompetencyCode,
+    targetCompetencyTitle: exercise.targetCompetencyTitle,
+    ...(exercise.targetPrerequisiteId
+      ? { targetPrerequisiteId: exercise.targetPrerequisiteId }
+      : {}),
+    ...(exercise.targetMisconceptionId
+      ? { targetMisconceptionId: exercise.targetMisconceptionId }
+      : {}),
+    selectionRationale: exercise.selectionRationale,
+    ...(exercise.noveltyNote ? { noveltyNote: exercise.noveltyNote } : {}),
+    ...(exercise.options ? { options: exercise.options.map((o) => ({ ...o })) } : {}),
+    ...(exercise.numericUnit ? { numericUnit: exercise.numericUnit } : {}),
+    ...(exercise.starterCode !== undefined
+      ? { starterCode: exercise.starterCode }
+      : {}),
+    ...(exercise.codeLanguage ? { codeLanguage: exercise.codeLanguage } : {}),
+    totalHintsAvailable: exercise.hints.length,
+    revealedHints,
+    workedSolutionRevealed: state.workedSolutionRevealed,
+    ...(revealWorked
+      ? {
+          workedSolution: {
+            referenceSolution: exercise.referenceSolution,
+            explanation: exercise.explanation,
+          },
+        }
+      : {}),
+    generatedAt: exercise.generatedAt,
+  };
+}
+
+/**
+ * Projects a persisted PracticeSession into a strictly learner-safe API payload.
+ * Guarantees expected answers, rubrics, test harnesses, and unrevealed hints never leak.
+ */
+export function sanitizePracticeSessionForClient(
+  session: PracticeSession
+): PracticeSessionPublic {
+  return {
+    id: session.id,
+    userId: session.userId,
+    learningPathId: session.learningPathId,
+    moduleId: session.moduleId,
+    lessonId: session.lessonId,
+    competencyId: session.competencyId,
+    competencyCode: session.competencyCode,
+    competencyTitle: session.competencyTitle,
+    subject: session.subject,
+    instructionalFormat: session.instructionalFormat,
+    status: session.status,
+    currentMode: session.currentMode,
+    currentDifficulty: session.currentDifficulty,
+    currentAssistanceLevel: session.currentAssistanceLevel,
+    currentHintIndex: session.currentHintIndex,
+    workedSolutionRevealedForCurrent: session.workedSolutionRevealedForCurrent,
+    currentExerciseSubmitted: session.currentExerciseSubmitted,
+    currentExercise: sanitizeExerciseForLearner(session.currentExercise, {
+      currentHintIndex: session.currentHintIndex,
+      workedSolutionRevealed: session.workedSolutionRevealedForCurrent,
+      submitted: session.currentExerciseSubmitted,
+    }),
+    attempts: session.attempts,
+    version: session.version,
+    createdAt: session.createdAt,
+    updatedAt: session.updatedAt,
+    ...(session.completedAt ? { completedAt: session.completedAt } : {}),
+  };
+}

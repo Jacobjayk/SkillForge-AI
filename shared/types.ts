@@ -138,6 +138,8 @@ export interface CompetencyEvidence {
   passed?: boolean;
   resultingStatus?: CompetencyStatus;
   decisionReason?: string;
+  evidenceScope?: EvidenceScopeHint;
+  sessionId?: string;
   createdAt: string;
 }
 
@@ -649,6 +651,13 @@ export interface WorkspaceSnapshot {
   reviewSchedules: ReviewSchedule[];
   reviewAttempts: ReviewAttempt[];
   labSubmissions: LabSubmission[];
+  knowledgeNodes?: PersistedKnowledgeNode[];
+  misconceptions?: PersistedMisconceptionRecord[];
+  teachingInteractions?: TeachingInteractionLog[];
+  tutoringSessions?: TutoringSession[];
+  practiceSessions?: PracticeSessionPublic[];
+  assessmentBlueprints?: AssessmentBlueprint[];
+  adaptiveAssessmentSessions?: AdaptiveAssessmentSessionPublic[];
   recommendations: NextActivityRecommendation[];
   authMode?: 'local_workspace' | 'firebase_authenticated';
   storageNotice: {
@@ -668,3 +677,1633 @@ export type NavSection =
   | 'progress'
   | 'mentor'
   | 'settings';
+
+// ============================================================================
+// Phase 4.0A — Pure Adaptive Knowledge Model & Teaching Orchestrator Types
+// (Additive pure types only; preserves legacy CompetencyStatus and sourceTypes)
+// ============================================================================
+
+export type ProficiencyLevel =
+  | 'not_started'
+  | 'attempted'
+  | 'introduced'
+  | 'practising'
+  | 'demonstrated_with_guidance'
+  | 'demonstrated_with_assistance'
+  | 'demonstrated_independently'
+  | 'demonstrated_repeatedly'
+  | 'mastered';
+
+export type EvidenceMaturityLevel =
+  | 'insufficient_evidence'
+  | 'single_demonstration'
+  | 'repeatedly_demonstrated';
+
+export type TransferStatus =
+  | 'not_tested'
+  | 'transfer_failing'
+  | 'transfer_emerging'
+  | 'transfer_established';
+
+export type EvidenceScopeHint = 'objective_only' | 'mixed_or_practical';
+
+export type CompetencyRelevance = 'relevant' | 'irrelevant';
+
+export type VerificationMechanism =
+  | 'sandbox_execution'
+  | 'ai_rubric'
+  | 'deterministic'
+  | 'self_check'
+  | 'missing_or_unsupported';
+
+export type EvidenceRichnessClass =
+  | 'rich'
+  | 'objective_only'
+  | 'ambiguous_legacy'
+  | 'assisted_formative'
+  | 'non_verified_self_check'
+  | 'unsupported';
+
+export type NormalizedIndependence = 'unaided' | 'assisted' | 'unknown';
+
+export interface CompetencyEvidenceInput {
+  id: string;
+  userId?: string;
+  competencyId: string;
+  sourceType: CompetencyEvidence['sourceType'] | string;
+  sourceId?: string;
+  verificationType?: CompetencyEvidence['verificationType'] | string | null;
+  assisted?: boolean | null;
+  score: number;
+  dimension?: EvidenceDimension | string | null;
+  passed?: boolean | null;
+  evidenceScope?: EvidenceScopeHint | string | null;
+  sessionId?: string | null;
+  createdAt: string;
+}
+
+export interface FreshnessPolicy {
+  halfLifeDays: number;
+  gracePeriodDays: number;
+  staleThreshold: number;
+  reassessmentThreshold: number;
+  freshnessBase: number;
+  freshnessWeight: number;
+  sequenceRecencyDecayBase: number;
+  recentWindowDays: number;
+  recentFailureBoost: number;
+  volumeBase: number;
+  volumeRampSpan: number;
+  volumeSaturationPasses: number;
+  assistedScoreMultiplier: number;
+  unknownIndepScoreMultiplier: number;
+  retentionPenaltyBase: number;
+  maxAssistedOnlyConfidenceCap: number;
+  maxObjectiveOnlyConfidenceCap: number;
+}
+
+export interface EvidenceProvenanceClassification {
+  relevance: CompetencyRelevance;
+  mechanism: VerificationMechanism;
+  richness: EvidenceRichnessClass;
+  independence: NormalizedIndependence;
+  sourceWeight: number;
+  effectivePassWeight: number;
+  retentionRecoveryEligible: boolean;
+}
+
+export type FreshnessStatus = 'fresh' | 'stale' | 'needs_reassessment';
+
+export interface ConfidenceComputationResult {
+  confidenceScore: number;
+  rawConfidence: number;
+  baseWeightedScore: number;
+  effectivePassCount: number;
+  volumeFactor: number;
+  weightedFreshness: number;
+  freshnessScale: number;
+  freshnessStatus: FreshnessStatus;
+  retentionFailureStreak: number;
+  retentionPenaltyFactor: number;
+  appliedCap: number;
+  hasVerifiedRichUnaidedPass: boolean;
+  validEvidenceCount: number;
+}
+
+export type MisconceptionLifecycleStatus =
+  | 'open'
+  | 'remediating'
+  | 'pending_verification'
+  | 'resolved'
+  | 'recurred';
+
+export interface MisconceptionRecord {
+  id: string;
+  competencyId: string;
+  label: string;
+  description: string;
+  severity: 'low' | 'medium' | 'high';
+  status: MisconceptionLifecycleStatus;
+  occurrenceCount: number;
+  detectedAt: string;
+  lastUpdatedAt: string;
+  resolvedAt?: string | null;
+}
+
+export interface KnowledgeNode {
+  competencyId: string;
+  learningPathId: string;
+  code: string;
+  title: string;
+  proficiency: ProficiencyLevel;
+  evidenceMaturity: EvidenceMaturityLevel;
+  transferStatus: TransferStatus;
+  confidenceScore: number;
+  freshnessScale: number;
+  retentionFailureStreak: number;
+  distinctRichUnaidedSessions: number;
+  activeMisconceptionIds: string[];
+  hasVerifiedRichUnaidedPass: boolean;
+  appliedConfidenceCap: number;
+  lastEvaluatedAt: string | null;
+  legacyStatusProjection: CompetencyStatus;
+}
+
+export type PrerequisiteHealthStatus = 'healthy' | 'stale' | 'unmet';
+
+export interface PrerequisiteRequirement {
+  competencyId: string;
+  minProficiency?: ProficiencyLevel;
+  minConfidence?: number;
+}
+
+export interface PrerequisiteHealthReport {
+  allHealthy: boolean;
+  unhealthyPrerequisites: {
+    competencyId: string;
+    status: Exclude<PrerequisiteHealthStatus, 'healthy'>;
+    reason: string;
+  }[];
+}
+
+export type AdaptiveSubjectFormat =
+  | InstructionalFormat
+  | 'applied_case_and_analysis'
+  | 'creative_and_communication';
+
+export interface PrerequisitePolicy {
+  strictOrder: boolean;
+  minPrerequisiteProficiency: ProficiencyLevel;
+  minPrerequisiteConfidence: number;
+  allowSoftRemediationBypass: boolean;
+}
+
+export interface SubjectAdapter {
+  id: string;
+  format: AdaptiveSubjectFormat;
+  label: string;
+  isProgrammingDomain: boolean;
+  preferredPracticeModes: string[];
+  verificationPreferences: CompetencyEvidence['verificationType'][];
+  hintLadderStyle: 'socratic_trace' | 'scenario_tradeoff' | 'diagnostic_steps' | 'first_principles';
+  prerequisitePolicy: PrerequisitePolicy;
+  supportsExecutableLabs: boolean;
+}
+
+export type PostRemediationVerificationState =
+  | 'none'
+  | 'awaiting_remediation'
+  | 'ready_for_verification'
+  | 'awaiting_verification_submission'
+  | 'verification_failed_retry_remediation'
+  | 'paused_cooldown'
+  | 'warmup_in_progress'
+  | 'passed_complete'
+  | 'verification_abandoned';
+
+export type ActiveTaskKind =
+  | 'concept_explanation'
+  | 'guided_practice'
+  | 'independent_practice'
+  | 'remediation'
+  | 'prerequisite_repair'
+  | 'verification_challenge'
+  | 'transfer_challenge'
+  | 'retention_review'
+  | 'spaced_demonstration'
+  | 'warmup_review';
+
+export type TeachingActionType =
+  | 'pause_verification_cooldown'
+  | 'issue_cooldown_warmup'
+  | 'revisit_prerequisite'
+  | 'deliver_targeted_remediation'
+  | 'await_verification_response'
+  | 'issue_independent_verification'
+  | 'remediate_misconception'
+  | 'step_back_guided_practice'
+  | 'schedule_retention_review'
+  | 'schedule_spaced_demonstration'
+  | 'issue_transfer_challenge'
+  | 'assign_guided_practice'
+  | 'assign_independent_practice'
+  | 'advance_to_next_competency'
+  | 'assign_concept_explanation';
+
+export interface TaskState {
+  taskId: string;
+  competencyId: string;
+  objectiveId?: string;
+  format: AdaptiveSubjectFormat;
+  activeTaskKind: ActiveTaskKind;
+  postRemediationState: PostRemediationVerificationState;
+  verificationCyclesUsed: number;
+  maxVerificationCycles: number;
+  remediationActionsSinceLastAttempt: number;
+  consecutiveFailures: number;
+  maxConsecutiveFailuresBeforeEscalation: number;
+  currentSessionId: string;
+  sessionStartedAt: string;
+  verificationPausedAt: string | null;
+  lastPauseSessionId: string | null;
+  cooldownHours: number;
+  warmupCompletedInSession: boolean;
+  hintLevel: number;
+  activeMisconceptionId?: string | null;
+  lastTransitionReason?: string;
+}
+
+export type LearnerInteractionEvent =
+  | { type: 'session_started'; sessionId: string; timestamp: string }
+  | { type: 'misconception_detected'; misconceptionId: string; timestamp: string }
+  | { type: 'remediation_completed'; timestamp: string }
+  | { type: 'warmup_completed'; timestamp: string; passed: boolean }
+  | { type: 'verification_challenge_issued'; timestamp: string }
+  | {
+      type: 'verification_submitted';
+      timestamp: string;
+      passed: boolean;
+      assisted: boolean;
+      score: number;
+    }
+  | { type: 'learner_abandoned_verification'; timestamp: string }
+  | { type: 'hint_requested'; timestamp: string }
+  | { type: 'task_completed'; timestamp: string; passed: boolean };
+
+export interface OrchestratorDecision {
+  ruleId: string;
+  action: TeachingActionType;
+  recommendedTaskKind: ActiveTaskKind;
+  targetCompetencyId: string;
+  recommendedVerificationState?: PostRemediationVerificationState;
+  reason: string;
+  unhealthyPrerequisiteIds: string[];
+  adapterId: string;
+}
+
+// ============================================================================
+// Phase 4.0B — Persisted Adaptive Knowledge & Misconception Types
+// ============================================================================
+
+export type MisconceptionLifecycleStage =
+  | 'active'
+  | 'addressing'
+  | 'resolved'
+  | 'recurred';
+
+export interface ActiveMisconceptionSummary {
+  id: string;
+  label: string;
+  severity: 'low' | 'medium' | 'high';
+  status: MisconceptionLifecycleStatus;
+  lifecycleStage: MisconceptionLifecycleStage;
+}
+
+export interface PersistedMisconceptionRecord extends MisconceptionRecord {
+  userId: string;
+  learningPathId?: string;
+  subject?: string;
+  lifecycleStage: MisconceptionLifecycleStage;
+  sourceEvidenceId?: string | null;
+}
+
+export interface PersistedKnowledgeNode extends KnowledgeNode {
+  id: string;
+  userId: string;
+  subject?: string;
+  freshnessStatus: FreshnessStatus;
+  lastDemonstratedAt: string | null;
+  activeMisconceptionSummaries: ActiveMisconceptionSummary[];
+  projectionVersion: number;
+  lastInputTimestamp: string | null;
+  projectedAt: string;
+  updatedAt: string;
+}
+
+export type TeachingInteractionEventType =
+  | 'evidence_recorded'
+  | 'node_recomputed'
+  | 'misconception_detected'
+  | 'misconception_transition'
+  | 'orchestrator_decision'
+  | 'verification_cycle'
+  | 'adaptive_explanation'
+  | 'socratic_tutoring'
+  | 'adaptive_practice'
+  | 'adaptive_assessment';
+
+export interface TeachingInteractionLog {
+  id: string;
+  userId: string;
+  competencyId: string;
+  learningPathId?: string;
+  sessionId?: string;
+  eventType: TeachingInteractionEventType;
+  activeTaskKind?: ActiveTaskKind;
+  postRemediationState?: PostRemediationVerificationState;
+  ruleId?: string;
+  action?: TeachingActionType;
+  misconceptionId?: string;
+  evidenceId?: string;
+  reasonSummary: string;
+  occurredAt: string;
+}
+
+// ============================================================================
+// Phase 4.1 — Adaptive Explanation Engine Types
+// ============================================================================
+
+export type TeachingStrategyId =
+  | 'foundation_first'
+  | 'conceptual_explanation'
+  | 'analogy_based'
+  | 'step_by_step_breakdown'
+  | 'worked_example'
+  | 'compare_and_contrast'
+  | 'misconception_correction'
+  | 'guided_walkthrough'
+  | 'practical_application'
+  | 'alternative_explanation'
+  | 'challenge_explanation';
+
+export type ExplanationRequestMode =
+  | 'help_understand'
+  | 'explain_differently'
+  | 'practical_example';
+
+export interface AdaptiveContextPrerequisiteSummary {
+  competencyId: string;
+  code: string;
+  title: string;
+  status: PrerequisiteHealthStatus;
+  proficiency: ProficiencyLevel;
+  confidenceScore: number;
+  freshnessScale: number;
+  reason?: string;
+}
+
+export interface AdaptiveContextMisconceptionSummary {
+  id: string;
+  label: string;
+  description: string;
+  severity: 'low' | 'medium' | 'high';
+  status: MisconceptionLifecycleStatus;
+  lifecycleStage: MisconceptionLifecycleStage;
+  occurrenceCount: number;
+}
+
+export interface AdaptiveContextInteractionSummary {
+  id: string;
+  occurredAt: string;
+  eventType: TeachingInteractionEventType;
+  ruleId?: string;
+  action?: TeachingActionType;
+  strategyId?: TeachingStrategyId;
+  unsuccessful?: boolean;
+  reasonSummary: string;
+}
+
+export interface AdaptiveLearnerContext {
+  userId: string;
+  learningPathId: string;
+  learningPathTitle: string;
+  subject: string;
+  desiredProficiency: string;
+  moduleId: string;
+  moduleTitle: string;
+  moduleRationale: string;
+  lessonId: string;
+  lessonTitle: string;
+  instructionalFormat: AdaptiveSubjectFormat;
+  lessonObjectives: LearningObjective[];
+  existingLessonExcerpt: {
+    motivation?: string;
+    conceptualExplanation?: string;
+    internalMechanics?: string;
+    summary?: string;
+  };
+  targetCompetency: {
+    id: string;
+    code: string;
+    title: string;
+    description: string;
+  };
+  knowledgeState: {
+    proficiency: ProficiencyLevel;
+    evidenceMaturity: EvidenceMaturityLevel;
+    transferStatus: TransferStatus;
+    confidenceScore: number;
+    freshnessScale: number;
+    freshnessStatus: FreshnessStatus;
+    lastDemonstratedAt: string | null;
+    retentionFailureStreak: number;
+    hasVerifiedRichUnaidedPass: boolean;
+    appliedConfidenceCap: number;
+    isProjectedFallback: boolean;
+  };
+  provenanceSummary: {
+    totalEvidenceCount: number;
+    validEvidenceCount: number;
+    richUnaidedPassCount: number;
+    assistedOnlyCount: number;
+    objectiveOnlyCount: number;
+    ambiguousOrLegacyCount: number;
+    failedAttemptCount: number;
+  };
+  prerequisites: AdaptiveContextPrerequisiteSummary[];
+  prerequisiteHealth: PrerequisiteHealthReport;
+  activeMisconceptions: AdaptiveContextMisconceptionSummary[];
+  recentFailedAttempts: {
+    sourceType: string;
+    verificationType: string;
+    score: number;
+    assisted: boolean;
+    summary: string;
+    createdAt: string;
+  }[];
+  recentInteractions: AdaptiveContextInteractionSummary[];
+  attemptedStrategies: TeachingStrategyId[];
+  unsuccessfulStrategies: TeachingStrategyId[];
+  lastStrategyUsed: TeachingStrategyId | null;
+}
+
+export interface StrategySelectionResult {
+  strategyId: TeachingStrategyId;
+  strategyLabel: string;
+  instructionalFormat: AdaptiveSubjectFormat;
+  adapterId: string;
+  adapterLabel: string;
+  isProgrammingDomain: boolean;
+  orchestratorDecision: OrchestratorDecision;
+  rationale: string;
+  adaptedFocusPoints: string[];
+  avoidedStrategies: TeachingStrategyId[];
+  targetMisconceptionIds: string[];
+  targetPrerequisiteIds: string[];
+}
+
+export interface AdaptiveExplanationDiagram {
+  title: string;
+  diagramType: 'flow' | 'contrast' | 'concept_map';
+  nodes: LessonDiagramNode[];
+  edges: LessonDiagramEdge[];
+}
+
+export type AdaptiveConcreteExampleFormat =
+  | 'code'
+  | 'diagram_text'
+  | 'scenario'
+  | 'cli'
+  | 'derivation'
+  | 'case_analysis';
+
+export interface AdaptiveExplanation {
+  teachingObjective: string;
+  strategyId: TeachingStrategyId;
+  instructionalFormat: AdaptiveSubjectFormat;
+  opening: string;
+  coreExplanation: string;
+  concreteExample: {
+    title: string;
+    format: AdaptiveConcreteExampleFormat;
+    language?: string;
+    content: string;
+    walkthrough: string;
+  };
+  visualRepresentation?: AdaptiveExplanationDiagram;
+  commonMisunderstanding?: {
+    misconceptionLabel: string;
+    whyItHappens: string;
+    correction: string;
+  };
+  practicalConnection: string;
+  keyTakeaway: string;
+  understandingCheck: {
+    prompt: string;
+    expectedReasoning: string;
+    selfCheckNote: string;
+  };
+  generatedByModel: string;
+  generatedAt: string;
+}
+
+export interface AdaptiveExplanationRequest {
+  learningPathId: string;
+  moduleId: string;
+  lessonId: string;
+  competencyId?: string;
+  requestMode?: ExplanationRequestMode;
+  learnerQuestion?: string;
+  markPreviousUnsuccessful?: boolean;
+  previousStrategyId?: TeachingStrategyId;
+  sessionId?: string;
+}
+
+export interface AdaptiveExplanationContextSummary {
+  targetCompetencyCode: string;
+  targetCompetencyTitle: string;
+  proficiency: ProficiencyLevel;
+  evidenceMaturity: EvidenceMaturityLevel;
+  transferStatus: TransferStatus;
+  confidenceScore: number;
+  freshnessStatus: FreshnessStatus;
+  activeMisconceptionCount: number;
+  unhealthyPrerequisiteCount: number;
+  objectiveOnlyOrLegacyLimited: boolean;
+}
+
+export interface AdaptiveExplanationResponse {
+  explanation: AdaptiveExplanation;
+  strategyDecision: StrategySelectionResult;
+  contextSummary: AdaptiveExplanationContextSummary;
+  interaction: TeachingInteractionLog;
+}
+
+// ============================================================================
+// Phase 4.2 — Socratic Tutoring & Progressive Hint Engine Types
+// ============================================================================
+
+export type TutoringStage =
+  | 'initializing'
+  | 'questioning'
+  | 'evaluating_response'
+  | 'hinting'
+  | 'guided_practice'
+  | 'worked_solution'
+  | 'independent_verification'
+  | 'completed'
+  | 'abandoned';
+
+export type HintLevel = 0 | 1 | 2 | 3 | 4 | 5;
+
+export type ResponseEvaluationOutcome =
+  | 'correct'
+  | 'partially_correct'
+  | 'incorrect'
+  | 'ambiguous';
+
+export type ReasoningQuality =
+  | 'strong'
+  | 'developing'
+  | 'superficial'
+  | 'flawed'
+  | 'unclear';
+
+export type TutoringNextAction =
+  | 'ask_clarifying_question'
+  | 'advance_understanding'
+  | 'give_hint'
+  | 'guided_practice_step'
+  | 'show_worked_solution'
+  | 'launch_independent_verification'
+  | 'retry_verification'
+  | 'complete_session';
+
+export interface TutoringEvaluationMisconception {
+  label: string;
+  description: string;
+  severity: 'low' | 'medium' | 'high';
+}
+
+export interface TutoringEvaluationResult {
+  outcome: ResponseEvaluationOutcome;
+  reasoningQuality: ReasoningQuality;
+  whatUnderstood: string;
+  whatMisunderstood: string;
+  clarifiedAmbiguityQuestion?: string;
+  identifiedMisconceptions: TutoringEvaluationMisconception[];
+  nextAction: TutoringNextAction;
+  offerHint: boolean;
+  readyForIndependentVerification: boolean;
+  feedbackToLearner: string;
+  evaluatedAt: string;
+}
+
+export interface TutoringHintEntry {
+  id: string;
+  level: HintLevel;
+  style: SubjectAdapter['hintLadderStyle'];
+  prompt: string;
+  guidance: string;
+  focusPoint: string;
+  createdAt: string;
+}
+
+export interface TutoringTurnEntry {
+  id: string;
+  role: 'tutor' | 'learner';
+  kind:
+    | 'socratic_question'
+    | 'clarifying_question'
+    | 'learner_response'
+    | 'evaluation_feedback'
+    | 'hint'
+    | 'guided_step'
+    | 'worked_solution'
+    | 'verification_prompt'
+    | 'verification_submission'
+    | 'system_note';
+  stage: TutoringStage;
+  hintLevel: HintLevel;
+  content: string;
+  evaluation?: TutoringEvaluationResult;
+  requestId?: string;
+  createdAt: string;
+}
+
+export interface TutoringWorkedSolution {
+  summary: string;
+  stepByStepWalkthrough: string[];
+  domainExampleFormat: AdaptiveConcreteExampleFormat;
+  domainExampleContent: string;
+  keyInvariant: string;
+  transitionToVerificationPrompt: string;
+  createdAt: string;
+}
+
+export interface TutoringVerificationTask {
+  id: string;
+  prompt: string;
+  scenarioContext: string;
+  domainFormat: AdaptiveConcreteExampleFormat;
+  expectedReasoningCriteria: string[];
+  noveltyNote: string;
+  verificationHintsUsed: number;
+  generatedAt: string;
+  completedAt?: string;
+  passed?: boolean;
+  assisted?: boolean;
+  score?: number;
+  evidenceId?: string;
+}
+
+export type TutoringSessionStatus = 'active' | 'completed' | 'abandoned';
+
+export interface TutoringSession {
+  id: string;
+  userId: string;
+  learningPathId: string;
+  moduleId: string;
+  lessonId: string;
+  competencyId: string;
+  competencyCode: string;
+  competencyTitle: string;
+  learningObjective: string;
+  subject: string;
+  instructionalFormat: AdaptiveSubjectFormat;
+  selectedStrategyId: TeachingStrategyId;
+  stage: TutoringStage;
+  status: TutoringSessionStatus;
+  currentHintLevel: HintLevel;
+  maxHintLevelReached: HintLevel;
+  substantialAssistanceUsed: boolean;
+  currentQuestion: string;
+  learnerResponses: string[];
+  hintsProvided: TutoringHintEntry[];
+  misconceptionsIdentified: string[];
+  turns: TutoringTurnEntry[];
+  workedSolution?: TutoringWorkedSolution;
+  verificationTask?: TutoringVerificationTask;
+  attemptCount: number;
+  maxAttemptsBeforeWorkedSolution: number;
+  verificationAttemptsCount: number;
+  version: number;
+  processedRequestIds: string[];
+  createdAt: string;
+  updatedAt: string;
+  completedAt?: string;
+}
+
+export interface StartTutoringSessionRequest {
+  learningPathId: string;
+  moduleId: string;
+  lessonId: string;
+  competencyId?: string;
+  learnerQuestion?: string;
+  forceNew?: boolean;
+  clientRequestId?: string;
+}
+
+export interface SubmitTutoringResponseRequest {
+  learnerResponse: string;
+  expectedVersion?: number;
+  clientRequestId?: string;
+}
+
+export interface TutoringSessionMutationRequest {
+  expectedVersion?: number;
+  clientRequestId?: string;
+}
+
+export interface UpdateTutoringSessionStatusRequest {
+  action: 'abandon' | 'resume';
+  expectedVersion?: number;
+  clientRequestId?: string;
+}
+
+export interface TutoringSessionActionResponse {
+  session: TutoringSession;
+  resumed?: boolean;
+  idempotentReplay?: boolean;
+  latestEvaluation?: TutoringEvaluationResult;
+  evidenceRecorded?: CompetencyEvidence;
+  updatedKnowledgeNode?: PersistedKnowledgeNode;
+  interaction?: TeachingInteractionLog;
+}
+
+// ============================================================================
+// Phase 4.3 — Adaptive Practice Engine Types
+// ============================================================================
+
+export type PracticeMode =
+  | 'foundational'
+  | 'guided'
+  | 'application'
+  | 'misconception_targeted'
+  | 'transfer'
+  | 'challenge'
+  | 'retention';
+
+export type PracticeDifficulty =
+  | 'Beginner'
+  | 'Developing'
+  | 'Intermediate'
+  | 'Advanced'
+  | 'Expert';
+
+export type PracticeExerciseFormat =
+  | 'multiple_choice'
+  | 'multiple_select'
+  | 'short_written'
+  | 'extended_written'
+  | 'numerical'
+  | 'mathematical_derivation'
+  | 'scenario'
+  | 'error_identification'
+  | 'code_writing'
+  | 'debugging'
+  | 'architecture_decision'
+  | 'configuration_analysis'
+  | 'practical_task';
+
+export type PracticeAssistanceLevel =
+  | 'independent'
+  | 'small_hint'
+  | 'substantial_assistance'
+  | 'worked_solution';
+
+export type PracticeOutcome =
+  | 'correct'
+  | 'partially_correct'
+  | 'incorrect'
+  | 'ambiguous';
+
+export type PracticeVerificationMethod =
+  | 'deterministic'
+  | 'numeric_tolerance'
+  | 'ai_rubric'
+  | 'sandbox_execution'
+  | 'ai_advisory_unexecuted';
+
+export type PracticeSessionStatus = 'active' | 'completed' | 'abandoned';
+
+export interface PracticeExerciseOption {
+  id: string;
+  label: string;
+}
+
+export interface PracticeExerciseHint {
+  level: 1 | 2 | 3;
+  assistanceLevel: Exclude<PracticeAssistanceLevel, 'independent' | 'worked_solution'>;
+  prompt: string;
+  guidance: string;
+}
+
+export interface PracticeRubricCriterion {
+  id: string;
+  description: string;
+  weight: number;
+  requiredForFullCredit: boolean;
+}
+
+export interface PracticeExerciseFull {
+  id: string;
+  mode: PracticeMode;
+  difficulty: PracticeDifficulty;
+  format: PracticeExerciseFormat;
+  title: string;
+  prompt: string;
+  scenarioContext?: string;
+  instructions: string[];
+  estimatedMinutes: number;
+  targetCompetencyId: string;
+  targetCompetencyCode: string;
+  targetCompetencyTitle: string;
+  targetPrerequisiteId?: string;
+  targetMisconceptionId?: string;
+  selectionRationale: string;
+  patternFingerprint: string;
+  noveltyNote?: string;
+  options?: PracticeExerciseOption[];
+  numericUnit?: string;
+  starterCode?: string;
+  codeLanguage?: LabLanguage;
+  hints: PracticeExerciseHint[];
+  // Server-only evaluation secrets — NEVER expose to client before submission or worked solution
+  correctOptionIds?: string[];
+  expectedNumericValue?: number;
+  numericTolerance?: number;
+  expectedAnswer: string;
+  rubricCriteria: PracticeRubricCriterion[];
+  partialCreditGuidance: string;
+  referenceSolution: string;
+  explanation: string;
+  sandboxTestCode?: string;
+  generatedByModel: string;
+  generatedAt: string;
+}
+
+export interface PracticeExercisePublic {
+  id: string;
+  mode: PracticeMode;
+  difficulty: PracticeDifficulty;
+  format: PracticeExerciseFormat;
+  title: string;
+  prompt: string;
+  scenarioContext?: string;
+  instructions: string[];
+  estimatedMinutes: number;
+  targetCompetencyId: string;
+  targetCompetencyCode: string;
+  targetCompetencyTitle: string;
+  targetPrerequisiteId?: string;
+  targetMisconceptionId?: string;
+  selectionRationale: string;
+  noveltyNote?: string;
+  options?: PracticeExerciseOption[];
+  numericUnit?: string;
+  starterCode?: string;
+  codeLanguage?: LabLanguage;
+  totalHintsAvailable: number;
+  revealedHints: PracticeExerciseHint[];
+  workedSolutionRevealed: boolean;
+  workedSolution?: {
+    referenceSolution: string;
+    explanation: string;
+  };
+  generatedAt: string;
+}
+
+export interface PracticeCriterionEvaluation {
+  criterionId: string;
+  description: string;
+  met: 'full' | 'partial' | 'missed';
+  scorePercent: number;
+  feedback: string;
+}
+
+export interface PracticeDetectedMisconception {
+  label: string;
+  description: string;
+  severity: 'low' | 'medium' | 'high';
+}
+
+export interface PracticeSandboxSummary {
+  executed: boolean;
+  language: LabLanguage;
+  status: LabExecutionStatus;
+  passedTests: number;
+  totalTests: number;
+  stdout: string;
+  stderr: string;
+  durationMs: number;
+  isolationMode?: 'dev_subprocess' | 'container_sandbox';
+  note: string;
+}
+
+export interface PracticeEvaluationResult {
+  outcome: PracticeOutcome;
+  scorePercent: number;
+  passed: boolean;
+  verificationMethod: PracticeVerificationMethod;
+  feedbackSummary: string;
+  criterionResults: PracticeCriterionEvaluation[];
+  reasoningGaps: string[];
+  detectedMisconceptions: PracticeDetectedMisconception[];
+  suggestedNextSteps: string[];
+  explanation: string;
+  referenceSolution: string;
+  uncertaintyNote?: string;
+  sandboxSummary?: PracticeSandboxSummary;
+  evaluatedAt: string;
+}
+
+export interface PracticeSubmissionPayload {
+  textResponse?: string;
+  selectedOptionIds?: string[];
+  numericResponse?: string;
+  codeResponse?: string;
+}
+
+export interface PracticeAttemptRecord {
+  id: string;
+  exerciseId: string;
+  exerciseTitle: string;
+  mode: PracticeMode;
+  difficulty: PracticeDifficulty;
+  format: PracticeExerciseFormat;
+  targetCompetencyId: string;
+  promptSummary: string;
+  patternFingerprint: string;
+  submission: PracticeSubmissionPayload;
+  assistanceLevel: PracticeAssistanceLevel;
+  hintsUsedCount: number;
+  workedSolutionViewedBeforeSubmit: boolean;
+  evaluation: PracticeEvaluationResult;
+  evidenceRecorded: boolean;
+  evidenceId?: string;
+  evidenceReason: string;
+  misconceptionIdsRecorded: string[];
+  requestId?: string;
+  submittedAt: string;
+}
+
+export interface PracticeSelectionDecision {
+  mode: PracticeMode;
+  difficulty: PracticeDifficulty;
+  format: PracticeExerciseFormat;
+  targetCompetencyId: string;
+  targetCompetencyCode: string;
+  targetCompetencyTitle: string;
+  targetPrerequisiteId?: string;
+  targetMisconceptionIds: string[];
+  rationale: string;
+  orchestratorDecision: OrchestratorDecision;
+  adapterId: string;
+  adapterLabel: string;
+  isProgrammingDomain: boolean;
+  avoidedFormats: PracticeExerciseFormat[];
+  avoidedPatternFingerprints: string[];
+  requiresTransferNovelty: boolean;
+}
+
+export interface AdaptivePracticeContext {
+  baseContext: AdaptiveLearnerContext;
+  recentPracticeAttempts: {
+    attemptId: string;
+    exerciseId: string;
+    mode: PracticeMode;
+    difficulty: PracticeDifficulty;
+    format: PracticeExerciseFormat;
+    outcome: PracticeOutcome;
+    scorePercent: number;
+    assistanceLevel: PracticeAssistanceLevel;
+    patternFingerprint: string;
+    submittedAt: string;
+  }[];
+  recentAssessmentSummary: {
+    totalAttempts: number;
+    latestScorePercent: number | null;
+    latestPassed: boolean | null;
+    latestEvaluatedAt: string | null;
+  };
+  priorAssistanceSummary: {
+    tutoringSubstantialCount: number;
+    practiceAssistedCount: number;
+    practiceWorkedSolutionCount: number;
+    recentIndependentPassCount: number;
+  };
+  consecutivePracticeFailures: number;
+  consecutiveIndependentPasses: number;
+  lastDifficulty: PracticeDifficulty | null;
+  recentFormats: PracticeExerciseFormat[];
+  recentPatternFingerprints: string[];
+}
+
+export interface PracticeSession {
+  id: string;
+  userId: string;
+  learningPathId: string;
+  moduleId: string;
+  lessonId: string;
+  competencyId: string;
+  competencyCode: string;
+  competencyTitle: string;
+  subject: string;
+  instructionalFormat: AdaptiveSubjectFormat;
+  status: PracticeSessionStatus;
+  currentMode: PracticeMode;
+  currentDifficulty: PracticeDifficulty;
+  currentAssistanceLevel: PracticeAssistanceLevel;
+  currentHintIndex: number;
+  workedSolutionRevealedForCurrent: boolean;
+  currentExerciseSubmitted: boolean;
+  currentExercise: PracticeExerciseFull | null;
+  attempts: PracticeAttemptRecord[];
+  recentFingerprints: string[];
+  version: number;
+  processedRequestIds: string[];
+  createdAt: string;
+  updatedAt: string;
+  completedAt?: string;
+}
+
+export interface PracticeSessionPublic {
+  id: string;
+  userId: string;
+  learningPathId: string;
+  moduleId: string;
+  lessonId: string;
+  competencyId: string;
+  competencyCode: string;
+  competencyTitle: string;
+  subject: string;
+  instructionalFormat: AdaptiveSubjectFormat;
+  status: PracticeSessionStatus;
+  currentMode: PracticeMode;
+  currentDifficulty: PracticeDifficulty;
+  currentAssistanceLevel: PracticeAssistanceLevel;
+  currentHintIndex: number;
+  workedSolutionRevealedForCurrent: boolean;
+  currentExerciseSubmitted: boolean;
+  currentExercise: PracticeExercisePublic | null;
+  attempts: PracticeAttemptRecord[];
+  version: number;
+  createdAt: string;
+  updatedAt: string;
+  completedAt?: string;
+}
+
+export interface StartPracticeSessionRequest {
+  learningPathId: string;
+  moduleId: string;
+  lessonId: string;
+  competencyId?: string;
+  preferredMode?: PracticeMode;
+  forceNew?: boolean;
+  clientRequestId?: string;
+}
+
+export interface NextPracticeExerciseRequest {
+  preferredMode?: PracticeMode;
+  expectedVersion?: number;
+  clientRequestId?: string;
+}
+
+export interface SubmitPracticeAnswerRequest {
+  submission: PracticeSubmissionPayload;
+  expectedVersion?: number;
+  clientRequestId?: string;
+}
+
+export interface RequestPracticeHintRequest {
+  requestWorkedSolution?: boolean;
+  expectedVersion?: number;
+  clientRequestId?: string;
+}
+
+export interface UpdatePracticeSessionStatusRequest {
+  action: 'complete' | 'abandon' | 'resume';
+  expectedVersion?: number;
+  clientRequestId?: string;
+}
+
+export interface PracticeSessionActionResponse {
+  session: PracticeSessionPublic;
+  selectionDecision?: PracticeSelectionDecision;
+  latestAttempt?: PracticeAttemptRecord;
+  resumed?: boolean;
+  idempotentReplay?: boolean;
+  evidenceRecorded?: CompetencyEvidence;
+  updatedKnowledgeNode?: PersistedKnowledgeNode;
+  interaction?: TeachingInteractionLog;
+}
+
+// ============================================================================
+// Phase 4.4 — Adaptive Assessment & Evidence-Based Mastery Verification Engine
+// ============================================================================
+
+export type AdaptiveAssessmentType =
+  | 'diagnostic'
+  | 'module'
+  | 'competency'
+  | 'learning_path'
+  | 'retention'
+  | 'transfer'
+  | 'final_mastery';
+
+export type AdaptiveAssessmentStatus =
+  | 'created'
+  | 'in_progress'
+  | 'evaluating'
+  | 'awaiting_review'
+  | 'completed'
+  | 'abandoned'
+  | 'expired';
+
+export type AssessmentEvaluationConfidence = 'high' | 'medium' | 'low';
+
+export interface AssessmentBlueprintCompetencyTarget {
+  competencyId: string;
+  code: string;
+  title: string;
+  weightPercent: number;
+  targetItemCount: number;
+  currentProficiency: ProficiencyLevel;
+  currentEvidenceMaturity: EvidenceMaturityLevel;
+  currentConfidence: number;
+  freshnessStatus: FreshnessStatus;
+  transferStatus: TransferStatus;
+  activeMisconceptionCount: number;
+  unmetPrerequisiteIds: string[];
+}
+
+export interface AssessmentBlueprintObjective {
+  id: string;
+  competencyId: string;
+  competencyCode: string;
+  moduleId: string;
+  moduleTitle: string;
+  lessonId?: string;
+  text: string;
+  requiredCoverageCount: number;
+}
+
+export interface AssessmentBlueprintPrerequisite {
+  competencyId: string;
+  code: string;
+  title: string;
+  healthy: boolean;
+  reason: string;
+}
+
+export interface AssessmentBlueprintSection {
+  id: string;
+  title: string;
+  objectiveFocus: string;
+  itemCount: number;
+  formats: PracticeExerciseFormat[];
+  targetCompetencyIds: string[];
+  weightPercent: number;
+}
+
+export interface AssessmentScoringRules {
+  weightedByBlueprint: boolean;
+  partialCreditEnabled: boolean;
+  unansweredCountsAsZero: boolean;
+  uncertaintyTriggersReview: boolean;
+  passThresholdPercent: number;
+  minimumIndependentSharePercent: number;
+  requireRichEvidenceForPass: boolean;
+}
+
+export interface AssessmentDeliveryConditions {
+  allowNavigation: boolean;
+  allowResume: boolean;
+  hintsPermitted: boolean;
+  referenceMaterialsPermitted: boolean;
+  independentCompletionRequired: boolean;
+  timeLimitMinutes?: number;
+  allowFinalizedEdits: boolean;
+}
+
+export interface AssessmentBlueprint {
+  id: string;
+  userId: string;
+  learningPathId: string;
+  moduleId?: string;
+  competencyId?: string;
+  subject: string;
+  instructionalFormat: AdaptiveSubjectFormat;
+  isProgrammingDomain: boolean;
+  assessmentType: AdaptiveAssessmentType;
+  title: string;
+  purpose: string;
+  scopeSummary: string;
+  instructions: string[];
+  sections: AssessmentBlueprintSection[];
+  competencies: AssessmentBlueprintCompetencyTarget[];
+  objectives: AssessmentBlueprintObjective[];
+  prerequisites: AssessmentBlueprintPrerequisite[];
+  requiredFormats: PracticeExerciseFormat[];
+  difficultyDistribution: Record<PracticeDifficulty, number>;
+  totalItems: number;
+  estimatedMinutes: number;
+  scoringRules: AssessmentScoringRules;
+  conditions: AssessmentDeliveryConditions;
+  createdAt: string;
+  validatedAt: string;
+}
+
+export interface AssessmentItemSlotPlan {
+  index: number;
+  sectionId: string;
+  sectionTitle: string;
+  competencyId: string;
+  competencyCode: string;
+  competencyTitle: string;
+  objectiveId: string;
+  objectiveText: string;
+  moduleId: string;
+  lessonId?: string;
+  format: PracticeExerciseFormat;
+  difficulty: PracticeDifficulty;
+  weight: number;
+  requiresTransferNovelty: boolean;
+  targetMisconceptionLabels: string[];
+  selectionRationale: string;
+}
+
+export interface AssessmentItemFull {
+  id: string;
+  index: number;
+  sectionId: string;
+  sectionTitle: string;
+  competencyId: string;
+  competencyCode: string;
+  competencyTitle: string;
+  objectiveId: string;
+  objectiveText: string;
+  format: PracticeExerciseFormat;
+  difficulty: PracticeDifficulty;
+  weight: number;
+  title: string;
+  prompt: string;
+  scenarioContext?: string;
+  instructions: string[];
+  referenceMaterial?: string;
+  estimatedMinutes: number;
+  selectionRationale: string;
+  patternFingerprint: string;
+  noveltyNote?: string;
+  requiresTransferNovelty: boolean;
+  options?: PracticeExerciseOption[];
+  numericUnit?: string;
+  starterCode?: string;
+  codeLanguage?: LabLanguage;
+  hints?: PracticeExerciseHint[];
+  // Server-only evaluation secrets — NEVER expose before assessment completion/review
+  correctOptionIds?: string[];
+  expectedNumericValue?: number;
+  numericTolerance?: number;
+  expectedAnswer: string;
+  rubricCriteria: PracticeRubricCriterion[];
+  partialCreditGuidance: string;
+  referenceSolution: string;
+  explanation: string;
+  sandboxTestCode?: string;
+  generatedByModel: string;
+  generatedAt: string;
+}
+
+export interface AssessmentItemPublic {
+  id: string;
+  index: number;
+  sectionId: string;
+  sectionTitle: string;
+  competencyId: string;
+  competencyCode: string;
+  competencyTitle: string;
+  objectiveId: string;
+  objectiveText: string;
+  format: PracticeExerciseFormat;
+  difficulty: PracticeDifficulty;
+  weight: number;
+  title: string;
+  prompt: string;
+  scenarioContext?: string;
+  instructions: string[];
+  referenceMaterial?: string;
+  estimatedMinutes: number;
+  selectionRationale: string;
+  noveltyNote?: string;
+  requiresTransferNovelty: boolean;
+  options?: PracticeExerciseOption[];
+  numericUnit?: string;
+  starterCode?: string;
+  codeLanguage?: LabLanguage;
+  totalHintsAvailable: number;
+  revealedHints: PracticeExerciseHint[];
+  generatedAt: string;
+}
+
+export interface AssessmentResponseRecord {
+  itemId: string;
+  submission: PracticeSubmissionPayload;
+  answered: boolean;
+  hintsUsedCount: number;
+  referenceMaterialViewed: boolean;
+  selfReportedAssisted: boolean;
+  finalized: boolean;
+  savedAt: string;
+}
+
+export type AssessmentItemOutcome =
+  | PracticeOutcome
+  | 'unanswered'
+  | 'needs_review';
+
+export type AssessmentItemVerificationMethod =
+  | PracticeVerificationMethod
+  | 'unanswered'
+  | 'needs_review';
+
+export interface AssessmentItemEvaluation {
+  itemId: string;
+  index: number;
+  sectionId: string;
+  competencyId: string;
+  competencyCode: string;
+  competencyTitle: string;
+  objectiveId: string;
+  objectiveText: string;
+  format: PracticeExerciseFormat;
+  difficulty: PracticeDifficulty;
+  weight: number;
+  answered: boolean;
+  outcome: AssessmentItemOutcome;
+  scorePercent: number;
+  weightedScore: number;
+  maxWeight: number;
+  passed: boolean;
+  verificationMethod: AssessmentItemVerificationMethod;
+  evaluationConfidence: AssessmentEvaluationConfidence;
+  requiresReview: boolean;
+  reviewReason?: string;
+  feedbackSummary: string;
+  criterionResults: PracticeCriterionEvaluation[];
+  reasoningGaps: string[];
+  detectedMisconceptions: {
+    label: string;
+    description: string;
+    severity: 'low' | 'medium' | 'high';
+  }[];
+  sandboxSummary?: PracticeEvaluationResult['sandboxSummary'];
+  explanation: string;
+  referenceSolution: string;
+  evaluatedAt: string;
+}
+
+export interface AssessmentCompetencyResult {
+  competencyId: string;
+  competencyCode: string;
+  competencyTitle: string;
+  blueprintWeightPercent: number;
+  scorePercent: number;
+  itemsTotal: number;
+  itemsAnswered: number;
+  itemsPassed: number;
+  itemsRequiringReview: number;
+  objectiveIdsTargeted: string[];
+  objectiveIdsPassed: string[];
+  objectiveCoveragePercent: number;
+  demonstratedUnderstanding: boolean;
+  independent: boolean;
+  assisted: boolean;
+  objectiveOnly: boolean;
+  substantiveReasoning: boolean;
+  practicalOrExecutionVerified: boolean;
+  supportsTransfer: boolean;
+  evidenceFresh: boolean;
+  additionalAssessmentRequired: boolean;
+  evidenceRecorded: boolean;
+  evidenceId?: string;
+  evidenceReason: string;
+  resultingProficiency?: ProficiencyLevel;
+  resultingEvidenceMaturity?: EvidenceMaturityLevel;
+  resultingTransferStatus?: TransferStatus;
+  resultingConfidence?: number;
+}
+
+export type AssessmentRemediationActionType =
+  | 'foundational_lesson'
+  | 'adaptive_explanation'
+  | 'socratic_tutoring'
+  | 'adaptive_practice'
+  | 'retention_practice'
+  | 'transfer_assessment'
+  | 'challenge_assessment'
+  | 'additional_verification';
+
+export interface AssessmentRemediationRecommendation {
+  id: string;
+  competencyId: string;
+  competencyCode: string;
+  competencyTitle: string;
+  learningPathId: string;
+  moduleId?: string;
+  lessonId?: string;
+  actionType: AssessmentRemediationActionType;
+  priority: 'high' | 'medium' | 'low';
+  title: string;
+  rationale: string;
+  suggestedPracticeMode?: PracticeMode;
+  suggestedAssessmentType?: AdaptiveAssessmentType;
+}
+
+export interface AssessmentCompletionConditionsSummary {
+  assessmentType: AdaptiveAssessmentType;
+  timeElapsedSeconds: number;
+  timeLimitMinutes?: number;
+  timedOut: boolean;
+  hintsPermitted: boolean;
+  hintsUsedCount: number;
+  referenceMaterialsPermitted: boolean;
+  referenceMaterialsViewedCount: number;
+  selfReportedAssisted: boolean;
+  independentCompletion: boolean;
+  answeredItemCount: number;
+  unansweredItemCount: number;
+  totalItemCount: number;
+  objectivelyVerifiedItemCount: number;
+  sandboxExecutedItemCount: number;
+  aiEvaluatedItemCount: number;
+  aiUnexecutedCodeItemCount: number;
+  itemsRequiringReviewCount: number;
+  integrityDisclosure: string;
+}
+
+export interface AssessmentEvaluationReport {
+  sessionId: string;
+  blueprintId: string;
+  overallScorePercent: number;
+  passed: boolean;
+  passingCriteriaMet: boolean;
+  passingCriteriaDetails: string[];
+  overallEvaluationConfidence: AssessmentEvaluationConfidence;
+  requiresReview: boolean;
+  competencyResults: AssessmentCompetencyResult[];
+  objectiveCoverage: {
+    totalObjectives: number;
+    coveredObjectives: number;
+    passedObjectives: number;
+    coveragePercent: number;
+    weakObjectives: {
+      objectiveId: string;
+      competencyCode: string;
+      text: string;
+      scorePercent: number;
+      outcome: AssessmentItemOutcome;
+    }[];
+  };
+  strongAreas: string[];
+  weakAreas: string[];
+  identifiedMisconceptions: {
+    competencyId: string;
+    competencyCode: string;
+    label: string;
+    description: string;
+    severity: 'low' | 'medium' | 'high';
+  }[];
+  itemsRequiringReview: {
+    itemId: string;
+    index: number;
+    title: string;
+    competencyCode: string;
+    reason: string;
+  }[];
+  evidenceQualitySummary: string;
+  completionConditions: AssessmentCompletionConditionsSummary;
+  remediationRecommendations: AssessmentRemediationRecommendation[];
+  evaluatedAt: string;
+}
+
+export interface AdaptiveAssessmentSession {
+  id: string;
+  userId: string;
+  blueprintId: string;
+  learningPathId: string;
+  moduleId?: string;
+  competencyId?: string;
+  subject: string;
+  assessmentType: AdaptiveAssessmentType;
+  title: string;
+  status: AdaptiveAssessmentStatus;
+  blueprint: AssessmentBlueprint;
+  items: AssessmentItemFull[];
+  responses: Record<string, AssessmentResponseRecord>;
+  currentItemIndex: number;
+  hintsUsedByItem: Record<string, number>;
+  selfReportedAssisted: boolean;
+  itemEvaluations?: AssessmentItemEvaluation[];
+  report?: AssessmentEvaluationReport;
+  evidenceIdsRecorded: string[];
+  version: number;
+  processedRequestIds: string[];
+  createdAt: string;
+  startedAt?: string;
+  expiresAt?: string;
+  submittedAt?: string;
+  completedAt?: string;
+  updatedAt: string;
+}
+
+export interface AdaptiveAssessmentSessionPublic {
+  id: string;
+  userId: string;
+  blueprintId: string;
+  learningPathId: string;
+  moduleId?: string;
+  competencyId?: string;
+  subject: string;
+  assessmentType: AdaptiveAssessmentType;
+  title: string;
+  status: AdaptiveAssessmentStatus;
+  blueprint: AssessmentBlueprint;
+  items: AssessmentItemPublic[];
+  responses: Record<string, AssessmentResponseRecord>;
+  currentItemIndex: number;
+  selfReportedAssisted: boolean;
+  itemEvaluations?: AssessmentItemEvaluation[];
+  report?: AssessmentEvaluationReport;
+  evidenceIdsRecorded: string[];
+  version: number;
+  createdAt: string;
+  startedAt?: string;
+  expiresAt?: string;
+  submittedAt?: string;
+  completedAt?: string;
+  updatedAt: string;
+}
+
+export interface CreateAssessmentBlueprintRequest {
+  learningPathId: string;
+  assessmentType: AdaptiveAssessmentType;
+  moduleId?: string;
+  competencyId?: string;
+  targetItemCount?: number;
+  timeLimitMinutes?: number;
+  hintsPermitted?: boolean;
+  referenceMaterialsPermitted?: boolean;
+}
+
+export interface StartAdaptiveAssessmentRequest {
+  blueprintId?: string;
+  learningPathId?: string;
+  assessmentType?: AdaptiveAssessmentType;
+  moduleId?: string;
+  competencyId?: string;
+  targetItemCount?: number;
+  timeLimitMinutes?: number;
+  hintsPermitted?: boolean;
+  referenceMaterialsPermitted?: boolean;
+  clientRequestId?: string;
+}
+
+export interface SaveAssessmentResponseRequest {
+  itemId: string;
+  submission: PracticeSubmissionPayload;
+  currentItemIndex?: number;
+  referenceMaterialViewed?: boolean;
+  selfReportedAssisted?: boolean;
+  requestHint?: boolean;
+  expectedVersion?: number;
+  clientRequestId?: string;
+}
+
+export interface SubmitAdaptiveAssessmentRequest {
+  selfReportedAssisted?: boolean;
+  responses?: Record<string, PracticeSubmissionPayload>;
+  expectedVersion?: number;
+  clientRequestId?: string;
+}
+
+export interface UpdateAdaptiveAssessmentLifecycleRequest {
+  action: 'abandon' | 'resume';
+  expectedVersion?: number;
+  clientRequestId?: string;
+}
+
+export interface AdaptiveAssessmentActionResponse {
+  session: AdaptiveAssessmentSessionPublic;
+  idempotentReplay?: boolean;
+  report?: AssessmentEvaluationReport;
+  evidenceRecorded?: CompetencyEvidence[];
+  updatedKnowledgeNodes?: PersistedKnowledgeNode[];
+}
+
+
+
+
+
+

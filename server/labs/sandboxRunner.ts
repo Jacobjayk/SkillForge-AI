@@ -707,3 +707,280 @@ if any(not r["passed"] for r in results):
     }
   }
 }
+
+/**
+ * Executes an adaptive practice coding submission against a provided test harness
+ * inside the same hardened sandbox isolation boundary used by Practical Labs.
+ * Scans both learner code and harness code for restricted primitives.
+ */
+export async function executePracticeCodeInSandbox(params: {
+  submissionId: string;
+  language: LabLanguage;
+  learnerCode: string;
+  harnessCode: string;
+  timeoutMs?: number;
+  allowDevSubprocessInTest?: boolean;
+}): Promise<LabExecutionResult> {
+  const timeoutMs = Math.max(
+    500,
+    Math.min(6000, params.timeoutMs ?? DEFAULT_TIMEOUT_MS)
+  );
+  const now = new Date().toISOString();
+  const containerCaps = detectContainerCapabilities();
+  const requireContainer =
+    process.env.REQUIRE_CONTAINER_SANDBOX === 'true' ||
+    (process.env.NODE_ENV === 'production' && !params.allowDevSubprocessInTest);
+
+  if (requireContainer && !containerCaps.productionMultiTenantIsolated) {
+    const adapter = new ContainerSandboxAdapter();
+    return adapter.execute({
+      submissionId: params.submissionId,
+      exerciseId: 'adaptive-practice',
+      language: params.language,
+      files: [],
+      timeoutMs,
+    });
+  }
+
+  const baseIsolation = {
+    mode: 'dev_subprocess' as const,
+    productionMultiTenantSafe: false,
+    containerUnavailableReason: containerCaps.unavailableReason,
+    separateProcess: true,
+    strippedEnv: true,
+    ephemeralWorkspaceCleaned: true,
+    networkGuardApplied: true,
+    timeoutMs,
+    maxOutputBytes: MAX_OUTPUT_BYTES,
+  };
+
+  const runtimes = detectAvailableRuntimes();
+  if (!runtimes[params.language]) {
+    return {
+      id: `exec-prac-${Date.now()}`,
+      submissionId: params.submissionId,
+      language: params.language,
+      status: 'unavailable_runtime',
+      passed: false,
+      passedTests: 0,
+      totalTests: 0,
+      testResults: [],
+      stdout: '',
+      stderr: `No compiler/runtime binary for ${params.language} is installed in this server container.`,
+      durationMs: 0,
+      timedOut: false,
+      blockedReason: `Runtime unavailable: ${params.language}`,
+      sandboxIsolation: baseIsolation,
+      executedAt: now,
+    };
+  }
+
+  const entryFileName =
+    params.language === 'python'
+      ? 'solution.py'
+      : params.language === 'typescript'
+        ? 'solution.ts'
+        : 'solution.js';
+
+  const filesToScan: LabFile[] = [
+    { name: entryFileName, language: params.language, content: params.learnerCode },
+    { name: 'harness.txt', language: params.language, content: params.harnessCode },
+  ];
+
+  const securityViolation = scanFilesForSecurityViolations(
+    params.language,
+    filesToScan
+  );
+  if (securityViolation) {
+    return {
+      id: `exec-prac-${Date.now()}`,
+      submissionId: params.submissionId,
+      language: params.language,
+      status: 'security_blocked',
+      passed: false,
+      passedTests: 0,
+      totalTests: 0,
+      testResults: [],
+      stdout: '',
+      stderr: `Sandbox Security Guard rejected practice submission: ${securityViolation}`,
+      durationMs: 0,
+      timedOut: false,
+      blockedReason: securityViolation,
+      sandboxIsolation: baseIsolation,
+      executedAt: now,
+    };
+  }
+
+  const safeSubId =
+    params.submissionId.replace(/[^a-zA-Z0-9_-]/g, '').slice(0, 20) || 'prac';
+  const tmpDir = fs.mkdtempSync(
+    path.join(
+      os.tmpdir(),
+      `skillforge-prac-${safeSubId}-${crypto.randomUUID().slice(0, 6)}-`
+    )
+  );
+
+  try {
+    fs.chmodSync(tmpDir, 0o700);
+    fs.writeFileSync(
+      path.join(tmpDir, entryFileName),
+      params.learnerCode,
+      'utf-8'
+    );
+
+    let cmd = process.execPath;
+    let args: string[] = [];
+
+    if (params.language === 'javascript') {
+      const driverCode = `
+${params.harnessCode}
+const results = [];
+for (const t of (typeof tests !== 'undefined' ? tests : [])) {
+  const t0 = Date.now();
+  try {
+    t.fn();
+    results.push({ name: t.name, passed: true, durationMs: Date.now() - t0 });
+  } catch (err) {
+    results.push({
+      name: t.name,
+      passed: false,
+      message: err && err.message ? err.message : String(err),
+      durationMs: Date.now() - t0,
+    });
+  }
+}
+console.log('${RESULT_MARKER}' + JSON.stringify(results));
+if (results.length === 0 || results.some((r) => !r.passed)) process.exitCode = 1;
+`;
+      fs.writeFileSync(path.join(tmpDir, '__harness__.cjs'), driverCode, 'utf-8');
+      args = [
+        '--permission',
+        `--allow-fs-read=${tmpDir}`,
+        '--max-old-space-size=128',
+        '__harness__.cjs',
+      ];
+    } else if (params.language === 'typescript') {
+      const driverCode = `
+${params.harnessCode}
+const results: Array<{ name: string; passed: boolean; message?: string; durationMs: number }> = [];
+for (const t of tests) {
+  const t0 = Date.now();
+  try {
+    t.fn();
+    results.push({ name: t.name, passed: true, durationMs: Date.now() - t0 });
+  } catch (err) {
+    results.push({
+      name: t.name,
+      passed: false,
+      message: err instanceof Error ? err.message : String(err),
+      durationMs: Date.now() - t0,
+    });
+  }
+}
+console.log('${RESULT_MARKER}' + JSON.stringify(results));
+if (results.length === 0 || results.some((r) => !r.passed)) process.exitCode = 1;
+`;
+      fs.writeFileSync(path.join(tmpDir, '__harness__.ts'), driverCode, 'utf-8');
+      args = [
+        '--permission',
+        `--allow-fs-read=${tmpDir}`,
+        '--experimental-strip-types',
+        '--max-old-space-size=128',
+        '__harness__.ts',
+      ];
+    } else if (params.language === 'python') {
+      const driverCode = `
+import json, resource, sys, time
+
+sys.path.insert(0, ".")
+
+try:
+    resource.setrlimit(resource.RLIMIT_CPU, (4, 4))
+    resource.setrlimit(resource.RLIMIT_FSIZE, (1024 * 1024, 1024 * 1024))
+except Exception:
+    pass
+
+${params.harnessCode}
+
+results = []
+for name, fn in TESTS:
+    t0 = time.monotonic()
+    try:
+        fn()
+        results.append({
+            "name": name,
+            "passed": True,
+            "durationMs": int((time.monotonic() - t0) * 1000),
+        })
+    except Exception as exc:
+        results.append({
+            "name": name,
+            "passed": False,
+            "message": f"{type(exc).__name__}: {exc}",
+            "durationMs": int((time.monotonic() - t0) * 1000),
+        })
+
+print("${RESULT_MARKER}" + json.dumps(results))
+if len(results) == 0 or any(not r["passed"] for r in results):
+    sys.exit(1)
+`;
+      fs.writeFileSync(path.join(tmpDir, '__harness__.py'), driverCode, 'utf-8');
+      cmd = 'python3';
+      args = ['-I', '-B', '__harness__.py'];
+    }
+
+    const proc = await spawnIsolatedProcess({
+      cmd,
+      args,
+      cwd: tmpDir,
+      timeoutMs,
+    });
+
+    const { cleanStdout, testResults } = parseMarkerResults(proc.stdout);
+    const totalTests = testResults.length;
+    const passedTests = testResults.filter((t) => t.passed).length;
+
+    let status: LabExecutionResult['status'] = 'passed';
+    if (proc.timedOut) {
+      status = 'timeout';
+    } else if (totalTests === 0 && proc.exitCode !== 0) {
+      status =
+        proc.stderr.includes('SyntaxError') || proc.stderr.includes('TS')
+          ? 'compile_error'
+          : 'runtime_error';
+    } else if (totalTests === 0 || passedTests < totalTests || proc.exitCode !== 0) {
+      status = 'failed';
+    }
+
+    const passed = status === 'passed' && totalTests > 0 && passedTests === totalTests;
+
+    return {
+      id: `exec-prac-${Date.now()}`,
+      submissionId: params.submissionId,
+      language: params.language,
+      status,
+      passed,
+      passedTests,
+      totalTests,
+      testResults,
+      stdout: cleanStdout,
+      stderr: proc.timedOut
+        ? `Execution aborted after exceeding ${timeoutMs}ms sandbox wall-clock timeout.`
+        : proc.stderr,
+      durationMs: proc.durationMs,
+      timedOut: proc.timedOut,
+      sandboxIsolation: {
+        ...baseIsolation,
+        ephemeralWorkspaceCleaned: true,
+      },
+      executedAt: now,
+    };
+  } finally {
+    try {
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    } catch {
+      // Ignore best-effort cleanup error
+    }
+  }
+}
+

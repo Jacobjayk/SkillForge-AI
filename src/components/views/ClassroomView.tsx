@@ -20,13 +20,34 @@ import {
 } from 'lucide-react';
 import type {
   AIConversationMessage,
+  AdaptiveExplanationResponse,
+  ExplanationRequestMode,
   Lesson,
   MentorMode,
+  PracticeMode,
+  PracticeSessionPublic,
+  PracticeSubmissionPayload,
+  TutoringSession,
   WorkspaceSnapshot,
 } from '../../../shared/types';
-import { apiClient } from '../../services/apiClient';
+import { ApiRequestError, apiClient } from '../../services/apiClient';
+import { buildAdaptiveExplanationRequest } from '../../utils/adaptiveExplanationUi';
+import {
+  makePracticeClientRequestId,
+  pickPreferredPracticeSession,
+} from '../../utils/adaptivePracticeUi';
 import { getClassroomPresentation } from '../../utils/lessonLayout';
 import { classifyScheduleStatus } from '../../utils/retention';
+import {
+  makeTutoringClientRequestId,
+  pickRelevantTutoringSession,
+} from '../../utils/socraticTutorUi';
+import { AdaptiveExplanationPanel } from '../classroom/AdaptiveExplanationPanel';
+import {
+  AdaptivePracticePanel,
+  type PracticeBusyAction,
+} from '../classroom/AdaptivePracticePanel';
+import { SocraticTutorPanel } from '../classroom/SocraticTutorPanel';
 import { CodeBlock } from '../common/CodeBlock';
 import { renderInline, RichText } from '../common/RichText';
 
@@ -81,6 +102,34 @@ export function ClassroomView({
   const [qaConvId, setQaConvId] = useState<string | undefined>(undefined);
   const [qaMessages, setQaMessages] = useState<AIConversationMessage[]>([]);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
+  const [adaptiveCompId, setAdaptiveCompId] = useState<string | undefined>(undefined);
+  const [adaptiveQuestion, setAdaptiveQuestion] = useState('');
+  const [adaptiveLoading, setAdaptiveLoading] = useState(false);
+  const [adaptiveRequestMode, setAdaptiveRequestMode] =
+    useState<ExplanationRequestMode | null>(null);
+  const [adaptiveError, setAdaptiveError] = useState<string | null>(null);
+  const [adaptiveResponse, setAdaptiveResponse] =
+    useState<AdaptiveExplanationResponse | null>(null);
+  const [tutorSession, setTutorSession] = useState<TutoringSession | null>(null);
+  const [tutorSessionsForLesson, setTutorSessionsForLesson] = useState<
+    TutoringSession[]
+  >([]);
+  const [tutorLoadingList, setTutorLoadingList] = useState(false);
+  const [tutorBusyAction, setTutorBusyAction] = useState<
+    'start' | 'respond' | 'hint' | 'explain' | 'verify' | 'status' | null
+  >(null);
+  const [tutorError, setTutorError] = useState<string | null>(null);
+  const [tutorConflictError, setTutorConflictError] = useState(false);
+  const [practiceSession, setPracticeSession] =
+    useState<PracticeSessionPublic | null>(null);
+  const [practiceSessionsForLesson, setPracticeSessionsForLesson] = useState<
+    PracticeSessionPublic[]
+  >([]);
+  const [practiceLoadingList, setPracticeLoadingList] = useState(false);
+  const [practiceBusyAction, setPracticeBusyAction] =
+    useState<PracticeBusyAction>(null);
+  const [practiceError, setPracticeError] = useState<string | null>(null);
+  const [practiceConflictError, setPracticeConflictError] = useState(false);
 
   useEffect(() => {
     setErrorMsg(null);
@@ -94,6 +143,96 @@ export function ClassroomView({
       setQaMessages(existing?.messages ?? []);
     }
   }, [activeLesson?.id, workspace.conversations]);
+
+  useEffect(() => {
+    setAdaptiveCompId(activeMod?.competencyIds[0]);
+    setAdaptiveQuestion('');
+    setAdaptiveError(null);
+    setAdaptiveResponse(null);
+    setAdaptiveRequestMode(null);
+    setTutorError(null);
+    setTutorConflictError(false);
+    setPracticeError(null);
+    setPracticeConflictError(false);
+  }, [activeLesson?.id, activeMod?.id]);
+
+  useEffect(() => {
+    if (!activePath?.id || !activeMod?.id || !activeLesson?.id) {
+      setTutorSession(null);
+      setTutorSessionsForLesson([]);
+      return;
+    }
+
+    let cancelled = false;
+    setTutorLoadingList(true);
+    apiClient
+      .listTutoringSessions({
+        learningPathId: activePath.id,
+        moduleId: activeMod.id,
+        lessonId: activeLesson.id,
+      })
+      .then(({ sessions }) => {
+        if (cancelled) return;
+        setTutorSessionsForLesson(sessions);
+        const preferred = pickRelevantTutoringSession(
+          sessions,
+          adaptiveCompId ?? activeMod.competencyIds[0]
+        );
+        setTutorSession(preferred);
+      })
+      .catch(() => {
+        if (!cancelled) {
+          setTutorSessionsForLesson([]);
+          setTutorSession(null);
+        }
+      })
+      .finally(() => {
+        if (!cancelled) setTutorLoadingList(false);
+      });
+
+    return () => {
+      cancelled = true;
+    };
+  }, [activePath?.id, activeMod?.id, activeLesson?.id, adaptiveCompId]);
+
+  useEffect(() => {
+    if (!activePath?.id || !activeMod?.id || !activeLesson?.id) {
+      setPracticeSession(null);
+      setPracticeSessionsForLesson([]);
+      return;
+    }
+
+    let cancelled = false;
+    setPracticeLoadingList(true);
+    apiClient
+      .listPracticeSessions({
+        learningPathId: activePath.id,
+        moduleId: activeMod.id,
+        lessonId: activeLesson.id,
+      })
+      .then(({ sessions }) => {
+        if (cancelled) return;
+        setPracticeSessionsForLesson(sessions);
+        const preferred = pickPreferredPracticeSession(
+          sessions,
+          adaptiveCompId ?? activeMod.competencyIds[0]
+        );
+        setPracticeSession(preferred);
+      })
+      .catch(() => {
+        if (!cancelled) {
+          setPracticeSessionsForLesson([]);
+          setPracticeSession(null);
+        }
+      })
+      .finally(() => {
+        if (!cancelled) setPracticeLoadingList(false);
+      });
+
+    return () => {
+      cancelled = true;
+    };
+  }, [activePath?.id, activeMod?.id, activeLesson?.id, adaptiveCompId]);
 
   if (!activePath || !activeMod || !activeLesson) {
     return (
@@ -225,6 +364,388 @@ export function ClassroomView({
   const handleSendQuestion = async (e: React.FormEvent) => {
     e.preventDefault();
     await sendLessonQuestion(qaInput);
+  };
+
+  const moduleCompetencies = workspace.competencies.filter(
+    (c) =>
+      c.learningPathId === activePath.id &&
+      activeMod.competencyIds.includes(c.id)
+  );
+
+  const handleRequestAdaptiveExplanation = async (
+    mode: ExplanationRequestMode
+  ) => {
+    if (adaptiveLoading) return;
+    setAdaptiveLoading(true);
+    setAdaptiveRequestMode(mode);
+    setAdaptiveError(null);
+
+    try {
+      const payload = buildAdaptiveExplanationRequest({
+        learningPathId: activePath.id,
+        moduleId: activeMod.id,
+        lessonId: activeLesson.id,
+        competencyId: adaptiveCompId ?? moduleCompetencies[0]?.id,
+        requestMode: mode,
+        learnerQuestion: adaptiveQuestion,
+        currentResponse: adaptiveResponse,
+      });
+      const result = await apiClient.explainLesson(payload);
+      setAdaptiveResponse(result);
+      await onWorkspaceRefresh().catch(() => undefined);
+    } catch (err) {
+      setAdaptiveError(
+        err instanceof Error
+          ? err.message
+          : 'Failed to generate adaptive explanation.'
+      );
+    } finally {
+      setAdaptiveLoading(false);
+    }
+  };
+
+  const applyTutorMutationError = (err: unknown, fallback: string) => {
+    const isConflict =
+      err instanceof ApiRequestError &&
+      (err.status === 409 || err.code === 'CONCURRENT_SESSION_UPDATE');
+    setTutorConflictError(isConflict);
+    setTutorError(err instanceof Error ? err.message : fallback);
+  };
+
+  const upsertTutorSessionState = (updated: TutoringSession) => {
+    setTutorSession(updated);
+    setTutorSessionsForLesson((prev) => [
+      updated,
+      ...prev.filter((s) => s.id !== updated.id),
+    ]);
+  };
+
+  const handleStartTutorSession = async (params: {
+    learnerQuestion?: string;
+    forceNew?: boolean;
+  }) => {
+    if (tutorBusyAction) return;
+    setTutorBusyAction('start');
+    setTutorError(null);
+    setTutorConflictError(false);
+    try {
+      const result = await apiClient.startTutoringSession({
+        learningPathId: activePath.id,
+        moduleId: activeMod.id,
+        lessonId: activeLesson.id,
+        competencyId: adaptiveCompId ?? moduleCompetencies[0]?.id,
+        ...(params.learnerQuestion?.trim()
+          ? { learnerQuestion: params.learnerQuestion.trim() }
+          : {}),
+        forceNew: Boolean(params.forceNew),
+        clientRequestId: makeTutoringClientRequestId('start'),
+      });
+      upsertTutorSessionState(result.session);
+    } catch (err) {
+      applyTutorMutationError(err, 'Failed to start Socratic tutoring session.');
+    } finally {
+      setTutorBusyAction(null);
+    }
+  };
+
+  const handleSubmitTutorResponse = async (
+    learnerResponse: string
+  ): Promise<boolean> => {
+    if (!tutorSession || tutorBusyAction) return false;
+    setTutorBusyAction('respond');
+    setTutorError(null);
+    setTutorConflictError(false);
+    try {
+      const result = await apiClient.respondTutoringSession(tutorSession.id, {
+        learnerResponse,
+        expectedVersion: tutorSession.version,
+        clientRequestId: makeTutoringClientRequestId('resp'),
+      });
+      upsertTutorSessionState(result.session);
+      if (
+        result.evidenceRecorded ||
+        result.updatedKnowledgeNode ||
+        result.session.status === 'completed'
+      ) {
+        await onWorkspaceRefresh().catch(() => undefined);
+      }
+      return true;
+    } catch (err) {
+      applyTutorMutationError(err, 'Failed to evaluate your response.');
+      return false;
+    } finally {
+      setTutorBusyAction(null);
+    }
+  };
+
+  const handleRequestTutorHint = async () => {
+    if (!tutorSession || tutorBusyAction) return;
+    setTutorBusyAction('hint');
+    setTutorError(null);
+    setTutorConflictError(false);
+    try {
+      const result = await apiClient.requestTutoringHint(tutorSession.id, {
+        expectedVersion: tutorSession.version,
+        clientRequestId: makeTutoringClientRequestId('hint'),
+      });
+      upsertTutorSessionState(result.session);
+    } catch (err) {
+      applyTutorMutationError(err, 'Could not generate next progressive hint.');
+    } finally {
+      setTutorBusyAction(null);
+    }
+  };
+
+  const handleRequestTutorExplanation = async () => {
+    if (!tutorSession || tutorBusyAction) return;
+    setTutorBusyAction('explain');
+    setTutorError(null);
+    setTutorConflictError(false);
+    try {
+      const result = await apiClient.requestTutoringWorkedExplanation(
+        tutorSession.id,
+        {
+          expectedVersion: tutorSession.version,
+          clientRequestId: makeTutoringClientRequestId('explain'),
+        }
+      );
+      upsertTutorSessionState(result.session);
+    } catch (err) {
+      applyTutorMutationError(err, 'Could not generate worked explanation.');
+    } finally {
+      setTutorBusyAction(null);
+    }
+  };
+
+  const handleStartTutorVerification = async () => {
+    if (!tutorSession || tutorBusyAction) return;
+    setTutorBusyAction('verify');
+    setTutorError(null);
+    setTutorConflictError(false);
+    try {
+      const result = await apiClient.startTutoringVerification(tutorSession.id, {
+        expectedVersion: tutorSession.version,
+        clientRequestId: makeTutoringClientRequestId('verify'),
+      });
+      upsertTutorSessionState(result.session);
+    } catch (err) {
+      applyTutorMutationError(
+        err,
+        'Could not launch independent verification challenge.'
+      );
+    } finally {
+      setTutorBusyAction(null);
+    }
+  };
+
+  const handleToggleTutorPause = async (action: 'abandon' | 'resume') => {
+    if (!tutorSession || tutorBusyAction) return;
+    setTutorBusyAction('status');
+    setTutorError(null);
+    setTutorConflictError(false);
+    try {
+      const result = await apiClient.updateTutoringSessionStatus(
+        tutorSession.id,
+        {
+          action,
+          expectedVersion: tutorSession.version,
+          clientRequestId: makeTutoringClientRequestId('status'),
+        }
+      );
+      upsertTutorSessionState(result.session);
+    } catch (err) {
+      applyTutorMutationError(err, 'Could not update session status.');
+    } finally {
+      setTutorBusyAction(null);
+    }
+  };
+
+  const handleReloadTutorSession = async () => {
+    if (!tutorSession) return;
+    setTutorBusyAction('status');
+    setTutorError(null);
+    setTutorConflictError(false);
+    try {
+      const { session: latest } = await apiClient.getTutoringSession(
+        tutorSession.id
+      );
+      upsertTutorSessionState(latest);
+    } catch (err) {
+      applyTutorMutationError(err, 'Could not reload latest tutoring session.');
+    } finally {
+      setTutorBusyAction(null);
+    }
+  };
+
+  const applyPracticeMutationError = (err: unknown, fallback: string) => {
+    const isConflict =
+      err instanceof ApiRequestError &&
+      (err.status === 409 ||
+        err.code === 'CONCURRENT_SESSION_UPDATE' ||
+        err.code === 'EXERCISE_ALREADY_SUBMITTED');
+    setPracticeConflictError(isConflict);
+    setPracticeError(err instanceof Error ? err.message : fallback);
+  };
+
+  const upsertPracticeSessionState = (updated: PracticeSessionPublic) => {
+    setPracticeSession(updated);
+    setPracticeSessionsForLesson((prev) => [
+      updated,
+      ...prev.filter((s) => s.id !== updated.id),
+    ]);
+  };
+
+  const handleStartPracticeSession = async (params: {
+    preferredMode?: PracticeMode;
+    forceNew?: boolean;
+  }) => {
+    if (practiceBusyAction) return;
+    setPracticeBusyAction('start');
+    setPracticeError(null);
+    setPracticeConflictError(false);
+    try {
+      const result = await apiClient.startPracticeSession({
+        learningPathId: activePath.id,
+        moduleId: activeMod.id,
+        lessonId: activeLesson.id,
+        competencyId: adaptiveCompId ?? moduleCompetencies[0]?.id,
+        ...(params.preferredMode ? { preferredMode: params.preferredMode } : {}),
+        forceNew: Boolean(params.forceNew),
+        clientRequestId: makePracticeClientRequestId('pstart'),
+      });
+      upsertPracticeSessionState(result.session);
+    } catch (err) {
+      applyPracticeMutationError(
+        err,
+        'Failed to start adaptive practice session.'
+      );
+    } finally {
+      setPracticeBusyAction(null);
+    }
+  };
+
+  const handleSubmitPracticeAnswer = async (
+    submission: PracticeSubmissionPayload
+  ): Promise<boolean> => {
+    if (!practiceSession || practiceBusyAction) return false;
+    setPracticeBusyAction('submit');
+    setPracticeError(null);
+    setPracticeConflictError(false);
+    try {
+      const result = await apiClient.submitPracticeAnswer(practiceSession.id, {
+        submission,
+        expectedVersion: practiceSession.version,
+        clientRequestId: makePracticeClientRequestId('psubmit'),
+      });
+      upsertPracticeSessionState(result.session);
+      if (result.evidenceRecorded || result.updatedKnowledgeNode) {
+        await onWorkspaceRefresh().catch(() => undefined);
+      }
+      return true;
+    } catch (err) {
+      applyPracticeMutationError(
+        err,
+        'Failed to evaluate your practice submission.'
+      );
+      return false;
+    } finally {
+      setPracticeBusyAction(null);
+    }
+  };
+
+  const handleRequestPracticeHint = async (requestWorkedSolution = false) => {
+    if (!practiceSession || practiceBusyAction) return;
+    setPracticeBusyAction(requestWorkedSolution ? 'worked_solution' : 'hint');
+    setPracticeError(null);
+    setPracticeConflictError(false);
+    try {
+      const result = await apiClient.requestPracticeHint(practiceSession.id, {
+        requestWorkedSolution,
+        expectedVersion: practiceSession.version,
+        clientRequestId: makePracticeClientRequestId(
+          requestWorkedSolution ? 'psol' : 'phint'
+        ),
+      });
+      upsertPracticeSessionState(result.session);
+    } catch (err) {
+      applyPracticeMutationError(
+        err,
+        requestWorkedSolution
+          ? 'Could not reveal worked solution.'
+          : 'Could not reveal the next hint.'
+      );
+    } finally {
+      setPracticeBusyAction(null);
+    }
+  };
+
+  const handleNextPracticeExercise = async (preferredMode?: PracticeMode) => {
+    if (!practiceSession || practiceBusyAction) return;
+    setPracticeBusyAction('next');
+    setPracticeError(null);
+    setPracticeConflictError(false);
+    try {
+      const result = await apiClient.nextPracticeExercise(practiceSession.id, {
+        ...(preferredMode ? { preferredMode } : {}),
+        expectedVersion: practiceSession.version,
+        clientRequestId: makePracticeClientRequestId('pnext'),
+      });
+      upsertPracticeSessionState(result.session);
+    } catch (err) {
+      applyPracticeMutationError(
+        err,
+        'Could not generate the next adaptive practice exercise.'
+      );
+    } finally {
+      setPracticeBusyAction(null);
+    }
+  };
+
+  const handleUpdatePracticeStatus = async (
+    action: 'complete' | 'abandon' | 'resume'
+  ) => {
+    if (!practiceSession || practiceBusyAction) return;
+    setPracticeBusyAction('status');
+    setPracticeError(null);
+    setPracticeConflictError(false);
+    try {
+      const result = await apiClient.updatePracticeSessionStatus(
+        practiceSession.id,
+        {
+          action,
+          expectedVersion: practiceSession.version,
+          clientRequestId: makePracticeClientRequestId('pstatus'),
+        }
+      );
+      upsertPracticeSessionState(result.session);
+      if (action === 'complete') {
+        await onWorkspaceRefresh().catch(() => undefined);
+      }
+    } catch (err) {
+      applyPracticeMutationError(err, 'Could not update practice session status.');
+    } finally {
+      setPracticeBusyAction(null);
+    }
+  };
+
+  const handleReloadPracticeSession = async () => {
+    if (!practiceSession) return;
+    setPracticeBusyAction('status');
+    setPracticeError(null);
+    setPracticeConflictError(false);
+    try {
+      const { session: latest } = await apiClient.getPracticeSession(
+        practiceSession.id
+      );
+      upsertPracticeSessionState(latest);
+    } catch (err) {
+      applyPracticeMutationError(
+        err,
+        'Could not reload latest practice session.'
+      );
+    } finally {
+      setPracticeBusyAction(null);
+    }
   };
 
   const pathSchedules = (workspace.reviewSchedules ?? []).filter(
@@ -848,6 +1369,79 @@ export function ClassroomView({
               </div>
             )}
           </header>
+
+          <AdaptiveExplanationPanel
+            lessonTitle={activeLesson.title}
+            moduleCompetencies={moduleCompetencies}
+            selectedCompetencyId={adaptiveCompId ?? moduleCompetencies[0]?.id}
+            onChangeCompetencyId={setAdaptiveCompId}
+            questionDraft={adaptiveQuestion}
+            onChangeQuestionDraft={setAdaptiveQuestion}
+            loading={adaptiveLoading}
+            activeRequestMode={adaptiveRequestMode}
+            error={adaptiveError}
+            response={adaptiveResponse}
+            onRequestExplanation={handleRequestAdaptiveExplanation}
+            onDismissError={() => setAdaptiveError(null)}
+            onDismissExplanation={() => setAdaptiveResponse(null)}
+          />
+
+          <SocraticTutorPanel
+            lessonTitle={activeLesson.title}
+            moduleCompetencies={moduleCompetencies}
+            selectedCompetencyId={adaptiveCompId ?? moduleCompetencies[0]?.id}
+            onChangeCompetencyId={setAdaptiveCompId}
+            session={tutorSession}
+            availableSessions={tutorSessionsForLesson}
+            initialLoading={tutorLoadingList}
+            busyAction={tutorBusyAction}
+            error={tutorError}
+            conflictError={tutorConflictError}
+            onStartSession={handleStartTutorSession}
+            onSelectSession={(picked) => {
+              setTutorError(null);
+              setTutorConflictError(false);
+              setTutorSession(picked);
+            }}
+            onSubmitResponse={handleSubmitTutorResponse}
+            onRequestHint={handleRequestTutorHint}
+            onRequestExplanation={handleRequestTutorExplanation}
+            onStartVerification={handleStartTutorVerification}
+            onTogglePause={handleToggleTutorPause}
+            onReloadSession={handleReloadTutorSession}
+            onDismissError={() => {
+              setTutorError(null);
+              setTutorConflictError(false);
+            }}
+          />
+
+          <AdaptivePracticePanel
+            lessonTitle={activeLesson.title}
+            moduleCompetencies={moduleCompetencies}
+            selectedCompetencyId={adaptiveCompId ?? moduleCompetencies[0]?.id}
+            onChangeCompetencyId={setAdaptiveCompId}
+            session={practiceSession}
+            availableSessions={practiceSessionsForLesson}
+            initialLoading={practiceLoadingList}
+            busyAction={practiceBusyAction}
+            error={practiceError}
+            conflictError={practiceConflictError}
+            onStartSession={handleStartPracticeSession}
+            onSelectSession={(picked) => {
+              setPracticeError(null);
+              setPracticeConflictError(false);
+              setPracticeSession(picked);
+            }}
+            onSubmitAnswer={handleSubmitPracticeAnswer}
+            onRequestHint={handleRequestPracticeHint}
+            onNextExercise={handleNextPracticeExercise}
+            onUpdateStatus={handleUpdatePracticeStatus}
+            onReloadSession={handleReloadPracticeSession}
+            onDismissError={() => {
+              setPracticeError(null);
+              setPracticeConflictError(false);
+            }}
+          />
 
           {/* Body: Either Continuous Reading Flow OR Focused 3-Tab Sections */}
           {presentation.layoutMode === 'continuous' ? (

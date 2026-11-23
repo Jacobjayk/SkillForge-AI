@@ -130,6 +130,38 @@ function evaluateRule(req: EvalRequest): 'ALLOW' | 'PERMISSION_DENIED' {
         ? 'ALLOW'
         : 'PERMISSION_DENIED';
     }
+    if (req.op === 'list') {
+      return isSignedIn &&
+        typeof req.existing?.user === 'object' &&
+        req.existing?.user !== null &&
+        (req.existing.user as { id?: unknown }).id === req.auth!.uid
+        ? 'ALLOW'
+        : 'PERMISSION_DENIED';
+    }
+    return 'PERMISSION_DENIED';
+  }
+
+  if (
+    subcol === 'knowledgeNodes' ||
+    subcol === 'misconceptions' ||
+    subcol === 'teachingInteractions' ||
+    subcol === 'tutoringSessions' ||
+    subcol === 'assessmentBlueprints'
+  ) {
+    if (req.op === 'get') {
+      return isSignedIn && isValidId(userId) && isValidId(docId) && req.auth!.uid === userId
+        ? 'ALLOW'
+        : 'PERMISSION_DENIED';
+    }
+    if (req.op === 'list') {
+      return isSignedIn && req.existing?.userId === req.auth!.uid
+        ? 'ALLOW'
+        : 'PERMISSION_DENIED';
+    }
+    return 'PERMISSION_DENIED';
+  }
+
+  if (subcol === 'practiceSessions' || subcol === 'adaptiveAssessmentSessions') {
     return 'PERMISSION_DENIED';
   }
 
@@ -154,7 +186,7 @@ test('firestore.rules and firebase-blueprint.json stay synchronized', () => {
   }
 });
 
-test('Dirty Dozen adversarial payloads all resolve to PERMISSION_DENIED', () => {
+test('Dirty Dozen adversarial payloads and Phase 4.0B cross-tenant isolation rules resolve correctly', () => {
   const dirtyDozen: [string, EvalRequest][] = [
     [
       '1. Cross-tenant private PII read',
@@ -281,19 +313,173 @@ test('Dirty Dozen adversarial payloads all resolve to PERMISSION_DENIED', () => 
         incoming: { competencies: [{ status: 'mastered' }] },
       },
     ],
+    [
+      '13. Direct client write to knowledgeNodes rejected (anti-inflation)',
+      {
+        auth: { uid: 'userA', token: { email_verified: true } },
+        path: '/users/userA/knowledgeNodes/comp-1',
+        op: 'create',
+        incoming: { userId: 'userA', proficiency: 'mastered' },
+      },
+    ],
+    [
+      '14. Cross-tenant read on misconceptions denied',
+      {
+        auth: { uid: 'userB', token: { email_verified: true } },
+        path: '/users/userA/misconceptions/mis-1',
+        op: 'get',
+      },
+    ],
+    [
+      '15. Cross-tenant list on teachingInteractions denied',
+      {
+        auth: { uid: 'userB', token: { email_verified: true } },
+        path: '/users/userA/teachingInteractions/log-1',
+        op: 'list',
+        existing: { userId: 'userA' },
+      },
+    ],
+    [
+      '16. Direct client write to tutoringSessions rejected (anti-bypass)',
+      {
+        auth: { uid: 'userA', token: { email_verified: true } },
+        path: '/users/userA/tutoringSessions/tutor-1',
+        op: 'create',
+        incoming: { userId: 'userA', stage: 'completed' },
+      },
+    ],
+    [
+      '17. Cross-tenant read on tutoringSessions denied',
+      {
+        auth: { uid: 'userB', token: { email_verified: true } },
+        path: '/users/userA/tutoringSessions/tutor-1',
+        op: 'get',
+      },
+    ],
+    [
+      '18. Direct client write to practiceSessions rejected (anti-bypass)',
+      {
+        auth: { uid: 'userA', token: { email_verified: true } },
+        path: '/users/userA/practiceSessions/prac-1',
+        op: 'create',
+        incoming: { userId: 'userA', status: 'completed' },
+      },
+    ],
+    [
+      '19. Cross-tenant read on practiceSessions denied',
+      {
+        auth: { uid: 'userB', token: { email_verified: true } },
+        path: '/users/userA/practiceSessions/prac-1',
+        op: 'get',
+      },
+    ],
+    [
+      '20. Owner direct client-SDK read on practiceSessions denied (protects unsubmitted answer keys)',
+      {
+        auth: { uid: 'userA', token: { email_verified: true } },
+        path: '/users/userA/practiceSessions/prac-1',
+        op: 'get',
+      },
+    ],
+    [
+      '21. Direct client write to assessmentBlueprints denied',
+      {
+        auth: { uid: 'userA', token: { email_verified: true } },
+        path: '/users/userA/assessmentBlueprints/abp-1',
+        op: 'create',
+        incoming: { userId: 'userA', assessmentType: 'final_mastery' },
+      },
+    ],
+    [
+      '22. Cross-tenant read on assessmentBlueprints denied',
+      {
+        auth: { uid: 'userB', token: { email_verified: true } },
+        path: '/users/userA/assessmentBlueprints/abp-1',
+        op: 'get',
+      },
+    ],
+    [
+      '23. Direct client write to adaptiveAssessmentSessions denied (anti-tamper)',
+      {
+        auth: { uid: 'userA', token: { email_verified: true } },
+        path: '/users/userA/adaptiveAssessmentSessions/asess-1',
+        op: 'update',
+        incoming: { userId: 'userA', status: 'completed' },
+      },
+    ],
+    [
+      '24. Owner direct client-SDK read on adaptiveAssessmentSessions denied (protects unsubmitted answer keys)',
+      {
+        auth: { uid: 'userA', token: { email_verified: true } },
+        path: '/users/userA/adaptiveAssessmentSessions/asess-1',
+        op: 'get',
+      },
+    ],
   ];
 
   for (const [label, req] of dirtyDozen) {
     assert.equal(evaluateRule(req), 'PERMISSION_DENIED', label);
   }
 
-  // Verify legitimate owner writes succeed
+  // Verify legitimate owner writes succeed on client-writable profile
   assert.equal(
     evaluateRule({
       auth: { uid: 'userA', token: { email_verified: true } },
       path: '/users/userA/public/profile',
       op: 'create',
       incoming: { uid: 'userA', displayName: 'Alice', updatedAt: SERVER_TIME },
+    }),
+    'ALLOW'
+  );
+
+  // Verify legitimate owner reads succeed on adaptive subcollections
+  assert.equal(
+    evaluateRule({
+      auth: { uid: 'userA', token: { email_verified: true } },
+      path: '/users/userA/knowledgeNodes/comp-1',
+      op: 'get',
+    }),
+    'ALLOW'
+  );
+  assert.equal(
+    evaluateRule({
+      auth: { uid: 'userA', token: { email_verified: true } },
+      path: '/users/userA/misconceptions/mis-1',
+      op: 'list',
+      existing: { userId: 'userA' },
+    }),
+    'ALLOW'
+  );
+  assert.equal(
+    evaluateRule({
+      auth: { uid: 'userA', token: { email_verified: true } },
+      path: '/users/userA/teachingInteractions/log-1',
+      op: 'get',
+    }),
+    'ALLOW'
+  );
+  assert.equal(
+    evaluateRule({
+      auth: { uid: 'userA', token: { email_verified: true } },
+      path: '/users/userA/tutoringSessions/tutor-1',
+      op: 'get',
+    }),
+    'ALLOW'
+  );
+  assert.equal(
+    evaluateRule({
+      auth: { uid: 'userA', token: { email_verified: true } },
+      path: '/users/userA/tutoringSessions/tutor-1',
+      op: 'list',
+      existing: { userId: 'userA' },
+    }),
+    'ALLOW'
+  );
+  assert.equal(
+    evaluateRule({
+      auth: { uid: 'userA', token: { email_verified: true } },
+      path: '/users/userA/assessmentBlueprints/abp-1',
+      op: 'get',
     }),
     'ALLOW'
   );

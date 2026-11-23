@@ -124,5 +124,82 @@ service cloud.firestore {
 
       allow create, update, delete: if false;
     }
+
+    // Server-managed Adaptive Knowledge Nodes (owner-isolated read; Admin SDK writes only)
+    match /users/{userId}/knowledgeNodes/{nodeId} {
+      allow get: if isSignedIn() &&
+        isValidId(userId) &&
+        isValidId(nodeId) &&
+        request.auth.uid == userId;
+
+      allow list: if isSignedIn() &&
+        existing().userId == request.auth.uid;
+
+      allow create, update, delete: if false;
+    }
+
+    // Server-managed Misconception Lifecycle Records (owner-isolated read; Admin SDK writes only)
+    match /users/{userId}/misconceptions/{misconceptionId} {
+      allow get: if isSignedIn() &&
+        isValidId(userId) &&
+        isValidId(misconceptionId) &&
+        request.auth.uid == userId;
+
+      allow list: if isSignedIn() &&
+        existing().userId == request.auth.uid;
+
+      allow create, update, delete: if false;
+    }
+
+    // Server-managed Teaching Interaction Logs (owner-isolated read; Admin SDK writes only)
+    match /users/{userId}/teachingInteractions/{logId} {
+      allow get: if isSignedIn() &&
+        isValidId(userId) &&
+        isValidId(logId) &&
+        request.auth.uid == userId;
+
+      allow list: if isSignedIn() &&
+        existing().userId == request.auth.uid;
+
+      allow create, update, delete: if false;
+    }
+
+    // Server-managed Socratic Tutoring Sessions (owner-isolated read; Admin SDK writes only)
+    match /users/{userId}/tutoringSessions/{sessionId} {
+      allow get: if isSignedIn() &&
+        isValidId(userId) &&
+        isValidId(sessionId) &&
+        request.auth.uid == userId;
+
+      allow list: if isSignedIn() &&
+        existing().userId == request.auth.uid;
+
+      allow create, update, delete: if false;
+    }
+
+    // Server-only Adaptive Practice Sessions (contains unsubmitted answer keys & rubrics; Admin SDK access only)
+    match /users/{userId}/practiceSessions/{sessionId} {
+      allow get, list: if false;
+      allow create, update, delete: if false;
+    }
+
+    // Server-managed Assessment Blueprints (owner-isolated read; Admin SDK writes only)
+    match /users/{userId}/assessmentBlueprints/{blueprintId} {
+      allow get: if isSignedIn() &&
+        isValidId(userId) &&
+        isValidId(blueprintId) &&
+        request.auth.uid == userId;
+
+      allow list: if isSignedIn() &&
+        existing().userId == request.auth.uid;
+
+      allow create, update, delete: if false;
+    }
+
+    // Server-only Adaptive Assessment Sessions (contains unsubmitted answer keys, rubrics, & test code; Admin SDK access only)
+    match /users/{userId}/adaptiveAssessmentSessions/{sessionId} {
+      allow get, list: if false;
+      allow create, update, delete: if false;
+    }
   }
 }

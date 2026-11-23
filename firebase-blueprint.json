@@ -46,7 +46,7 @@
     },
     "WorkspaceStateDocument": {
       "title": "WorkspaceStateDocument",
-      "description": "Normalized learner workspace snapshot containing learning paths, competencies, evidence, review schedules, and lab submissions scoped to one user.",
+      "description": "Normalized learner workspace snapshot containing learning paths, competencies, evidence, review schedules, lab submissions, and adaptive knowledge state scoped to one user.",
       "type": "object",
       "properties": {
         "user": { "type": "object" },
@@ -63,9 +63,291 @@
         "reviewSchedules": { "type": "array" },
         "reviewAttempts": { "type": "array" },
         "labSubmissions": { "type": "array" },
-        "referenceChunks": { "type": "array" }
+        "referenceChunks": { "type": "array" },
+        "knowledgeNodes": { "type": "array" },
+        "misconceptions": { "type": "array" },
+        "teachingInteractions": { "type": "array" },
+        "tutoringSessions": { "type": "array" },
+        "practiceSessions": { "type": "array" }
       },
       "required": ["user", "profile", "learningPaths", "competencies"]
+    },
+    "LearnerKnowledgeNode": {
+      "title": "LearnerKnowledgeNode",
+      "description": "Server-projected adaptive knowledge node per learner and competency capturing proficiency, evidence maturity, transfer status, confidence, freshness, and active misconception summaries.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "maxLength": 256 },
+        "userId": { "type": "string", "maxLength": 128 },
+        "competencyId": { "type": "string", "maxLength": 128 },
+        "learningPathId": { "type": "string", "maxLength": 128 },
+        "subject": { "type": "string", "maxLength": 200 },
+        "code": { "type": "string", "maxLength": 64 },
+        "title": { "type": "string", "maxLength": 200 },
+        "proficiency": { "type": "string" },
+        "evidenceMaturity": { "type": "string" },
+        "transferStatus": { "type": "string" },
+        "confidenceScore": { "type": "integer" },
+        "freshnessScale": { "type": "number" },
+        "freshnessStatus": { "type": "string" },
+        "retentionFailureStreak": { "type": "integer" },
+        "distinctRichUnaidedSessions": { "type": "integer" },
+        "activeMisconceptionIds": { "type": "array" },
+        "activeMisconceptionSummaries": { "type": "array" },
+        "hasVerifiedRichUnaidedPass": { "type": "boolean" },
+        "appliedConfidenceCap": { "type": "integer" },
+        "lastEvaluatedAt": { "type": "string" },
+        "lastDemonstratedAt": { "type": "string" },
+        "legacyStatusProjection": { "type": "string" },
+        "projectionVersion": { "type": "integer" },
+        "lastInputTimestamp": { "type": "string" },
+        "projectedAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": [
+        "id",
+        "userId",
+        "competencyId",
+        "learningPathId",
+        "proficiency",
+        "evidenceMaturity",
+        "transferStatus",
+        "confidenceScore",
+        "projectionVersion",
+        "projectedAt"
+      ]
+    },
+    "MisconceptionRecord": {
+      "title": "MisconceptionRecord",
+      "description": "Learner-scoped misconception record with lifecycle state, occurrence history, severity, and competency linkage.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "maxLength": 128 },
+        "userId": { "type": "string", "maxLength": 128 },
+        "competencyId": { "type": "string", "maxLength": 128 },
+        "learningPathId": { "type": "string", "maxLength": 128 },
+        "subject": { "type": "string", "maxLength": 200 },
+        "label": { "type": "string", "maxLength": 200 },
+        "description": { "type": "string", "maxLength": 1000 },
+        "severity": { "type": "string" },
+        "status": { "type": "string" },
+        "lifecycleStage": { "type": "string" },
+        "occurrenceCount": { "type": "integer" },
+        "sourceEvidenceId": { "type": "string" },
+        "detectedAt": { "type": "string", "format": "date-time" },
+        "lastUpdatedAt": { "type": "string", "format": "date-time" },
+        "resolvedAt": { "type": "string" }
+      },
+      "required": [
+        "id",
+        "userId",
+        "competencyId",
+        "label",
+        "severity",
+        "status",
+        "lifecycleStage",
+        "occurrenceCount",
+        "detectedAt",
+        "lastUpdatedAt"
+      ]
+    },
+    "TeachingInteractionLog": {
+      "title": "TeachingInteractionLog",
+      "description": "Bounded summary entry capturing adaptive teaching, misconception, or evidence projection events.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "maxLength": 128 },
+        "userId": { "type": "string", "maxLength": 128 },
+        "competencyId": { "type": "string", "maxLength": 128 },
+        "learningPathId": { "type": "string", "maxLength": 128 },
+        "sessionId": { "type": "string", "maxLength": 128 },
+        "eventType": { "type": "string" },
+        "activeTaskKind": { "type": "string" },
+        "postRemediationState": { "type": "string" },
+        "ruleId": { "type": "string" },
+        "action": { "type": "string" },
+        "misconceptionId": { "type": "string" },
+        "evidenceId": { "type": "string" },
+        "reasonSummary": { "type": "string", "maxLength": 500 },
+        "occurredAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "userId", "competencyId", "eventType", "reasonSummary", "occurredAt"]
+    },
+    "TutoringSession": {
+      "title": "TutoringSession",
+      "description": "Server-managed owner-isolated Socratic tutoring session tracking stage, progressive hints, evaluations, misconceptions, worked solution, independent verification task, and optimistic concurrency version.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "maxLength": 128 },
+        "userId": { "type": "string", "maxLength": 128 },
+        "learningPathId": { "type": "string", "maxLength": 128 },
+        "moduleId": { "type": "string", "maxLength": 128 },
+        "lessonId": { "type": "string", "maxLength": 128 },
+        "competencyId": { "type": "string", "maxLength": 128 },
+        "competencyCode": { "type": "string", "maxLength": 64 },
+        "competencyTitle": { "type": "string", "maxLength": 200 },
+        "learningObjective": { "type": "string", "maxLength": 1000 },
+        "subject": { "type": "string", "maxLength": 200 },
+        "instructionalFormat": { "type": "string", "maxLength": 64 },
+        "selectedStrategyId": { "type": "string", "maxLength": 64 },
+        "stage": { "type": "string", "maxLength": 64 },
+        "status": { "type": "string", "maxLength": 32 },
+        "currentHintLevel": { "type": "integer" },
+        "maxHintLevelReached": { "type": "integer" },
+        "substantialAssistanceUsed": { "type": "boolean" },
+        "currentQuestion": { "type": "string", "maxLength": 2000 },
+        "learnerResponses": { "type": "array" },
+        "hintsProvided": { "type": "array" },
+        "misconceptionsIdentified": { "type": "array" },
+        "turns": { "type": "array" },
+        "workedSolution": { "type": "object" },
+        "verificationTask": { "type": "object" },
+        "attemptCount": { "type": "integer" },
+        "maxAttemptsBeforeWorkedSolution": { "type": "integer" },
+        "verificationAttemptsCount": { "type": "integer" },
+        "version": { "type": "integer" },
+        "processedRequestIds": { "type": "array" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" },
+        "completedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": [
+        "id",
+        "userId",
+        "learningPathId",
+        "moduleId",
+        "lessonId",
+        "competencyId",
+        "stage",
+        "status",
+        "version",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "PracticeSession": {
+      "title": "PracticeSession",
+      "description": "Server-managed owner-isolated adaptive practice session storing current exercise, bounded attempts, assistance classification, pattern fingerprints, and optimistic concurrency version.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "maxLength": 128 },
+        "userId": { "type": "string", "maxLength": 128 },
+        "learningPathId": { "type": "string", "maxLength": 128 },
+        "moduleId": { "type": "string", "maxLength": 128 },
+        "lessonId": { "type": "string", "maxLength": 128 },
+        "competencyId": { "type": "string", "maxLength": 128 },
+        "competencyCode": { "type": "string", "maxLength": 64 },
+        "competencyTitle": { "type": "string", "maxLength": 200 },
+        "subject": { "type": "string", "maxLength": 200 },
+        "instructionalFormat": { "type": "string", "maxLength": 64 },
+        "status": { "type": "string", "maxLength": 32 },
+        "currentMode": { "type": "string", "maxLength": 40 },
+        "currentDifficulty": { "type": "string", "maxLength": 32 },
+        "currentAssistanceLevel": { "type": "string", "maxLength": 40 },
+        "currentHintIndex": { "type": "integer" },
+        "workedSolutionRevealedForCurrent": { "type": "boolean" },
+        "currentExerciseSubmitted": { "type": "boolean" },
+        "currentExercise": { "type": "object" },
+        "attempts": { "type": "array" },
+        "recentFingerprints": { "type": "array" },
+        "version": { "type": "integer" },
+        "processedRequestIds": { "type": "array" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" },
+        "completedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": [
+        "id",
+        "userId",
+        "learningPathId",
+        "moduleId",
+        "lessonId",
+        "competencyId",
+        "status",
+        "currentMode",
+        "currentDifficulty",
+        "version",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "AssessmentBlueprint": {
+      "title": "AssessmentBlueprint",
+      "description": "Server-validated deterministic assessment blueprint capturing target competencies, coverage weights, learning objectives, difficulty distribution, scoring rules, and delivery conditions.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "maxLength": 128 },
+        "userId": { "type": "string", "maxLength": 128 },
+        "learningPathId": { "type": "string", "maxLength": 128 },
+        "moduleId": { "type": "string", "maxLength": 128 },
+        "competencyId": { "type": "string", "maxLength": 128 },
+        "subject": { "type": "string", "maxLength": 200 },
+        "instructionalFormat": { "type": "string", "maxLength": 64 },
+        "isProgrammingDomain": { "type": "boolean" },
+        "assessmentType": { "type": "string", "maxLength": 40 },
+        "title": { "type": "string", "maxLength": 240 },
+        "purpose": { "type": "string", "maxLength": 800 },
+        "scopeSummary": { "type": "string", "maxLength": 240 },
+        "totalItems": { "type": "integer" },
+        "estimatedMinutes": { "type": "integer" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "validatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": [
+        "id",
+        "userId",
+        "learningPathId",
+        "assessmentType",
+        "title",
+        "totalItems",
+        "createdAt",
+        "validatedAt"
+      ]
+    },
+    "AdaptiveAssessmentSession": {
+      "title": "AdaptiveAssessmentSession",
+      "description": "Server-only adaptive assessment session storing full items with answer keys and rubrics, learner responses, evaluations, reports, optimistic concurrency version, and idempotency history.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "maxLength": 128 },
+        "userId": { "type": "string", "maxLength": 128 },
+        "blueprintId": { "type": "string", "maxLength": 128 },
+        "learningPathId": { "type": "string", "maxLength": 128 },
+        "moduleId": { "type": "string", "maxLength": 128 },
+        "competencyId": { "type": "string", "maxLength": 128 },
+        "subject": { "type": "string", "maxLength": 200 },
+        "assessmentType": { "type": "string", "maxLength": 40 },
+        "title": { "type": "string", "maxLength": 240 },
+        "status": { "type": "string", "maxLength": 32 },
+        "blueprint": { "type": "object" },
+        "items": { "type": "array" },
+        "responses": { "type": "object" },
+        "currentItemIndex": { "type": "integer" },
+        "hintsUsedByItem": { "type": "object" },
+        "selfReportedAssisted": { "type": "boolean" },
+        "itemEvaluations": { "type": "array" },
+        "report": { "type": "object" },
+        "evidenceIdsRecorded": { "type": "array" },
+        "version": { "type": "integer" },
+        "processedRequestIds": { "type": "array" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "startedAt": { "type": "string", "format": "date-time" },
+        "expiresAt": { "type": "string", "format": "date-time" },
+        "submittedAt": { "type": "string", "format": "date-time" },
+        "completedAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": [
+        "id",
+        "userId",
+        "blueprintId",
+        "learningPathId",
+        "assessmentType",
+        "status",
+        "version",
+        "createdAt",
+        "updatedAt"
+      ]
     }
   },
   "firestore": {
@@ -80,6 +362,34 @@
     "/users/{userId}/workspace/{docId}": {
       "schema": { "$ref": "#/entities/WorkspaceStateDocument" },
       "description": "Private server-managed and owner-isolated learner workspace state."
+    },
+    "/users/{userId}/knowledgeNodes/{nodeId}": {
+      "schema": { "$ref": "#/entities/LearnerKnowledgeNode" },
+      "description": "Server-managed owner-isolated projected adaptive knowledge nodes keyed by competencyId."
+    },
+    "/users/{userId}/misconceptions/{misconceptionId}": {
+      "schema": { "$ref": "#/entities/MisconceptionRecord" },
+      "description": "Server-managed owner-isolated learner misconception lifecycle records."
+    },
+    "/users/{userId}/teachingInteractions/{logId}": {
+      "schema": { "$ref": "#/entities/TeachingInteractionLog" },
+      "description": "Server-managed owner-isolated bounded adaptive teaching and projection interaction summaries."
+    },
+    "/users/{userId}/tutoringSessions/{sessionId}": {
+      "schema": { "$ref": "#/entities/TutoringSession" },
+      "description": "Server-managed owner-isolated Socratic tutoring sessions with optimistic concurrency and bounded history."
+    },
+    "/users/{userId}/practiceSessions/{sessionId}": {
+      "schema": { "$ref": "#/entities/PracticeSession" },
+      "description": "Server-managed owner-isolated adaptive practice sessions with server-only expected answers and optimistic concurrency."
+    },
+    "/users/{userId}/assessmentBlueprints/{blueprintId}": {
+      "schema": { "$ref": "#/entities/AssessmentBlueprint" },
+      "description": "Server-managed owner-isolated validated assessment blueprints."
+    },
+    "/users/{userId}/adaptiveAssessmentSessions/{sessionId}": {
+      "schema": { "$ref": "#/entities/AdaptiveAssessmentSession" },
+      "description": "Server-only adaptive assessment sessions containing unsubmitted answer keys, rubrics, and test harnesses; Admin SDK access only."
     }
   }
 }

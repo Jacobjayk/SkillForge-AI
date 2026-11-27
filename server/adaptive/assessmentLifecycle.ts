@@ -212,6 +212,19 @@ export function sanitizeAssessmentSessionForClient(
       : {}),
     ...(canExposeResults && session.report ? { report: session.report } : {}),
     evidenceIdsRecorded: [...session.evidenceIdsRecorded],
+    ...(session.humanReviewId ? { humanReviewId: session.humanReviewId } : {}),
+    ...(session.humanReviewStatus
+      ? { humanReviewStatus: session.humanReviewStatus }
+      : {}),
+    ...(session.humanReviewDecision
+      ? { humanReviewDecision: session.humanReviewDecision }
+      : {}),
+    ...(session.humanReviewedAt
+      ? { humanReviewedAt: session.humanReviewedAt }
+      : {}),
+    ...(session.resubmissionRequested !== undefined
+      ? { resubmissionRequested: session.resubmissionRequested }
+      : {}),
     version: session.version,
     createdAt: session.createdAt,
     ...(session.startedAt ? { startedAt: session.startedAt } : {}),

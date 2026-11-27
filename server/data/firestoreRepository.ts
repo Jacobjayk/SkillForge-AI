@@ -12,6 +12,13 @@ import type {
   CompetencyEvidence,
   EvidenceDimension,
   EvidenceScopeHint,
+  HumanReviewActor,
+  HumanReviewAuditEvent,
+  HumanReviewDecision,
+  HumanReviewFilter,
+  HumanReviewItemAdjustment,
+  HumanReviewRecord,
+  HumanReviewTransitionAction,
   KnowledgeGap,
   LabExecutionResult,
   LabFile,
@@ -27,6 +34,10 @@ import type {
   PracticeSession,
   PracticeSessionStatus,
   ReferenceDocumentChunk,
+  RetentionRevisionAttemptRecord,
+  RetentionRevisionSession,
+  RetentionRevisionSessionMode,
+  RetentionRevisionSessionStatus,
   ReviewAttempt,
   ReviewFormat,
   ReviewSchedule,
@@ -37,6 +48,17 @@ import type {
 } from '../../shared/types';
 import { sanitizePracticeSessionForClient } from '../adaptive/practiceSelector';
 import { sanitizeAssessmentSessionForClient } from '../adaptive/assessmentLifecycle';
+import {
+  RetentionEngineError,
+  sanitizeRetentionRevisionSessionForClient,
+} from '../adaptive/retentionEngine';
+import {
+  buildHumanReviewFromAssessmentSession,
+  HumanReviewError,
+  normalizeHumanReviewRecord,
+  prepareHumanReviewTransition,
+} from '../adaptive/humanReviewService';
+import { buildAdaptiveLearningOrchestrationPlan } from '../adaptive/learningOrchestrator';
 import {
   appendBoundedTeachingInteractionInList,
   buildBoundedTeachingInteractionLog,
@@ -58,18 +80,24 @@ import {
 import { computeNextReviewSchedule } from '../../src/utils/retention';
 import { getAdminFirestore } from '../lib/firebaseAdmin';
 import {
+  applyRevisionItemAttemptInState,
   ConcurrentSessionUpdateError,
   ensureAdaptiveStateCollections,
   ensureReviewSchedulesInState,
+  filterAndSortHumanReviews,
   MAX_ADAPTIVE_ASSESSMENT_SESSIONS_IN_STATE,
   MAX_ASSESSMENT_BLUEPRINTS_IN_STATE,
   MAX_PRACTICE_SESSIONS_IN_STATE,
+  MAX_RETENTION_SESSIONS_IN_STATE,
   MAX_TUTORING_SESSIONS_IN_STATE,
   normalizeBoundedAdaptiveAssessmentSession,
   normalizeBoundedAssessmentBlueprint,
   normalizeBoundedPracticeSession,
+  normalizeBoundedRetentionRevisionSession,
   normalizeBoundedTutoringSession,
   recomputeKnowledgeNodeInState,
+  recordCompetencyEvidenceInState,
+  type HumanReviewActionResult,
   type LearningRepository,
 } from './repository';
 import { createSeedState, type DatabaseState } from './seedData';
@@ -122,11 +150,18 @@ export interface FirestoreTransactionLike {
   delete?(ref: FirestoreDocRefLike): unknown;
 }
 
+export interface FirestoreTopDocRefLike {
+  collection(sub: string): FirestoreCollectionRefLike;
+  id?: string;
+  get?: () => Promise<FirestoreDocSnapLike>;
+  set?: (data: unknown) => Promise<unknown>;
+  delete?: () => Promise<unknown>;
+}
+
 export interface FirestoreLike {
   collection(name: string): {
-    doc(id: string): {
-      collection(sub: string): FirestoreCollectionRefLike;
-    };
+    doc(id: string): FirestoreTopDocRefLike;
+    get?: () => Promise<FirestoreQuerySnapLike>;
   };
   runTransaction<T>(fn: (tx: FirestoreTransactionLike) => Promise<T>): Promise<T>;
 }
@@ -151,24 +186,30 @@ export class FirestoreLearningRepository implements LearningRepository {
     );
   }
 
-  private userDoc() {
-    return this.db().collection('users').doc(this.userId);
+  private userDoc(userIdOverride?: string) {
+    return this.db()
+      .collection('users')
+      .doc(userIdOverride ?? this.userId);
   }
 
-  private workspaceDocRef(): FirestoreDocRefLike {
-    return this.userDoc().collection('workspace').doc('state');
+  private workspaceDocRef(userIdOverride?: string): FirestoreDocRefLike {
+    return this.userDoc(userIdOverride).collection('workspace').doc('state');
   }
 
-  private knowledgeNodesCollection(): FirestoreCollectionRefLike {
-    return this.userDoc().collection('knowledgeNodes');
+  private knowledgeNodesCollection(
+    userIdOverride?: string
+  ): FirestoreCollectionRefLike {
+    return this.userDoc(userIdOverride).collection('knowledgeNodes');
   }
 
   private misconceptionsCollection(): FirestoreCollectionRefLike {
     return this.userDoc().collection('misconceptions');
   }
 
-  private teachingInteractionsCollection(): FirestoreCollectionRefLike {
-    return this.userDoc().collection('teachingInteractions');
+  private teachingInteractionsCollection(
+    userIdOverride?: string
+  ): FirestoreCollectionRefLike {
+    return this.userDoc(userIdOverride).collection('teachingInteractions');
   }
 
   private tutoringSessionsCollection(): FirestoreCollectionRefLike {
@@ -183,8 +224,34 @@ export class FirestoreLearningRepository implements LearningRepository {
     return this.userDoc().collection('assessmentBlueprints');
   }
 
-  private adaptiveAssessmentSessionsCollection(): FirestoreCollectionRefLike {
-    return this.userDoc().collection('adaptiveAssessmentSessions');
+  private adaptiveAssessmentSessionsCollection(
+    userIdOverride?: string
+  ): FirestoreCollectionRefLike {
+    return this.userDoc(userIdOverride).collection('adaptiveAssessmentSessions');
+  }
+
+  private humanReviewsCollection() {
+    return this.db().collection('humanReviews');
+  }
+
+  private humanReviewDocRef(reviewId: string): FirestoreDocRefLike {
+    return this.humanReviewsCollection().doc(reviewId) as unknown as FirestoreDocRefLike;
+  }
+
+  private humanReviewAuditEventsCollection() {
+    return this.db().collection('humanReviewAuditEvents');
+  }
+
+  private humanReviewAuditEventDocRef(eventId: string): FirestoreDocRefLike {
+    return this.humanReviewAuditEventsCollection().doc(
+      eventId
+    ) as unknown as FirestoreDocRefLike;
+  }
+
+  private retentionSessionsCollection(
+    userIdOverride?: string
+  ): FirestoreCollectionRefLike {
+    return this.userDoc(userIdOverride).collection('retentionSessions');
   }
 
   private async ensureState(): Promise<DatabaseState> {
@@ -233,10 +300,11 @@ export class FirestoreLearningRepository implements LearningRepository {
 
   private writeKnowledgeNodeInTx(
     tx: FirestoreTransactionLike,
-    node: PersistedKnowledgeNode
+    node: PersistedKnowledgeNode,
+    userIdOverride?: string
   ): void {
     tx.set(
-      this.knowledgeNodesCollection().doc(node.competencyId),
+      this.knowledgeNodesCollection(userIdOverride).doc(node.competencyId),
       stripUndefinedDeep(node)
     );
   }
@@ -253,10 +321,11 @@ export class FirestoreLearningRepository implements LearningRepository {
 
   private writeTeachingInteractionInTx(
     tx: FirestoreTransactionLike,
-    entry: TeachingInteractionLog
+    entry: TeachingInteractionLog,
+    userIdOverride?: string
   ): void {
     tx.set(
-      this.teachingInteractionsCollection().doc(entry.id),
+      this.teachingInteractionsCollection(userIdOverride).doc(entry.id),
       stripUndefinedDeep(entry)
     );
   }
@@ -293,10 +362,22 @@ export class FirestoreLearningRepository implements LearningRepository {
 
   private writeAdaptiveAssessmentSessionInTx(
     tx: FirestoreTransactionLike,
-    session: AdaptiveAssessmentSession
+    session: AdaptiveAssessmentSession,
+    userIdOverride?: string
   ): void {
     tx.set(
-      this.adaptiveAssessmentSessionsCollection().doc(session.id),
+      this.adaptiveAssessmentSessionsCollection(userIdOverride).doc(session.id),
+      stripUndefinedDeep(session)
+    );
+  }
+
+  private writeRetentionSessionInTx(
+    tx: FirestoreTransactionLike,
+    session: RetentionRevisionSession,
+    userIdOverride?: string
+  ): void {
+    tx.set(
+      this.retentionSessionsCollection(userIdOverride).doc(session.id),
       stripUndefinedDeep(session)
     );
   }
@@ -304,7 +385,8 @@ export class FirestoreLearningRepository implements LearningRepository {
   private appendTeachingInteractionInTx(
     db: DatabaseState,
     tx: FirestoreTransactionLike,
-    entry: TeachingInteractionLog
+    entry: TeachingInteractionLog,
+    userIdOverride?: string
   ): void {
     const prevIds = new Set((db.teachingInteractions ?? []).map((l) => l.id));
     const bounded = appendBoundedTeachingInteractionInList(
@@ -314,11 +396,13 @@ export class FirestoreLearningRepository implements LearningRepository {
     );
     const keptIds = new Set(bounded.map((l) => l.id));
     db.teachingInteractions = bounded;
-    this.writeTeachingInteractionInTx(tx, entry);
+    this.writeTeachingInteractionInTx(tx, entry, userIdOverride);
     if (tx.delete) {
       for (const prevId of prevIds) {
         if (!keptIds.has(prevId)) {
-          tx.delete(this.teachingInteractionsCollection().doc(prevId));
+          tx.delete(
+            this.teachingInteractionsCollection(userIdOverride).doc(prevId)
+          );
         }
       }
     }
@@ -335,7 +419,18 @@ export class FirestoreLearningRepository implements LearningRepository {
       reviewSchedules: db.reviewSchedules,
     });
 
-    return {
+    const sanitizedSessions = (db.adaptiveAssessmentSessions ?? []).map(
+      sanitizeAssessmentSessionForClient
+    );
+
+    const hasReviewLinkedSessions = sanitizedSessions.some(
+      (s) => s.status === 'awaiting_review' || Boolean(s.humanReviewId)
+    );
+    const learnerHumanReviews = hasReviewLinkedSessions
+      ? await this.listHumanReviews({ learnerUserId: this.userId })
+      : [];
+
+    const baseSnapshot: WorkspaceSnapshot = {
       user: db.user,
       profile: db.profile,
       learningPaths: db.learningPaths,
@@ -358,8 +453,9 @@ export class FirestoreLearningRepository implements LearningRepository {
         sanitizePracticeSessionForClient
       ),
       assessmentBlueprints: db.assessmentBlueprints ?? [],
-      adaptiveAssessmentSessions: (db.adaptiveAssessmentSessions ?? []).map(
-        sanitizeAssessmentSessionForClient
+      adaptiveAssessmentSessions: sanitizedSessions,
+      retentionRevisionSessions: (db.retentionRevisionSessions ?? []).map(
+        sanitizeRetentionRevisionSessionForClient
       ),
       recommendations,
       authMode: 'firebase_authenticated',
@@ -369,6 +465,15 @@ export class FirestoreLearningRepository implements LearningRepository {
         message: `Signed-in user workspace isolated under users/${this.userId}.`,
       },
     };
+
+    baseSnapshot.orchestratorPlan = buildAdaptiveLearningOrchestrationPlan(
+      baseSnapshot,
+      {
+        humanReviews: learnerHumanReviews,
+      }
+    );
+
+    return baseSnapshot;
   }
 
   async updateProfile(patch: Partial<LearnerProfile>): Promise<LearnerProfile> {
@@ -419,6 +524,25 @@ export class FirestoreLearningRepository implements LearningRepository {
   }
 
   async deleteLearningPath(pathId: string): Promise<void> {
+    const reviewsCol = this.humanReviewsCollection();
+    const eventsCol = this.humanReviewAuditEventsCollection();
+    const [reviewSnap, eventSnap] = await Promise.all([
+      reviewsCol.get ? reviewsCol.get() : Promise.resolve({ docs: [] }),
+      eventsCol.get ? eventsCol.get() : Promise.resolve({ docs: [] }),
+    ]);
+    const removedReviewIds = new Set(
+      reviewSnap.docs
+        .map((d) => d.data() as HumanReviewRecord)
+        .filter(
+          (r) => r.learnerUserId === this.userId && r.learningPathId === pathId
+        )
+        .map((r) => r.id)
+    );
+    const removedAuditEventIds = eventSnap.docs
+      .map((d) => d.data() as HumanReviewAuditEvent)
+      .filter((e) => removedReviewIds.has(e.reviewId))
+      .map((e) => e.id);
+
     await this.mutate((db, tx) => {
       db.learningPaths = db.learningPaths.filter((p) => p.id !== pathId);
       const removedCompIds = new Set(
@@ -460,6 +584,9 @@ export class FirestoreLearningRepository implements LearningRepository {
         .filter((b) => b.learningPathId === pathId)
         .map((b) => b.id);
       const removedAdaptiveAssessmentIds = (db.adaptiveAssessmentSessions ?? [])
+        .filter((s) => s.learningPathId === pathId)
+        .map((s) => s.id);
+      const removedRetentionSessionIds = (db.retentionRevisionSessions ?? [])
         .filter((s) => s.learningPathId === pathId)
         .map((s) => s.id);
 
@@ -508,6 +635,15 @@ export class FirestoreLearningRepository implements LearningRepository {
       db.adaptiveAssessmentSessions = (db.adaptiveAssessmentSessions ?? []).filter(
         (s) => s.learningPathId !== pathId
       );
+      db.humanReviews = (db.humanReviews ?? []).filter(
+        (r) => r.learningPathId !== pathId
+      );
+      db.humanReviewAuditEvents = (db.humanReviewAuditEvents ?? []).filter(
+        (e) => !removedReviewIds.has(e.reviewId)
+      );
+      db.retentionRevisionSessions = (db.retentionRevisionSessions ?? []).filter(
+        (s) => s.learningPathId !== pathId
+      );
 
       if (tx.delete) {
         for (const compId of removedNodeCompIds) {
@@ -530,6 +666,15 @@ export class FirestoreLearningRepository implements LearningRepository {
         }
         for (const assessSessId of removedAdaptiveAssessmentIds) {
           tx.delete(this.adaptiveAssessmentSessionsCollection().doc(assessSessId));
+        }
+        for (const reviewId of removedReviewIds) {
+          tx.delete(this.humanReviewDocRef(reviewId));
+        }
+        for (const eventId of removedAuditEventIds) {
+          tx.delete(this.humanReviewAuditEventDocRef(eventId));
+        }
+        for (const retSessId of removedRetentionSessionIds) {
+          tx.delete(this.retentionSessionsCollection().doc(retSessId));
         }
       }
     });
@@ -710,7 +855,8 @@ export class FirestoreLearningRepository implements LearningRepository {
             result,
             competencyId: compId,
           });
-          if (pct >= 80 && result.passed && !result.assisted) {
+          const compPassed = compProvenance.passed;
+          if (pct >= 80 && compPassed && !result.assisted) {
             verifiedHighCompIds.add(compId);
           }
 
@@ -718,7 +864,7 @@ export class FirestoreLearningRepository implements LearningRepository {
             sourceType: 'assessment',
             score: pct,
             assisted: result.assisted,
-            passed: result.passed,
+            passed: compPassed,
             evidenceScope: compProvenance.evidenceScope,
             dimensions: {
               conceptual_understanding: result.conceptualUnderstandingScore,
@@ -743,10 +889,10 @@ export class FirestoreLearningRepository implements LearningRepository {
             sourceId: result.id,
             verificationType: compProvenance.verificationType,
             assisted: result.assisted,
-            summary: `[${comp.code}] Assessment "${assessment.title}" scored ${pct}%`,
+            summary: `[${comp.code}] Assessment "${assessment.title}" scored ${pct}% (${compPassed ? 'Passed' : 'Needs remediation'}).`,
             score: pct,
             dimension: compProvenance.dimension,
-            passed: result.passed,
+            passed: compPassed,
             resultingStatus: decision.newStatus,
             decisionReason: decision.decisionReason,
             evidenceScope: compProvenance.evidenceScope,
@@ -1038,6 +1184,7 @@ export class FirestoreLearningRepository implements LearningRepository {
     files: LabFile[];
     executionResult: LabExecutionResult;
     aiAdvisoryReview?: string;
+    assisted?: boolean;
     sessionId?: string;
   }) {
     return this.mutate((db, tx) => {
@@ -1067,6 +1214,7 @@ export class FirestoreLearningRepository implements LearningRepository {
         isCuratedExercise: Boolean(findExerciseById(input.exerciseId)),
         competencyId: targetComp?.id,
         executionResult: input.executionResult,
+        assisted: input.assisted,
       });
 
       if (targetComp && labProv.shouldRecordEvidence) {
@@ -1084,7 +1232,7 @@ export class FirestoreLearningRepository implements LearningRepository {
           const decision = evaluateCompetencyTransition(targetComp, {
             sourceType: 'practical_lab',
             score: testScore,
-            assisted: false,
+            assisted: labProv.assisted,
             passed: input.executionResult.passed,
             evidenceScope: labProv.evidenceScope,
             dimensions: {
@@ -1111,8 +1259,8 @@ export class FirestoreLearningRepository implements LearningRepository {
           sourceType: labProv.sourceType,
           sourceId: submission.id,
           verificationType: labProv.verificationType,
-          assisted: false,
-          summary: `[${targetComp.code}] ${labProv.sourceType === 'practical_lab' ? 'Lab' : 'Custom lab self-check'} "${input.exerciseTitle}": ${input.executionResult.passedTests}/${input.executionResult.totalTests} passed.`,
+          assisted: labProv.assisted,
+          summary: `[${targetComp.code}] ${labProv.sourceType === 'practical_lab' ? 'Lab' : 'Custom lab self-check'} "${input.exerciseTitle}"${labProv.assisted ? ' (assisted)' : ''}: ${input.executionResult.passedTests}/${input.executionResult.totalTests} passed.`,
           score: testScore,
           dimension: labProv.dimension,
           passed: labProv.allowLegacyCompetencyPromotion
@@ -1943,6 +2091,590 @@ export class FirestoreLearningRepository implements LearningRepository {
     });
   }
 
+  async ensureReviewForAssessmentSession(input: {
+    session: AdaptiveAssessmentSession;
+    reviewReason?: string;
+    learnerEmail?: string;
+    learnerDisplayName?: string;
+    nowIso?: string;
+  }): Promise<{ review: HumanReviewRecord; created: boolean }> {
+    const existingByScan = await this.getHumanReviewBySessionId(input.session.id);
+    if (existingByScan) {
+      return { review: existingByScan, created: false };
+    }
+
+    const learnerUserId = input.session.userId;
+    const learnerWorkspaceRef = this.workspaceDocRef(learnerUserId);
+    const learnerSessionRef = this.adaptiveAssessmentSessionsCollection(
+      learnerUserId
+    ).doc(input.session.id);
+
+    return this.db().runTransaction(async (tx) => {
+      // Strictly read before any writes to preserve Cloud Firestore transaction ordering.
+      const [wsSnap, sessSnap] = await Promise.all([
+        tx.get(learnerWorkspaceRef),
+        tx.get(learnerSessionRef),
+      ]);
+
+      const learnerDb: DatabaseState = wsSnap.exists
+        ? (wsSnap.data() as DatabaseState)
+        : createSeedState({
+            id: learnerUserId,
+            email: input.learnerEmail ?? this.email,
+            displayName: input.learnerDisplayName ?? this.displayName,
+          });
+      ensureAdaptiveStateCollections(learnerDb);
+
+      const sessIdx = (learnerDb.adaptiveAssessmentSessions ?? []).findIndex(
+        (s) => s.id === input.session.id
+      );
+      const existingSessionData = sessSnap.exists
+        ? (sessSnap.data() as AdaptiveAssessmentSession)
+        : sessIdx >= 0
+          ? learnerDb.adaptiveAssessmentSessions![sessIdx]
+          : undefined;
+
+      if (existingSessionData?.humanReviewId) {
+        const existingRevSnap = await tx.get(
+          this.humanReviewDocRef(existingSessionData.humanReviewId)
+        );
+        if (existingRevSnap.exists) {
+          return {
+            review: normalizeHumanReviewRecord(
+              existingRevSnap.data() as HumanReviewRecord
+            ),
+            created: false,
+          };
+        }
+      }
+
+      const { review, createdEvent } = buildHumanReviewFromAssessmentSession({
+        session: input.session,
+        learnerEmail: input.learnerEmail ?? learnerDb.user?.email,
+        learnerDisplayName:
+          input.learnerDisplayName ?? learnerDb.user?.displayName,
+        reviewReason: input.reviewReason,
+        nowIso: input.nowIso,
+      });
+
+      const baseSession = existingSessionData ?? input.session;
+      const linkedSession = normalizeBoundedAdaptiveAssessmentSession(
+        {
+          ...baseSession,
+          humanReviewId: review.id,
+          humanReviewStatus: review.status,
+        },
+        learnerUserId
+      );
+
+      if (sessIdx >= 0) {
+        learnerDb.adaptiveAssessmentSessions![sessIdx] = linkedSession;
+      } else {
+        learnerDb.adaptiveAssessmentSessions = [
+          linkedSession,
+          ...(learnerDb.adaptiveAssessmentSessions ?? []),
+        ].slice(0, MAX_ADAPTIVE_ASSESSMENT_SESSIONS_IN_STATE);
+      }
+
+      tx.set(this.humanReviewDocRef(review.id), stripUndefinedDeep(review));
+      tx.set(
+        this.humanReviewAuditEventDocRef(createdEvent.id),
+        stripUndefinedDeep(createdEvent)
+      );
+      tx.set(learnerSessionRef, stripUndefinedDeep(linkedSession));
+      tx.set(learnerWorkspaceRef, stripUndefinedDeep(learnerDb));
+
+      return { review, created: true };
+    });
+  }
+
+  async getHumanReview(reviewId: string): Promise<HumanReviewRecord | null> {
+    const docRef = this.humanReviewDocRef(reviewId);
+    if (docRef.get) {
+      const snap = await docRef.get();
+      if (snap.exists) {
+        return normalizeHumanReviewRecord(snap.data() as HumanReviewRecord);
+      }
+    }
+    const col = this.humanReviewsCollection();
+    if (col.get) {
+      const snap = await col.get();
+      const match = snap.docs
+        .map((d) => d.data() as HumanReviewRecord)
+        .find((r) => r.id === reviewId);
+      return match ? normalizeHumanReviewRecord(match) : null;
+    }
+    return null;
+  }
+
+  async getHumanReviewBySessionId(
+    sessionId: string
+  ): Promise<HumanReviewRecord | null> {
+    const col = this.humanReviewsCollection();
+    if (!col.get) return null;
+    const snap = await col.get();
+    const match = snap.docs
+      .map((d) => d.data() as HumanReviewRecord)
+      .find((r) => r.assessmentSessionId === sessionId);
+    return match ? normalizeHumanReviewRecord(match) : null;
+  }
+
+  async listHumanReviews(
+    filter?: HumanReviewFilter
+  ): Promise<HumanReviewRecord[]> {
+    const col = this.humanReviewsCollection();
+    if (!col.get) return [];
+    const snap = await col.get();
+    return filterAndSortHumanReviews(
+      snap.docs.map((d) => d.data() as HumanReviewRecord),
+      filter
+    );
+  }
+
+  async listHumanReviewAuditEvents(
+    reviewId: string
+  ): Promise<HumanReviewAuditEvent[]> {
+    const col = this.humanReviewAuditEventsCollection();
+    if (!col.get) return [];
+    const snap = await col.get();
+    return snap.docs
+      .map((d) => d.data() as HumanReviewAuditEvent)
+      .filter((e) => e.reviewId === reviewId)
+      .sort((a, b) => a.createdAt.localeCompare(b.createdAt));
+  }
+
+  async getAdaptiveAssessmentSessionForReview(reviewId: string): Promise<{
+    review: HumanReviewRecord;
+    session: AdaptiveAssessmentSession;
+  } | null> {
+    const review = await this.getHumanReview(reviewId);
+    if (!review) return null;
+    const docSnap = await this.adaptiveAssessmentSessionsCollection(
+      review.learnerUserId
+    )
+      .doc(review.assessmentSessionId)
+      .get();
+    if (docSnap.exists) {
+      const data = docSnap.data() as AdaptiveAssessmentSession;
+      if (data.userId === review.learnerUserId) {
+        return { review, session: data };
+      }
+    }
+    const wsSnap = await this.workspaceDocRef(review.learnerUserId).get();
+    if (!wsSnap.exists) return null;
+    const wsDb = wsSnap.data() as DatabaseState;
+    const session = (wsDb.adaptiveAssessmentSessions ?? []).find(
+      (s) =>
+        s.id === review.assessmentSessionId &&
+        s.userId === review.learnerUserId
+    );
+    return session ? { review, session } : null;
+  }
+
+  async applyHumanReviewTransition(input: {
+    reviewId: string;
+    actor: HumanReviewActor;
+    action: HumanReviewTransitionAction;
+    decision?: HumanReviewDecision;
+    rationale?: string;
+    itemAdjustments?: HumanReviewItemAdjustment[];
+    resubmissionInstructions?: string;
+    expectedVersion?: number;
+    clientRequestId?: string;
+    nowIso?: string;
+  }): Promise<HumanReviewActionResult> {
+    const reviewRef = this.humanReviewDocRef(input.reviewId);
+    const txOutcome = await this.db().runTransaction(async (tx) => {
+      // Phase 1: ALL Firestore reads BEFORE any writes
+      const reviewSnap = await tx.get(reviewRef);
+      if (!reviewSnap.exists) {
+        throw new HumanReviewError(
+          `Human review ${input.reviewId} not found.`,
+          404,
+          'REVIEW_NOT_FOUND'
+        );
+      }
+      const review = normalizeHumanReviewRecord(
+        reviewSnap.data() as HumanReviewRecord
+      );
+      const learnerUserId = review.learnerUserId;
+      const learnerWorkspaceRef = this.workspaceDocRef(learnerUserId);
+      const learnerSessionRef = this.adaptiveAssessmentSessionsCollection(
+        learnerUserId
+      ).doc(review.assessmentSessionId);
+
+      const [wsSnap, sessSnap] = await Promise.all([
+        tx.get(learnerWorkspaceRef),
+        tx.get(learnerSessionRef),
+      ]);
+
+      if (!wsSnap.exists) {
+        throw new HumanReviewError(
+          `Learner workspace ${learnerUserId} not found for review ${review.id}.`,
+          404,
+          'ASSESSMENT_SESSION_NOT_FOUND'
+        );
+      }
+
+      const learnerDb = wsSnap.data() as DatabaseState;
+      ensureAdaptiveStateCollections(learnerDb);
+      if (!learnerDb.user || !learnerDb.user.id) {
+        learnerDb.user = {
+          ...(learnerDb.user ?? {
+            email: review.learnerEmail ?? '',
+            displayName: review.learnerDisplayName ?? 'Learner',
+            createdAt: review.createdAt,
+            updatedAt: review.updatedAt,
+          }),
+          id: learnerUserId,
+        };
+      }
+
+      const sessIdx = learnerDb.adaptiveAssessmentSessions!.findIndex(
+        (s) =>
+          s.id === review.assessmentSessionId && s.userId === learnerUserId
+      );
+      const sessionFromSub = sessSnap.exists
+        ? (sessSnap.data() as AdaptiveAssessmentSession)
+        : undefined;
+      const session =
+        sessionFromSub && sessionFromSub.userId === learnerUserId
+          ? sessionFromSub
+          : sessIdx >= 0
+            ? learnerDb.adaptiveAssessmentSessions![sessIdx]
+            : undefined;
+
+      if (!session) {
+        throw new HumanReviewError(
+          `Assessment session ${review.assessmentSessionId} not found for review ${review.id}.`,
+          404,
+          'ASSESSMENT_SESSION_NOT_FOUND'
+        );
+      }
+
+      const existingEvidenceForSession = learnerDb.competencyEvidence.filter(
+        (ev) => ev.sourceId === session.id || ev.sessionId === session.id
+      );
+
+      const prepared = prepareHumanReviewTransition({
+        review,
+        session,
+        existingEvidenceForSession,
+        actor: input.actor,
+        action: input.action,
+        decision: input.decision,
+        rationale: input.rationale,
+        itemAdjustments: input.itemAdjustments,
+        resubmissionInstructions: input.resubmissionInstructions,
+        expectedVersion: input.expectedVersion,
+        clientRequestId: input.clientRequestId,
+        nowIso: input.nowIso,
+      });
+
+      if (prepared.idempotentReplay) {
+        return {
+          review,
+          session,
+          evidenceRecorded: [] as CompetencyEvidence[],
+          updatedKnowledgeNodes: [] as PersistedKnowledgeNode[],
+          idempotentReplay: true,
+        };
+      }
+
+      // Phase 2: Pure in-memory evidence & knowledge-node projection, then Firestore writes
+      const prevInteractionIds = new Set(
+        (learnerDb.teachingInteractions ?? []).map((l) => l.id)
+      );
+      const newInteractionLogs: TeachingInteractionLog[] = [];
+      const evidenceRecorded: CompetencyEvidence[] = [];
+      const updatedKnowledgeNodes: PersistedKnowledgeNode[] = [];
+      const evidenceIdsApplied: string[] = [];
+      const nowIso = prepared.nextReview.updatedAt;
+
+      for (const spec of prepared.evidenceSpecsToRecord) {
+        if (!spec.shouldRecord) continue;
+        const recorded = recordCompetencyEvidenceInState(learnerDb, {
+          competencyId: spec.competencyId,
+          sourceType: spec.sourceType,
+          sourceId: session.id,
+          verificationType: spec.verificationType,
+          assisted: spec.assisted,
+          evidenceScope: spec.evidenceScope,
+          dimension: spec.dimension,
+          score: spec.score,
+          passed: spec.passed,
+          summary: `${spec.summary} [Human reviewed: ${prepared.nextReview.decision}]`,
+          sessionId: session.id,
+          createdAt: nowIso,
+        });
+        evidenceRecorded.push(recorded.evidence);
+        updatedKnowledgeNodes.push(recorded.knowledgeNode);
+        evidenceIdsApplied.push(recorded.evidence.id);
+        newInteractionLogs.push(recorded.interactionLog);
+      }
+
+      if (prepared.teachingInteractionSummary) {
+        const primaryCompId =
+          session.competencyId ??
+          session.blueprint.competencies[0]?.competencyId ??
+          '';
+        if (primaryCompId) {
+          const hrLog = buildBoundedTeachingInteractionLog({
+            userId: learnerUserId,
+            competencyId: primaryCompId,
+            learningPathId: session.learningPathId,
+            sessionId: session.id,
+            eventType: 'human_review',
+            evidenceId: evidenceIdsApplied[0],
+            reasonSummary: prepared.teachingInteractionSummary,
+            occurredAt: nowIso,
+          });
+          learnerDb.teachingInteractions =
+            appendBoundedTeachingInteractionInList(
+              learnerDb.teachingInteractions!,
+              hrLog,
+              MAX_TEACHING_INTERACTIONS
+            );
+          newInteractionLogs.push(hrLog);
+        }
+      }
+
+      const finalReview = normalizeHumanReviewRecord({
+        ...prepared.nextReview,
+        evidenceIdsApplied: Array.from(
+          new Set([
+            ...prepared.nextReview.evidenceIdsApplied,
+            ...evidenceIdsApplied,
+          ])
+        ),
+      });
+
+      const finalSession = normalizeBoundedAdaptiveAssessmentSession(
+        {
+          ...prepared.nextSession,
+          evidenceIdsRecorded: Array.from(
+            new Set([
+              ...prepared.nextSession.evidenceIdsRecorded,
+              ...evidenceIdsApplied,
+            ])
+          ),
+          version: session.version + 1,
+        },
+        learnerUserId
+      );
+
+      if (sessIdx >= 0) {
+        learnerDb.adaptiveAssessmentSessions![sessIdx] = finalSession;
+      } else {
+        learnerDb.adaptiveAssessmentSessions = [
+          finalSession,
+          ...learnerDb.adaptiveAssessmentSessions!,
+        ].slice(0, MAX_ADAPTIVE_ASSESSMENT_SESSIONS_IN_STATE);
+      }
+      learnerDb.adaptiveAssessmentSessions = [
+        ...learnerDb.adaptiveAssessmentSessions!,
+      ]
+        .sort((a, b) => b.updatedAt.localeCompare(a.updatedAt))
+        .slice(0, MAX_ADAPTIVE_ASSESSMENT_SESSIONS_IN_STATE);
+
+      const auditEvent: HumanReviewAuditEvent = {
+        ...prepared.auditEvent!,
+        evidenceIdsApplied,
+      };
+
+      tx.set(reviewRef, stripUndefinedDeep(finalReview));
+      tx.set(
+        this.humanReviewAuditEventDocRef(auditEvent.id),
+        stripUndefinedDeep(auditEvent)
+      );
+      this.writeAdaptiveAssessmentSessionInTx(tx, finalSession, learnerUserId);
+      for (const node of updatedKnowledgeNodes) {
+        this.writeKnowledgeNodeInTx(tx, node, learnerUserId);
+      }
+      for (const logEntry of newInteractionLogs) {
+        this.writeTeachingInteractionInTx(tx, logEntry, learnerUserId);
+      }
+      if (tx.delete) {
+        const keptIds = new Set(
+          (learnerDb.teachingInteractions ?? []).map((l) => l.id)
+        );
+        for (const prevId of prevInteractionIds) {
+          if (!keptIds.has(prevId)) {
+            tx.delete(
+              this.teachingInteractionsCollection(learnerUserId).doc(prevId)
+            );
+          }
+        }
+      }
+      tx.set(learnerWorkspaceRef, stripUndefinedDeep(learnerDb));
+
+      return {
+        review: finalReview,
+        session: finalSession,
+        evidenceRecorded,
+        updatedKnowledgeNodes,
+        idempotentReplay: false,
+      };
+    });
+
+    const auditEvents = await this.listHumanReviewAuditEvents(
+      txOutcome.review.id
+    );
+    return {
+      ...txOutcome,
+      auditEvents,
+    };
+  }
+
+  async createRetentionRevisionSession(
+    session: RetentionRevisionSession
+  ): Promise<RetentionRevisionSession> {
+    return this.mutate((db, tx) => {
+      ensureAdaptiveStateCollections(db);
+      if (!db.learningPaths.some((p) => p.id === session.learningPathId)) {
+        throw new RetentionEngineError(
+          `Learning path ${session.learningPathId} not found`,
+          404,
+          'LEARNING_PATH_NOT_FOUND'
+        );
+      }
+      if (db.retentionRevisionSessions!.some((s) => s.id === session.id)) {
+        throw new ConcurrentSessionUpdateError(
+          `Retention revision session ${session.id} already exists.`
+        );
+      }
+      const normalized = normalizeBoundedRetentionRevisionSession(
+        { ...session, version: 1 },
+        this.userId
+      );
+      db.retentionRevisionSessions = [
+        normalized,
+        ...db.retentionRevisionSessions!,
+      ].slice(0, MAX_RETENTION_SESSIONS_IN_STATE);
+      this.writeRetentionSessionInTx(tx, normalized);
+      return normalized;
+    });
+  }
+
+  async getRetentionRevisionSession(
+    sessionId: string
+  ): Promise<RetentionRevisionSession | null> {
+    const docSnap = await this.retentionSessionsCollection().doc(sessionId).get();
+    if (docSnap.exists) {
+      const data = docSnap.data() as RetentionRevisionSession;
+      return data.userId === this.userId ? data : null;
+    }
+    const db = await this.ensureState();
+    return (
+      (db.retentionRevisionSessions ?? []).find(
+        (s) => s.id === sessionId && s.userId === this.userId
+      ) ?? null
+    );
+  }
+
+  async listRetentionRevisionSessions(filter?: {
+    learningPathId?: string;
+    workflowMode?: RetentionRevisionSessionMode;
+    status?: RetentionRevisionSessionStatus;
+    limit?: number;
+  }): Promise<RetentionRevisionSession[]> {
+    const subSnap = await this.retentionSessionsCollection().get();
+    let items = subSnap.docs.map((d) => d.data() as RetentionRevisionSession);
+    if (items.length === 0) {
+      const db = await this.ensureState();
+      items = db.retentionRevisionSessions ?? [];
+    }
+    const filtered = items
+      .filter(
+        (s) =>
+          s.userId === this.userId &&
+          (!filter?.learningPathId || s.learningPathId === filter.learningPathId) &&
+          (!filter?.workflowMode || s.workflowMode === filter.workflowMode) &&
+          (!filter?.status || s.status === filter.status)
+      )
+      .sort((a, b) => b.updatedAt.localeCompare(a.updatedAt));
+    return typeof filter?.limit === 'number'
+      ? filtered.slice(0, Math.max(0, filter.limit))
+      : filtered;
+  }
+
+  async updateRetentionRevisionSession(
+    session: RetentionRevisionSession,
+    options?: { expectedVersion?: number }
+  ): Promise<RetentionRevisionSession> {
+    return this.mutate((db, tx) => {
+      ensureAdaptiveStateCollections(db);
+      const idx = db.retentionRevisionSessions!.findIndex(
+        (s) => s.id === session.id && s.userId === this.userId
+      );
+      if (idx === -1) {
+        throw new RetentionEngineError(
+          `Retention revision session ${session.id} not found.`,
+          404,
+          'RETENTION_SESSION_NOT_FOUND'
+        );
+      }
+      const existing = db.retentionRevisionSessions![idx];
+      const expected = options?.expectedVersion ?? existing.version;
+      if (existing.version !== expected) {
+        throw new ConcurrentSessionUpdateError(
+          `Retention revision session ${session.id} version mismatch: expected ${expected}, found ${existing.version}.`
+        );
+      }
+      const saved = normalizeBoundedRetentionRevisionSession(
+        {
+          ...session,
+          version: existing.version + 1,
+        },
+        this.userId
+      );
+      db.retentionRevisionSessions![idx] = saved;
+      db.retentionRevisionSessions = [...db.retentionRevisionSessions!]
+        .sort((a, b) => b.updatedAt.localeCompare(a.updatedAt))
+        .slice(0, MAX_RETENTION_SESSIONS_IN_STATE);
+      this.writeRetentionSessionInTx(tx, saved);
+      return saved;
+    });
+  }
+
+  async recordRevisionItemAttempt(input: {
+    sessionId: string;
+    slotIndex: number;
+    submission: RetentionRevisionAttemptRecord['submission'];
+    evaluation: RetentionRevisionAttemptRecord['evaluation'];
+    assistanceLevel:
+      | 'independent'
+      | 'small_hint'
+      | 'substantial_assistance'
+      | 'worked_solution';
+    expectedVersion?: number;
+    clientRequestId?: string;
+    nowIso?: string;
+  }): Promise<{
+    session: RetentionRevisionSession;
+    attempt?: RetentionRevisionAttemptRecord;
+    schedule?: ReviewSchedule;
+    competency?: Competency;
+    evidence?: CompetencyEvidence;
+    knowledgeNode?: PersistedKnowledgeNode;
+    gapCreated?: KnowledgeGap;
+    idempotentReplay: boolean;
+  }> {
+    return this.mutate((db, tx) => {
+      const outcome = applyRevisionItemAttemptInState(db, input);
+      if (!outcome.idempotentReplay) {
+        this.writeRetentionSessionInTx(tx, outcome.session);
+        if (outcome.knowledgeNode) {
+          this.writeKnowledgeNodeInTx(tx, outcome.knowledgeNode);
+        }
+        if (outcome.evidence && db.teachingInteractions && db.teachingInteractions[0]) {
+          this.writeTeachingInteractionInTx(tx, db.teachingInteractions[0]);
+        }
+      }
+      return outcome;
+    });
+  }
+
   async resetToSeed(): Promise<WorkspaceSnapshot> {
     const seed = createSeedState({
       id: this.userId,
@@ -1952,6 +2684,9 @@ export class FirestoreLearningRepository implements LearningRepository {
     ensureAdaptiveStateCollections(seed);
     const cleanSeed = stripUndefinedDeep(seed);
 
+    const reviewsCol = this.humanReviewsCollection();
+    const eventsCol = this.humanReviewAuditEventsCollection();
+
     const [
       nodeSnap,
       misSnap,
@@ -1960,6 +2695,9 @@ export class FirestoreLearningRepository implements LearningRepository {
       practiceSnap,
       blueprintSnap,
       adaptiveAssessSnap,
+      retentionSessSnap,
+      humanReviewSnap,
+      humanReviewEventSnap,
     ] = await Promise.all([
       this.knowledgeNodesCollection().get(),
       this.misconceptionsCollection().get(),
@@ -1968,6 +2706,9 @@ export class FirestoreLearningRepository implements LearningRepository {
       this.practiceSessionsCollection().get(),
       this.assessmentBlueprintsCollection().get(),
       this.adaptiveAssessmentSessionsCollection().get(),
+      this.retentionSessionsCollection().get(),
+      reviewsCol.get ? reviewsCol.get() : Promise.resolve({ docs: [] }),
+      eventsCol.get ? eventsCol.get() : Promise.resolve({ docs: [] }),
     ]);
 
     const ref = this.workspaceDocRef();
@@ -2030,6 +2771,29 @@ export class FirestoreLearningRepository implements LearningRepository {
             tx.delete(
               doc.ref ?? this.adaptiveAssessmentSessionsCollection().doc(docId)
             );
+          }
+        }
+        for (const doc of retentionSessSnap.docs) {
+          const docId =
+            doc.id ?? (doc.data() as Partial<RetentionRevisionSession>)?.id;
+          if (docId) {
+            tx.delete(
+              doc.ref ?? this.retentionSessionsCollection().doc(docId)
+            );
+          }
+        }
+        for (const doc of humanReviewSnap.docs) {
+          const r = doc.data() as Partial<HumanReviewRecord>;
+          const docId = doc.id ?? r?.id;
+          if (docId && r?.learnerUserId === this.userId) {
+            tx.delete(doc.ref ?? this.humanReviewDocRef(docId));
+          }
+        }
+        for (const doc of humanReviewEventSnap.docs) {
+          const e = doc.data() as Partial<HumanReviewAuditEvent>;
+          const docId = doc.id ?? e?.id;
+          if (docId && e?.learnerUserId === this.userId) {
+            tx.delete(doc.ref ?? this.humanReviewAuditEventDocRef(docId));
           }
         }
       }

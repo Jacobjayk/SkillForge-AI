@@ -6,6 +6,8 @@ import type {
   Bookmark,
   Competency,
   CompetencyEvidence,
+  HumanReviewAuditEvent,
+  HumanReviewRecord,
   KnowledgeGap,
   LabSubmission,
   LearnerProfile,
@@ -17,6 +19,7 @@ import type {
   PersistedMisconceptionRecord,
   PracticeSession,
   ReferenceDocumentChunk,
+  RetentionRevisionSession,
   ReviewAttempt,
   ReviewSchedule,
   TeachingInteractionLog,
@@ -48,6 +51,9 @@ export interface DatabaseState {
   practiceSessions?: PracticeSession[];
   assessmentBlueprints?: AssessmentBlueprint[];
   adaptiveAssessmentSessions?: AdaptiveAssessmentSession[];
+  humanReviews?: HumanReviewRecord[];
+  humanReviewAuditEvents?: HumanReviewAuditEvent[];
+  retentionRevisionSessions?: RetentionRevisionSession[];
 }
 
 export function createSeedState(overrideUser?: Partial<User>): DatabaseState {
@@ -1009,5 +1015,7 @@ app.MapHealthChecks("/health/ready", new HealthCheckOptions
     practiceSessions: [],
     assessmentBlueprints: [],
     adaptiveAssessmentSessions: [],
+    humanReviews: [],
+    humanReviewAuditEvents: [],
   };
 }

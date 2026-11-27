@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import {
   AlertCircle,
   CheckCircle2,
@@ -34,9 +34,19 @@ import { AssessmentResultsReport } from '../assessments/AssessmentResultsReport'
 import { AssessmentRunner } from '../assessments/AssessmentRunner';
 import { CodeBlock } from '../common/CodeBlock';
 
+export interface AssessmentLaunchPreset {
+  learningPathId?: string;
+  moduleId?: string;
+  assessmentType?: AdaptiveAssessmentType;
+  competencyId?: string;
+  sessionId?: string;
+  requestKey: number;
+}
+
 interface AssessmentsViewProps {
   workspace: WorkspaceSnapshot;
   selectedModuleId: string | null;
+  initialPreset?: AssessmentLaunchPreset | null;
   onWorkspaceRefresh: () => Promise<void>;
   onOpenLesson?: (pathId: string, moduleId: string, lessonId: string) => void;
   onOpenRetentionReview?: (scheduleId?: string) => void;
@@ -55,6 +65,7 @@ const ASSESSMENT_TYPES: AdaptiveAssessmentType[] = [
 export function AssessmentsView({
   workspace,
   selectedModuleId,
+  initialPreset,
   onWorkspaceRefresh,
   onOpenLesson,
   onOpenRetentionReview,
@@ -144,6 +155,54 @@ export function AssessmentsView({
       setConfigCompetencyId('');
     }
   }, [pathCompetencies, configCompetencyId]);
+
+  const lastPresetKeyRef = useRef<number | null>(null);
+
+  useEffect(() => {
+    if (!initialPreset || lastPresetKeyRef.current === initialPreset.requestKey) {
+      return;
+    }
+    lastPresetKeyRef.current = initialPreset.requestKey;
+    setStudioTab('adaptive');
+    if (initialPreset.learningPathId) {
+      setSelectedPathId(initialPreset.learningPathId);
+    }
+    if (initialPreset.assessmentType) {
+      setSelectedType(initialPreset.assessmentType);
+    }
+    if (initialPreset.moduleId) {
+      setConfigModuleId(initialPreset.moduleId);
+    }
+    if (initialPreset.competencyId) {
+      setConfigCompetencyId(initialPreset.competencyId);
+    }
+
+    if (initialPreset.sessionId) {
+      const matchedSession = (workspace.adaptiveAssessmentSessions ?? []).find(
+        (s) => s.id === initialPreset.sessionId
+      );
+      if (matchedSession) {
+        hydrateSessionIntoRunner(matchedSession);
+        return;
+      }
+    }
+
+    setActiveSession(null);
+    setActiveReport(null);
+    setActiveEvaluations([]);
+    setBlueprint(null);
+    setAdaptiveError(null);
+    setConflictNotice(null);
+
+    if (initialPreset.learningPathId && initialPreset.assessmentType) {
+      void handleCreateBlueprint({
+        learningPathId: initialPreset.learningPathId,
+        assessmentType: initialPreset.assessmentType,
+        moduleId: initialPreset.moduleId,
+        competencyId: initialPreset.competencyId,
+      });
+    }
+  }, [initialPreset]);
 
   const adaptiveSessions = workspace.adaptiveAssessmentSessions ?? [];
 
@@ -820,6 +879,11 @@ export function AssessmentsView({
                                 .shortLabel
                             }{' '}
                             · {formatAssessmentStatus(sess.status)}
+                            {sess.resubmissionRequested
+                              ? ' · Resubmission requested'
+                              : sess.humanReviewId && sess.status === 'completed'
+                                ? ' · Human reviewed'
+                                : ''}
                           </div>
                         </div>
                         {sess.report && (

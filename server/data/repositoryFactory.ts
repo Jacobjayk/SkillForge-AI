@@ -61,7 +61,12 @@ export function resolveRepositoryForLearner(
       let repo = userFileRepos.get(safe);
       if (!repo) {
         repo = new FileLearningRepository(
-          path.resolve(process.cwd(), '.skillforge-data', 'users', `${safe}.json`)
+          path.resolve(process.cwd(), '.skillforge-data', 'users', `${safe}.json`),
+          {
+            id: effectiveLearner.uid,
+            email: effectiveLearner.email,
+            displayName: effectiveLearner.displayName,
+          }
         );
         userFileRepos.set(safe, repo);
       }

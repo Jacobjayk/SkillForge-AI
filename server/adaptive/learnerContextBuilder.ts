@@ -408,10 +408,10 @@ export function buildAdaptiveLearnerContext(params: {
     if (prov.richness === 'rich' && prov.independence === 'unaided' && passed) {
       richUnaidedPassCount += 1;
     }
-    if (prov.independence === 'assisted') {
+    if (prov.sourceWeight > 0 && prov.independence === 'assisted') {
       assistedOnlyCount += 1;
     }
-    if (prov.richness === 'objective_only') {
+    if (prov.sourceWeight > 0 && prov.richness === 'objective_only') {
       objectiveOnlyCount += 1;
     }
     if (

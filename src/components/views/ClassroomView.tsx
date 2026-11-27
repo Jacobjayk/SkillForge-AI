@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import {
   ArrowLeft,
   ArrowRight,
@@ -13,6 +13,7 @@ import {
   HelpCircle,
   List,
   Loader2,
+  Lock,
   MessageSquare,
   Send,
   Sparkles,
@@ -24,6 +25,8 @@ import type {
   ExplanationRequestMode,
   Lesson,
   MentorMode,
+  OrchestratorLessonContextGuidance,
+  OrchestratorRecommendation,
   PracticeMode,
   PracticeSessionPublic,
   PracticeSubmissionPayload,
@@ -37,6 +40,12 @@ import {
   pickPreferredPracticeSession,
 } from '../../utils/adaptivePracticeUi';
 import { getClassroomPresentation } from '../../utils/lessonLayout';
+import {
+  type ClassroomOrchestratorIntent,
+  getOrchestratorCtaLabel,
+  getPriorityTierLabel,
+  ORCHESTRATOR_ACTION_META,
+} from '../../utils/orchestratorUi';
 import { classifyScheduleStatus } from '../../utils/retention';
 import {
   makeTutoringClientRequestId,
@@ -60,6 +69,9 @@ interface ClassroomViewProps {
   onWorkspaceRefresh: () => Promise<void>;
   onOpenAssessment: (moduleId: string) => void;
   onOpenRetentionReview: (scheduleId?: string) => void;
+  onExecuteRecommendation?: (rec: OrchestratorRecommendation) => void;
+  orchestratorIntent?: ClassroomOrchestratorIntent | null;
+  onConsumeOrchestratorIntent?: () => void;
 }
 
 type LessonTab = 'concept' | 'examples' | 'practice';
@@ -73,6 +85,9 @@ export function ClassroomView({
   onWorkspaceRefresh,
   onOpenAssessment,
   onOpenRetentionReview,
+  onExecuteRecommendation,
+  orchestratorIntent,
+  onConsumeOrchestratorIntent,
 }: ClassroomViewProps) {
   const activePath =
     workspace.learningPaths.find((p) => p.id === selectedPathId) ??
@@ -130,6 +145,13 @@ export function ClassroomView({
     useState<PracticeBusyAction>(null);
   const [practiceError, setPracticeError] = useState<string | null>(null);
   const [practiceConflictError, setPracticeConflictError] = useState(false);
+  const [lessonGuidance, setLessonGuidance] =
+    useState<OrchestratorLessonContextGuidance | null>(null);
+  const [guidanceLoading, setGuidanceLoading] = useState(false);
+  const explanationSectionRef = useRef<HTMLDivElement | null>(null);
+  const tutorSectionRef = useRef<HTMLDivElement | null>(null);
+  const practiceSectionRef = useRef<HTMLDivElement | null>(null);
+  const lastIntentKeyRef = useRef<number | null>(null);
 
   useEffect(() => {
     setErrorMsg(null);
@@ -233,6 +255,93 @@ export function ClassroomView({
       cancelled = true;
     };
   }, [activePath?.id, activeMod?.id, activeLesson?.id, adaptiveCompId]);
+
+  useEffect(() => {
+    if (!activePath?.id || !activeMod?.id || !activeLesson?.id) {
+      setLessonGuidance(null);
+      return;
+    }
+    let cancelled = false;
+    setGuidanceLoading(true);
+    apiClient
+      .getOrchestratorPlan({
+        learningPathId: activePath.id,
+        moduleId: activeMod.id,
+        lessonId: activeLesson.id,
+        competencyId: adaptiveCompId ?? activeMod.competencyIds[0],
+      })
+      .then(({ plan }) => {
+        if (!cancelled) {
+          setLessonGuidance(plan.lessonGuidance ?? null);
+        }
+      })
+      .catch(() => {
+        if (!cancelled) {
+          setLessonGuidance(null);
+        }
+      })
+      .finally(() => {
+        if (!cancelled) setGuidanceLoading(false);
+      });
+
+    return () => {
+      cancelled = true;
+    };
+  }, [activePath?.id, activeMod?.id, activeLesson?.id, adaptiveCompId, workspace]);
+
+  useEffect(() => {
+    if (
+      !orchestratorIntent ||
+      lastIntentKeyRef.current === orchestratorIntent.requestKey ||
+      !activePath?.id ||
+      !activeMod?.id ||
+      !activeLesson?.id
+    ) {
+      return;
+    }
+    if (
+      orchestratorIntent.learningPathId !== activePath.id ||
+      orchestratorIntent.moduleId !== activeMod.id ||
+      orchestratorIntent.lessonId !== activeLesson.id
+    ) {
+      return;
+    }
+
+    lastIntentKeyRef.current = orchestratorIntent.requestKey;
+    if (orchestratorIntent.competencyId) {
+      setAdaptiveCompId(orchestratorIntent.competencyId);
+    }
+
+    if (orchestratorIntent.kind === 'explain') {
+      explanationSectionRef.current?.scrollIntoView({
+        behavior: 'smooth',
+        block: 'start',
+      });
+      void handleRequestAdaptiveExplanation(
+        orchestratorIntent.explanationMode ?? 'explain_differently'
+      );
+    } else if (orchestratorIntent.kind === 'tutor') {
+      tutorSectionRef.current?.scrollIntoView({
+        behavior: 'smooth',
+        block: 'start',
+      });
+      if (!tutorSession || tutorSession.status !== 'active') {
+        void handleStartTutorSession({});
+      }
+    } else if (orchestratorIntent.kind === 'practice') {
+      practiceSectionRef.current?.scrollIntoView({
+        behavior: 'smooth',
+        block: 'start',
+      });
+      if (!practiceSession || practiceSession.status !== 'active') {
+        void handleStartPracticeSession({
+          preferredMode: orchestratorIntent.practiceMode,
+        });
+      }
+    }
+
+    onConsumeOrchestratorIntent?.();
+  }, [orchestratorIntent, activePath?.id, activeMod?.id, activeLesson?.id]);
 
   if (!activePath || !activeMod || !activeLesson) {
     return (
@@ -1370,78 +1479,248 @@ export function ClassroomView({
             )}
           </header>
 
-          <AdaptiveExplanationPanel
-            lessonTitle={activeLesson.title}
-            moduleCompetencies={moduleCompetencies}
-            selectedCompetencyId={adaptiveCompId ?? moduleCompetencies[0]?.id}
-            onChangeCompetencyId={setAdaptiveCompId}
-            questionDraft={adaptiveQuestion}
-            onChangeQuestionDraft={setAdaptiveQuestion}
-            loading={adaptiveLoading}
-            activeRequestMode={adaptiveRequestMode}
-            error={adaptiveError}
-            response={adaptiveResponse}
-            onRequestExplanation={handleRequestAdaptiveExplanation}
-            onDismissError={() => setAdaptiveError(null)}
-            onDismissExplanation={() => setAdaptiveResponse(null)}
-          />
+          {/* Phase 4.7 Classroom Orchestrator Guidance */}
+          {(lessonGuidance || guidanceLoading) && (
+            <section
+              aria-label="Adaptive next step"
+              data-testid="classroom-orchestrator-guidance"
+              className="p-4 rounded-xl border border-white/10 bg-[#111622] space-y-3"
+            >
+              {guidanceLoading && !lessonGuidance ? (
+                <div className="flex items-center gap-2 text-xs text-slate-400">
+                  <Loader2 className="w-3.5 h-3.5 animate-spin text-blue-400" />
+                  <span>Evaluating adaptive next step...</span>
+                </div>
+              ) : (
+                lessonGuidance && (
+                  <>
+                    <div className="flex flex-col sm:flex-row sm:items-start justify-between gap-3">
+                      <div className="space-y-1.5 min-w-0">
+                        <div className="flex flex-wrap items-center gap-1.5 text-xs text-slate-400">
+                          <span
+                            className={`font-medium ${
+                              ORCHESTRATOR_ACTION_META[
+                                lessonGuidance.primaryRecommendation.actionType
+                              ].tone === 'critical'
+                                ? 'text-red-300'
+                                : ORCHESTRATOR_ACTION_META[
+                                      lessonGuidance.primaryRecommendation
+                                        .actionType
+                                    ].tone === 'amber'
+                                  ? 'text-amber-300'
+                                  : ORCHESTRATOR_ACTION_META[
+                                        lessonGuidance.primaryRecommendation
+                                          .actionType
+                                      ].tone === 'emerald'
+                                    ? 'text-emerald-300'
+                                    : 'text-blue-300'
+                            }`}
+                          >
+                            {
+                              ORCHESTRATOR_ACTION_META[
+                                lessonGuidance.primaryRecommendation.actionType
+                              ].label
+                            }
+                          </span>
+                          <span aria-hidden="true">·</span>
+                          <span>
+                            {getPriorityTierLabel(
+                              lessonGuidance.primaryRecommendation.priorityTier
+                            )}
+                          </span>
+                          {lessonGuidance.primaryRecommendation.competencyCode && (
+                            <>
+                              <span aria-hidden="true">·</span>
+                              <span className="font-mono text-slate-300">
+                                {
+                                  lessonGuidance.primaryRecommendation
+                                    .competencyCode
+                                }
+                              </span>
+                            </>
+                          )}
+                        </div>
 
-          <SocraticTutorPanel
-            lessonTitle={activeLesson.title}
-            moduleCompetencies={moduleCompetencies}
-            selectedCompetencyId={adaptiveCompId ?? moduleCompetencies[0]?.id}
-            onChangeCompetencyId={setAdaptiveCompId}
-            session={tutorSession}
-            availableSessions={tutorSessionsForLesson}
-            initialLoading={tutorLoadingList}
-            busyAction={tutorBusyAction}
-            error={tutorError}
-            conflictError={tutorConflictError}
-            onStartSession={handleStartTutorSession}
-            onSelectSession={(picked) => {
-              setTutorError(null);
-              setTutorConflictError(false);
-              setTutorSession(picked);
-            }}
-            onSubmitResponse={handleSubmitTutorResponse}
-            onRequestHint={handleRequestTutorHint}
-            onRequestExplanation={handleRequestTutorExplanation}
-            onStartVerification={handleStartTutorVerification}
-            onTogglePause={handleToggleTutorPause}
-            onReloadSession={handleReloadTutorSession}
-            onDismissError={() => {
-              setTutorError(null);
-              setTutorConflictError(false);
-            }}
-          />
+                        <h2 className="font-display text-sm font-semibold text-white">
+                          {lessonGuidance.primaryRecommendation.title}
+                        </h2>
 
-          <AdaptivePracticePanel
-            lessonTitle={activeLesson.title}
-            moduleCompetencies={moduleCompetencies}
-            selectedCompetencyId={adaptiveCompId ?? moduleCompetencies[0]?.id}
-            onChangeCompetencyId={setAdaptiveCompId}
-            session={practiceSession}
-            availableSessions={practiceSessionsForLesson}
-            initialLoading={practiceLoadingList}
-            busyAction={practiceBusyAction}
-            error={practiceError}
-            conflictError={practiceConflictError}
-            onStartSession={handleStartPracticeSession}
-            onSelectSession={(picked) => {
-              setPracticeError(null);
-              setPracticeConflictError(false);
-              setPracticeSession(picked);
-            }}
-            onSubmitAnswer={handleSubmitPracticeAnswer}
-            onRequestHint={handleRequestPracticeHint}
-            onNextExercise={handleNextPracticeExercise}
-            onUpdateStatus={handleUpdatePracticeStatus}
-            onReloadSession={handleReloadPracticeSession}
-            onDismissError={() => {
-              setPracticeError(null);
-              setPracticeConflictError(false);
-            }}
-          />
+                        <p className="text-xs text-slate-300 leading-relaxed">
+                          <span className="font-medium text-slate-100">
+                            Why this step:{' '}
+                          </span>
+                          {lessonGuidance.primaryRecommendation.rationale}
+                        </p>
+
+                        {lessonGuidance.primaryRecommendation
+                          .explanationFactors.length > 0 && (
+                          <div className="text-[11px] text-slate-400">
+                            {lessonGuidance.primaryRecommendation.explanationFactors
+                              .slice(0, 2)
+                              .join(' · ')}
+                          </div>
+                        )}
+                      </div>
+
+                      <button
+                        type="button"
+                        data-testid="classroom-orchestrator-cta"
+                        onClick={() => {
+                          const rec = lessonGuidance.primaryRecommendation;
+                          if (
+                            rec.actionType === 'alternative_explanation' &&
+                            rec.lessonId === activeLesson.id
+                          ) {
+                            explanationSectionRef.current?.scrollIntoView({
+                              behavior: 'smooth',
+                              block: 'start',
+                            });
+                            void handleRequestAdaptiveExplanation(
+                              rec.actionTarget.explanationMode ??
+                                'explain_differently'
+                            );
+                            return;
+                          }
+                          if (
+                            rec.actionType === 'socratic_tutoring' &&
+                            rec.lessonId === activeLesson.id
+                          ) {
+                            tutorSectionRef.current?.scrollIntoView({
+                              behavior: 'smooth',
+                              block: 'start',
+                            });
+                            if (!tutorSession || tutorSession.status !== 'active') {
+                              void handleStartTutorSession({});
+                            }
+                            return;
+                          }
+                          if (
+                            (rec.actionType === 'guided_practice' ||
+                              rec.actionType === 'independent_practice') &&
+                            rec.lessonId === activeLesson.id
+                          ) {
+                            practiceSectionRef.current?.scrollIntoView({
+                              behavior: 'smooth',
+                              block: 'start',
+                            });
+                            if (
+                              !practiceSession ||
+                              practiceSession.status !== 'active'
+                            ) {
+                              void handleStartPracticeSession({
+                                preferredMode:
+                                  rec.actionTarget.practiceMode ??
+                                  (rec.actionType === 'guided_practice'
+                                    ? 'guided'
+                                    : 'application'),
+                              });
+                            }
+                            return;
+                          }
+                          onExecuteRecommendation?.(rec);
+                        }}
+                        className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-lg bg-blue-600 hover:bg-blue-500 text-white text-xs font-medium whitespace-nowrap shrink-0"
+                      >
+                        <Sparkles className="w-3.5 h-3.5" />
+                        <span>
+                          {getOrchestratorCtaLabel(
+                            lessonGuidance.primaryRecommendation
+                          )}
+                        </span>
+                        <ArrowRight className="w-3.5 h-3.5" />
+                      </button>
+                    </div>
+
+                    {lessonGuidance.activeGate && (
+                      <div className="pt-2.5 border-t border-white/8 flex items-start gap-2 text-xs text-amber-200">
+                        <Lock className="w-3.5 h-3.5 text-amber-300 shrink-0 mt-0.5" />
+                        <span>{lessonGuidance.activeGate.reason}</span>
+                      </div>
+                    )}
+                  </>
+                )
+              )}
+            </section>
+          )}
+
+          <div ref={explanationSectionRef}>
+            <AdaptiveExplanationPanel
+              lessonTitle={activeLesson.title}
+              moduleCompetencies={moduleCompetencies}
+              selectedCompetencyId={adaptiveCompId ?? moduleCompetencies[0]?.id}
+              onChangeCompetencyId={setAdaptiveCompId}
+              questionDraft={adaptiveQuestion}
+              onChangeQuestionDraft={setAdaptiveQuestion}
+              loading={adaptiveLoading}
+              activeRequestMode={adaptiveRequestMode}
+              error={adaptiveError}
+              response={adaptiveResponse}
+              onRequestExplanation={handleRequestAdaptiveExplanation}
+              onDismissError={() => setAdaptiveError(null)}
+              onDismissExplanation={() => setAdaptiveResponse(null)}
+            />
+          </div>
+
+          <div ref={tutorSectionRef}>
+            <SocraticTutorPanel
+              lessonTitle={activeLesson.title}
+              moduleCompetencies={moduleCompetencies}
+              selectedCompetencyId={adaptiveCompId ?? moduleCompetencies[0]?.id}
+              onChangeCompetencyId={setAdaptiveCompId}
+              session={tutorSession}
+              availableSessions={tutorSessionsForLesson}
+              initialLoading={tutorLoadingList}
+              busyAction={tutorBusyAction}
+              error={tutorError}
+              conflictError={tutorConflictError}
+              onStartSession={handleStartTutorSession}
+              onSelectSession={(picked) => {
+                setTutorError(null);
+                setTutorConflictError(false);
+                setTutorSession(picked);
+              }}
+              onSubmitResponse={handleSubmitTutorResponse}
+              onRequestHint={handleRequestTutorHint}
+              onRequestExplanation={handleRequestTutorExplanation}
+              onStartVerification={handleStartTutorVerification}
+              onTogglePause={handleToggleTutorPause}
+              onReloadSession={handleReloadTutorSession}
+              onDismissError={() => {
+                setTutorError(null);
+                setTutorConflictError(false);
+              }}
+            />
+          </div>
+
+          <div ref={practiceSectionRef}>
+            <AdaptivePracticePanel
+              lessonTitle={activeLesson.title}
+              moduleCompetencies={moduleCompetencies}
+              selectedCompetencyId={adaptiveCompId ?? moduleCompetencies[0]?.id}
+              onChangeCompetencyId={setAdaptiveCompId}
+              session={practiceSession}
+              availableSessions={practiceSessionsForLesson}
+              initialLoading={practiceLoadingList}
+              busyAction={practiceBusyAction}
+              error={practiceError}
+              conflictError={practiceConflictError}
+              onStartSession={handleStartPracticeSession}
+              onSelectSession={(picked) => {
+                setPracticeError(null);
+                setPracticeConflictError(false);
+                setPracticeSession(picked);
+              }}
+              onSubmitAnswer={handleSubmitPracticeAnswer}
+              onRequestHint={handleRequestPracticeHint}
+              onNextExercise={handleNextPracticeExercise}
+              onUpdateStatus={handleUpdatePracticeStatus}
+              onReloadSession={handleReloadPracticeSession}
+              onDismissError={() => {
+                setPracticeError(null);
+                setPracticeConflictError(false);
+              }}
+            />
+          </div>
 
           {/* Body: Either Continuous Reading Flow OR Focused 3-Tab Sections */}
           {presentation.layoutMode === 'continuous' ? (

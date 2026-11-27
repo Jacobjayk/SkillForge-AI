@@ -401,7 +401,15 @@ export function evaluateCompetencyTransition(
     } else {
       failureStreak = 0;
       indepCount += 1;
-      if (
+      const objectiveOnly = evidence.evidenceScope === 'objective_only';
+
+      if (objectiveOnly) {
+        newStatus =
+          STATUS_RANK.demonstrated_independently > STATUS_RANK[previousStatus]
+            ? 'demonstrated_independently'
+            : previousStatus;
+        decisionReason = `Objective-only retention review passed (${clampedScore}%): capped at ${COMPETENCY_LABELS[newStatus]} (applied/open-ended retention required for Repeated/Mastery promotion).`;
+      } else if (
         indepCount >= 2 &&
         clampedScore >= 85 &&
         nextScores.practical_implementation >= 70 &&

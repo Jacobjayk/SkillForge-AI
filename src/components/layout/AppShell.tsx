@@ -3,6 +3,7 @@ import {
   Award,
   BookOpen,
   Brain,
+  ClipboardCheck,
   Compass,
   FileCheck2,
   LayoutDashboard,
@@ -27,6 +28,7 @@ interface AppShellProps {
   activePathTitle?: string;
   openGapCount: number;
   dueReviewCount: number;
+  isReviewer?: boolean;
   onOpenRetentionReview: () => void;
   children: ReactNode;
 }
@@ -40,34 +42,44 @@ interface NavGroup {
   }[];
 }
 
-const NAV_GROUPS: NavGroup[] = [
-  {
-    groupLabel: 'Overview',
-    items: [
-      { id: 'dashboard', label: 'Home', icon: LayoutDashboard },
-      { id: 'paths', label: 'Paths', icon: MapIcon },
-      { id: 'explore', label: 'Subjects', icon: Compass },
-    ],
-  },
-  {
-    groupLabel: 'Study',
-    items: [
-      { id: 'classroom', label: 'Classroom', icon: BookOpen },
-      { id: 'labs', label: 'Coding Labs', icon: TerminalSquare },
-      { id: 'assessments', label: 'Assessments', icon: FileCheck2 },
-    ],
-  },
-  {
-    groupLabel: 'Growth',
-    items: [
-      { id: 'progress', label: 'Progress', icon: Award },
-      { id: 'mentor', label: 'AI Mentor', icon: MessageSquareCode },
-      { id: 'settings', label: 'Settings', icon: Settings },
-    ],
-  },
-];
-
-const ALL_NAV_ITEMS = NAV_GROUPS.flatMap((g) => g.items);
+function buildNavGroups(isReviewer: boolean): NavGroup[] {
+  return [
+    {
+      groupLabel: 'Overview',
+      items: [
+        { id: 'dashboard', label: 'Home', icon: LayoutDashboard },
+        { id: 'paths', label: 'Paths', icon: MapIcon },
+        { id: 'explore', label: 'Subjects', icon: Compass },
+      ],
+    },
+    {
+      groupLabel: 'Study',
+      items: [
+        { id: 'classroom', label: 'Classroom', icon: BookOpen },
+        { id: 'labs', label: 'Coding Labs', icon: TerminalSquare },
+        { id: 'assessments', label: 'Assessments', icon: FileCheck2 },
+        { id: 'retention', label: 'Retention', icon: Brain },
+        ...(isReviewer
+          ? [
+              {
+                id: 'reviews' as NavSection,
+                label: 'Human Reviews',
+                icon: ClipboardCheck,
+              },
+            ]
+          : []),
+      ],
+    },
+    {
+      groupLabel: 'Growth',
+      items: [
+        { id: 'progress', label: 'Progress', icon: Award },
+        { id: 'mentor', label: 'AI Mentor', icon: MessageSquareCode },
+        { id: 'settings', label: 'Settings', icon: Settings },
+      ],
+    },
+  ];
+}
 
 export function AppShell({
   activeSection,
@@ -77,6 +89,7 @@ export function AppShell({
   activePathTitle,
   openGapCount,
   dueReviewCount,
+  isReviewer = false,
   onOpenRetentionReview,
   children,
 }: AppShellProps) {
@@ -90,7 +103,10 @@ export function AppShell({
     clearAuthError,
   } = useAuth();
 
-  const activeNav = ALL_NAV_ITEMS.find((item) => item.id === activeSection);
+  const navGroups = buildNavGroups(isReviewer);
+  const activeNav = navGroups
+    .flatMap((g) => g.items)
+    .find((item) => item.id === activeSection);
 
   useEffect(() => {
     if (!mobileMenuOpen) return;
@@ -122,7 +138,7 @@ export function AppShell({
         aria-label="Primary navigation"
         className="flex-1 overflow-y-auto px-3 py-5 space-y-6"
       >
-        {NAV_GROUPS.map((group) => (
+        {navGroups.map((group) => (
           <div key={group.groupLabel} className="space-y-1">
             <div className="px-3 pb-1 text-xs font-medium text-slate-500">
               {group.groupLabel}

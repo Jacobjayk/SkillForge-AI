@@ -280,39 +280,71 @@ export function mapAssessmentCompetencyToEvidenceSpec(params: {
   const anySelfAssisted =
     session.selfReportedAssisted ||
     itemEvals.some((e) => responses[e.itemId]?.selfReportedAssisted);
-  const assisted = anyHintsUsed || anySelfAssisted;
+  const anyReferenceViewed = itemEvals.some((e) =>
+    Boolean(responses[e.itemId]?.referenceMaterialViewed)
+  );
+  const assisted = anyHintsUsed || anySelfAssisted || anyReferenceViewed;
   const independent = !assisted && itemsAnswered > 0;
 
-  const answeredEvals = itemEvals.filter((e) => e.answered);
-  const objectiveOnly =
-    answeredEvals.length > 0 &&
-    answeredEvals.every((e) => OBJECTIVE_ONLY_FORMATS.has(e.format));
+  const isSecurityBlockedItem = (e: AssessmentItemEvaluation): boolean =>
+    e.verificationMethod === 'sandbox_execution' &&
+    (e.sandboxSummary?.status === 'security_blocked' ||
+      e.sandboxSummary?.executed === false);
 
-  const sandboxExecuted = answeredEvals.some(
-    (e) => e.verificationMethod === 'sandbox_execution'
+  const isSandboxExecutedItem = (e: AssessmentItemEvaluation): boolean =>
+    e.verificationMethod === 'sandbox_execution' && !isSecurityBlockedItem(e);
+
+  const answeredEvals = itemEvals.filter((e) => e.answered);
+  const executableAnsweredEvals = answeredEvals.filter(
+    (e) => !isSecurityBlockedItem(e)
   );
-  const practicalOrExecutionVerified = sandboxExecuted;
-  const substantiveReasoning = answeredEvals.some(
+  const passedEvals = executableAnsweredEvals.filter((e) => e.passed);
+  const passedSandboxEvals = passedEvals.filter(isSandboxExecutedItem);
+  const passedSubstantiveEvals = passedEvals.filter(
     (e) =>
       !OBJECTIVE_ONLY_FORMATS.has(e.format) &&
       e.verificationMethod !== 'unanswered' &&
       e.verificationMethod !== 'needs_review'
   );
 
+  const demonstratedUnderstanding =
+    itemsAnswered > 0 &&
+    executableAnsweredEvals.length > 0 &&
+    itemsRequiringReview === 0 &&
+    scorePercent >= passThresholdPercent;
+
+  // On a passing competency slice, only items that were actually passed can elevate
+  // provenance above objective_only or claim practical/sandbox verification.
+  const objectiveOnly = demonstratedUnderstanding
+    ? passedSubstantiveEvals.length === 0
+    : executableAnsweredEvals.length > 0 &&
+      executableAnsweredEvals.every((e) => OBJECTIVE_ONLY_FORMATS.has(e.format));
+
+  const sandboxExecuted = demonstratedUnderstanding
+    ? passedSandboxEvals.length > 0
+    : executableAnsweredEvals.some(isSandboxExecutedItem);
+
+  const practicalOrExecutionVerified =
+    demonstratedUnderstanding && passedSandboxEvals.length > 0;
+
+  const substantiveReasoning = demonstratedUnderstanding
+    ? passedSubstantiveEvals.length > 0
+    : executableAnsweredEvals.some(
+        (e) =>
+          !OBJECTIVE_ONLY_FORMATS.has(e.format) &&
+          e.verificationMethod !== 'unanswered' &&
+          e.verificationMethod !== 'needs_review'
+      );
+
   const hasNovelTransferPass =
     independent &&
     itemsRequiringReview === 0 &&
-    answeredEvals.some((e) => {
+    passedSubstantiveEvals.some((e) => {
       const item = session.items.find((it) => it.id === e.itemId);
-      return Boolean(item?.requiresTransferNovelty && e.passed);
+      return Boolean(item?.requiresTransferNovelty);
     });
   const supportsTransfer =
-    hasNovelTransferPass && !objectiveOnly && scorePercent >= passThresholdPercent;
-
-  const demonstratedUnderstanding =
-    itemsAnswered > 0 &&
-    itemsRequiringReview === 0 &&
-    scorePercent >= passThresholdPercent;
+    hasNovelTransferPass && !objectiveOnly && demonstratedUnderstanding;
 
   const additionalAssessmentRequired =
     itemsRequiringReview > 0 ||
@@ -335,11 +367,12 @@ export function mapAssessmentCompetencyToEvidenceSpec(params: {
         ? 'practical_lab'
         : 'assessment';
 
-  let verificationType: CompetencyEvidence['verificationType'] = sandboxExecuted
-    ? 'sandbox_execution'
-    : objectiveOnly
-      ? 'deterministic'
-      : 'ai_rubric';
+  let verificationType: CompetencyEvidence['verificationType'] =
+    sandboxExecuted && !objectiveOnly
+      ? 'sandbox_execution'
+      : objectiveOnly
+        ? 'deterministic'
+        : 'ai_rubric';
 
   const evidenceScope: EvidenceScopeHint = objectiveOnly
     ? 'objective_only'
@@ -350,7 +383,7 @@ export function mapAssessmentCompetencyToEvidenceSpec(params: {
     dimension = 'transfer_unfamiliar';
   } else if (session.assessmentType === 'retention') {
     dimension = 'knowledge_retention';
-  } else if (sandboxExecuted) {
+  } else if (sandboxExecuted && !objectiveOnly) {
     dimension = 'practical_implementation';
   } else if (substantiveReasoning) {
     dimension = 'explanation_reasoning';
@@ -358,10 +391,18 @@ export function mapAssessmentCompetencyToEvidenceSpec(params: {
     dimension = 'conceptual_understanding';
   }
 
+  const hasUnexecutedCode = executableAnsweredEvals.some(
+    (e) => e.verificationMethod === 'ai_advisory_unexecuted'
+  );
+
   if (itemsAnswered === 0) {
     shouldRecord = false;
     reason =
       'All items for this competency were left unanswered; no competency evidence recorded.';
+  } else if (executableAnsweredEvals.length === 0) {
+    shouldRecord = false;
+    reason =
+      'All answered coding items were blocked by sandbox security policy before execution; no competency evidence recorded.';
   } else if (itemsRequiringReview === itemsAnswered) {
     shouldRecord = false;
     reason =
@@ -371,26 +412,28 @@ export function mapAssessmentCompetencyToEvidenceSpec(params: {
     reason =
       'One or more items require review due to low evaluation confidence; passing evidence withheld pending verification.';
   } else if (assisted) {
-    reason = `Recorded as assisted ${sourceType} evidence (${evidenceScope}); Phase 4.0 caps confidence <= 70 and blocks independent mastery promotion.`;
+    const assistSources: string[] = [];
+    if (anyHintsUsed) assistSources.push('hints');
+    if (anyReferenceViewed) assistSources.push('reference materials');
+    if (anySelfAssisted) assistSources.push('self-reported assistance');
+    reason = `Recorded as assisted ${sourceType} evidence (${evidenceScope}; ${assistSources.join(', ')}); Phase 4.0 caps confidence <= 70 and blocks independent mastery promotion.`;
   } else if (objectiveOnly) {
     reason = `Recorded as objective-only ${sourceType} evidence (Phase 4.0 caps confidence <= 65 and blocks independent mastery promotion).`;
   } else if (sandboxExecuted) {
     reason = `Recorded as independent sandbox-verified ${sourceType} evidence (${dimension}). Mastery remains governed by Phase 4.0 repetition, transfer, and retention rules.`;
   } else {
-    const hasUnexecutedCode = answeredEvals.some(
-      (e) => e.verificationMethod === 'ai_advisory_unexecuted'
-    );
     reason = hasUnexecutedCode
       ? `Recorded as independent AI-rubric ${sourceType} evidence (code was NOT executed in a runtime; cannot be counted as sandbox execution).`
       : `Recorded as independent ${sourceType} evidence (${dimension}, ${verificationType}). Mastery remains governed by Phase 4.0 safeguards.`;
   }
 
-  const passedForEvidence =
-    shouldRecord &&
-    scorePercent >= passThresholdPercent &&
-    itemsRequiringReview === 0;
+  const passedForEvidence = shouldRecord && demonstratedUnderstanding;
 
-  const summary = `[${competencyCode}] Adaptive ${session.assessmentType.replace(/_/g, ' ')} assessment (${scorePercent}%, ${assisted ? 'assisted' : 'independent'}, ${evidenceScope}, ${verificationType}).`;
+  const unexecutedNote =
+    hasUnexecutedCode && verificationType !== 'sandbox_execution'
+      ? ' [AI advisory review — code not executed]'
+      : '';
+  const summary = `[${competencyCode}] Adaptive ${session.assessmentType.replace(/_/g, ' ')} assessment (${scorePercent}%, ${assisted ? 'assisted' : 'independent'}, ${evidenceScope}, ${verificationType})${unexecutedNote}.`;
 
   return {
     competencySummary: {
@@ -715,7 +758,10 @@ export async function evaluateAdaptiveAssessmentSession(params: {
       e.verificationMethod === 'numeric_tolerance'
   ).length;
   const sandboxExecutedItemCount = itemEvaluations.filter(
-    (e) => e.verificationMethod === 'sandbox_execution'
+    (e) =>
+      e.verificationMethod === 'sandbox_execution' &&
+      e.sandboxSummary?.status !== 'security_blocked' &&
+      e.sandboxSummary?.executed !== false
   ).length;
   const aiUnexecutedCodeItemCount = itemEvaluations.filter(
     (e) => e.verificationMethod === 'ai_advisory_unexecuted'
@@ -729,6 +775,7 @@ export async function evaluateAdaptiveAssessmentSession(params: {
   const independentCompletion =
     !session.selfReportedAssisted &&
     hintsUsedCount === 0 &&
+    referenceMaterialsViewedCount === 0 &&
     !Object.values(session.responses).some((r) => r.selfReportedAssisted);
 
   const completionConditions: AssessmentCompletionConditionsSummary = {
@@ -770,12 +817,21 @@ export async function evaluateAdaptiveAssessmentSession(params: {
     independentCompletion;
   if (session.blueprint.conditions.independentCompletionRequired) {
     passingCriteriaDetails.push(
-      `Independent completion required: ${independentCompletion ? 'Met' : 'Not met (assistance or hints recorded)'}.`
+      `Independent completion required: ${independentCompletion ? 'Met' : 'Not met (assistance, hints, or reference materials recorded)'}.`
     );
   }
 
   const hasRichPass = itemEvaluations.some(
-    (e) => !OBJECTIVE_ONLY_FORMATS.has(e.format) && e.passed
+    (e) =>
+      !OBJECTIVE_ONLY_FORMATS.has(e.format) &&
+      e.passed &&
+      e.verificationMethod !== 'unanswered' &&
+      e.verificationMethod !== 'needs_review' &&
+      !(
+        e.verificationMethod === 'sandbox_execution' &&
+        (e.sandboxSummary?.status === 'security_blocked' ||
+          e.sandboxSummary?.executed === false)
+      )
   );
   const richMet =
     !session.blueprint.scoringRules.requireRichEvidenceForPass || hasRichPass;

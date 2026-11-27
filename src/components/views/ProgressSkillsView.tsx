@@ -25,6 +25,7 @@ interface ProgressSkillsViewProps {
   onResolveGap: (gapId: string, resolved: boolean) => void;
   onOpenLesson: (pathId: string, moduleId: string, lessonId: string) => void;
   onOpenRetentionReview: (scheduleId?: string) => void;
+  onOpenRetentionStudio?: () => void;
 }
 
 const ORDERED_DIMENSIONS: EvidenceDimension[] = [
@@ -62,6 +63,7 @@ export function ProgressSkillsView({
   onResolveGap,
   onOpenLesson,
   onOpenRetentionReview,
+  onOpenRetentionStudio,
 }: ProgressSkillsViewProps) {
   const [activeTab, setActiveTab] = useState<ProgressTab>('skills');
   const [expandedCompId, setExpandedCompId] = useState<string | null>(null);
@@ -351,15 +353,26 @@ export function ProgressSkillsView({
                 Passing fresh recall checks lengthens review intervals; missing checks shortens intervals to reinforce memory.
               </p>
             </div>
-            {schedules.length > 0 && (
-              <button
-                type="button"
-                onClick={() => onOpenRetentionReview(schedules[0].id)}
-                className="px-3.5 py-1.5 rounded-lg bg-blue-600 hover:bg-blue-500 text-white text-xs font-medium whitespace-nowrap"
-              >
-                Start Next Review
-              </button>
-            )}
+            <div className="flex flex-wrap items-center gap-2">
+              {onOpenRetentionStudio && (
+                <button
+                  type="button"
+                  onClick={onOpenRetentionStudio}
+                  className="px-3.5 py-1.5 rounded-lg border border-white/12 hover:bg-white/5 text-slate-200 text-xs font-medium whitespace-nowrap"
+                >
+                  Open Retention Studio
+                </button>
+              )}
+              {schedules.length > 0 && (
+                <button
+                  type="button"
+                  onClick={() => onOpenRetentionReview(schedules[0].id)}
+                  className="px-3.5 py-1.5 rounded-lg bg-blue-600 hover:bg-blue-500 text-white text-xs font-medium whitespace-nowrap"
+                >
+                  Start Next Review
+                </button>
+              )}
+            </div>
           </div>
 
           {schedules.length === 0 ? (
@@ -476,7 +489,7 @@ export function ProgressSkillsView({
           <div className="space-y-6">
             <section className="p-5 rounded-xl border border-white/10 bg-[#111622] space-y-3">
               <h2 className="font-display text-base font-semibold text-white">
-                Verified Evidence Log
+                Evidence &amp; Verification Log
               </h2>
               {workspace.competencyEvidence.length === 0 ? (
                 <p className="text-sm text-slate-400">
@@ -485,28 +498,65 @@ export function ProgressSkillsView({
               ) : (
                 <div className="divide-y divide-white/8">
                   {workspace.competencyEvidence.slice(0, 6).map((ev) => {
+                    const isUnexecutedCodeReview =
+                      ev.verificationType === 'ai_rubric' &&
+                      /code\s+(?:was\s+)?not\s+executed/i.test(ev.summary);
                     const typeLabel =
                       ev.verificationType === 'sandbox_execution'
                         ? 'Sandbox execution'
                         : ev.verificationType === 'deterministic'
-                          ? 'Quiz check'
+                          ? 'Deterministic check'
                           : ev.verificationType === 'ai_rubric'
-                            ? 'AI rubric'
-                            : 'Self-check';
+                            ? isUnexecutedCodeReview
+                              ? 'AI static review (unexecuted)'
+                              : 'AI rubric'
+                            : 'Self-check (unverified)';
+                    const scopeLabel =
+                      ev.evidenceScope === 'objective_only'
+                        ? 'Objective-only'
+                        : ev.evidenceScope === 'mixed_or_practical'
+                          ? 'Substantive / Practical'
+                          : 'Legacy / Unscoped';
+                    const isUnverifiedSelfCheck =
+                      ev.verificationType === 'self_check';
+                    const passedFlag =
+                      typeof ev.passed === 'boolean'
+                        ? ev.passed
+                        : ev.score >= 75;
+                    const isVerifiedPass = !isUnverifiedSelfCheck && passedFlag;
+                    const outcomeLabel = isUnverifiedSelfCheck
+                      ? 'Unverified'
+                      : passedFlag
+                        ? 'Passed'
+                        : 'Not passed';
+
                     return (
                       <div key={ev.id} className="py-3 text-xs space-y-1">
                         <div className="flex items-center justify-between gap-2">
-                          <span className="inline-flex items-center gap-1.5 text-slate-200 font-medium">
-                            <ShieldCheck className="w-3.5 h-3.5 text-blue-400 shrink-0" />
-                            <span>
+                          <span className="inline-flex items-center gap-1.5 text-slate-200 font-medium min-w-0">
+                            {isVerifiedPass ? (
+                              <ShieldCheck className="w-3.5 h-3.5 text-emerald-400 shrink-0" />
+                            ) : (
+                              <AlertTriangle className="w-3.5 h-3.5 text-amber-400 shrink-0" />
+                            )}
+                            <span className="truncate">
                               {typeLabel} ·{' '}
                               {ev.assisted ? 'Assisted' : 'Independent'}
                             </span>
                           </span>
-                          <span className="font-mono tabular-nums text-slate-300">
-                            {ev.score}%
+                          <span
+                            className={`font-mono tabular-nums shrink-0 ${
+                              isVerifiedPass
+                                ? 'text-emerald-300'
+                                : 'text-amber-300'
+                            }`}
+                          >
+                            {outcomeLabel} · {ev.score}%
                           </span>
                         </div>
+                        <p className="text-[11px] text-slate-400">
+                          {scopeLabel}
+                        </p>
                         <p className="text-slate-300">{ev.summary}</p>
                       </div>
                     );

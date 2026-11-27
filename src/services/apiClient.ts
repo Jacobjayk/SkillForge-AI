@@ -17,12 +17,22 @@ import type {
   Competency,
   CompetencyEvidence,
   CreateAssessmentBlueprintRequest,
+  CreateRetentionRevisionSessionRequest,
   DiagnosticTurnResponse,
+  HumanReviewActionResponse,
+  HumanReviewAuditEvent,
+  HumanReviewDecision,
+  HumanReviewDetailResponse,
+  HumanReviewItemAdjustment,
+  HumanReviewLearnerStatusSummary,
+  HumanReviewRecord,
+  HumanReviewStatus,
   KnowledgeGap,
   LabExercise,
   LabFile,
   LabLanguage,
   LabSubmission,
+  LearnerOrchestrationPlan,
   LearnerProfile,
   LearnerProgressRecord,
   LearningPath,
@@ -35,6 +45,11 @@ import type {
   PracticeSessionPublic,
   PracticeSessionStatus,
   RequestPracticeHintRequest,
+  RetentionPlanResponse,
+  RetentionRevisionActionResponse,
+  RetentionRevisionSessionMode,
+  RetentionRevisionSessionPublic,
+  RetentionRevisionSessionStatus,
   ReviewAttempt,
   ReviewFormat,
   ReviewPrompt,
@@ -46,6 +61,7 @@ import type {
   StartTutoringSessionRequest,
   SubmitAdaptiveAssessmentRequest,
   SubmitPracticeAnswerRequest,
+  SubmitRetentionRevisionRequest,
   SubmitTutoringResponseRequest,
   TopicCoverageReport,
   TutoringSession,
@@ -578,6 +594,181 @@ export const apiClient = {
     );
   },
 
+  // --- Phase 4.5B: Human Review Backend ---
+
+  getAssessmentSessionReview(sessionId: string): Promise<{
+    sessionId: string;
+    status: AdaptiveAssessmentStatus;
+    humanReview: HumanReviewLearnerStatusSummary | null;
+  }> {
+    return request(
+      `/api/adaptive-assessments/sessions/${encodeURIComponent(sessionId)}/review`
+    );
+  },
+
+  listHumanReviews(filter?: {
+    status?: HumanReviewStatus;
+    learnerUserId?: string;
+    learningPathId?: string;
+    competencyId?: string;
+    assessmentSessionId?: string;
+    escalated?: boolean;
+    assignedToMe?: boolean;
+    limit?: number;
+  }): Promise<{ reviews: HumanReviewRecord[] }> {
+    const qs = new URLSearchParams();
+    if (filter?.status) qs.set('status', filter.status);
+    if (filter?.learnerUserId) qs.set('learnerUserId', filter.learnerUserId);
+    if (filter?.learningPathId) qs.set('learningPathId', filter.learningPathId);
+    if (filter?.competencyId) qs.set('competencyId', filter.competencyId);
+    if (filter?.assessmentSessionId) {
+      qs.set('assessmentSessionId', filter.assessmentSessionId);
+    }
+    if (typeof filter?.escalated === 'boolean') {
+      qs.set('escalated', String(filter.escalated));
+    }
+    if (filter?.assignedToMe) {
+      qs.set('assignedToMe', 'true');
+    }
+    if (typeof filter?.limit === 'number') {
+      qs.set('limit', String(filter.limit));
+    }
+    const query = qs.toString();
+    return request(`/api/adaptive-assessments/reviews${query ? `?${query}` : ''}`);
+  },
+
+  getHumanReviewDetail(reviewId: string): Promise<HumanReviewDetailResponse> {
+    return request(
+      `/api/adaptive-assessments/reviews/${encodeURIComponent(reviewId)}`
+    );
+  },
+
+  getHumanReviewHistory(reviewId: string): Promise<{
+    reviewId: string;
+    status: HumanReviewStatus;
+    decision: HumanReviewDecision | null;
+    auditEvents: HumanReviewAuditEvent[];
+  }> {
+    return request(
+      `/api/adaptive-assessments/reviews/${encodeURIComponent(reviewId)}/history`
+    );
+  },
+
+  claimHumanReview(
+    reviewId: string,
+    payload?: { expectedVersion?: number; clientRequestId?: string }
+  ): Promise<HumanReviewActionResponse> {
+    return request(
+      `/api/adaptive-assessments/reviews/${encodeURIComponent(reviewId)}/claim`,
+      {
+        method: 'POST',
+        body: JSON.stringify(payload ?? {}),
+      }
+    );
+  },
+
+  startHumanReview(
+    reviewId: string,
+    payload?: { expectedVersion?: number; clientRequestId?: string }
+  ): Promise<HumanReviewActionResponse> {
+    return request(
+      `/api/adaptive-assessments/reviews/${encodeURIComponent(reviewId)}/start-review`,
+      {
+        method: 'POST',
+        body: JSON.stringify(payload ?? {}),
+      }
+    );
+  },
+
+  resolveHumanReview(
+    reviewId: string,
+    payload: {
+      decision: HumanReviewDecision;
+      rationale: string;
+      itemAdjustments?: HumanReviewItemAdjustment[];
+      resubmissionInstructions?: string;
+      expectedVersion?: number;
+      clientRequestId?: string;
+    }
+  ): Promise<HumanReviewActionResponse> {
+    return request(
+      `/api/adaptive-assessments/reviews/${encodeURIComponent(reviewId)}/resolve`,
+      {
+        method: 'POST',
+        body: JSON.stringify(payload),
+      }
+    );
+  },
+
+  requestHumanReviewResubmission(
+    reviewId: string,
+    payload: {
+      rationale: string;
+      resubmissionInstructions?: string;
+      expectedVersion?: number;
+      clientRequestId?: string;
+    }
+  ): Promise<HumanReviewActionResponse> {
+    return request(
+      `/api/adaptive-assessments/reviews/${encodeURIComponent(reviewId)}/request-resubmission`,
+      {
+        method: 'POST',
+        body: JSON.stringify(payload),
+      }
+    );
+  },
+
+  escalateHumanReview(
+    reviewId: string,
+    payload: {
+      rationale: string;
+      expectedVersion?: number;
+      clientRequestId?: string;
+    }
+  ): Promise<HumanReviewActionResponse> {
+    return request(
+      `/api/adaptive-assessments/reviews/${encodeURIComponent(reviewId)}/escalate`,
+      {
+        method: 'POST',
+        body: JSON.stringify(payload),
+      }
+    );
+  },
+
+  dismissHumanReview(
+    reviewId: string,
+    payload: {
+      rationale: string;
+      expectedVersion?: number;
+      clientRequestId?: string;
+    }
+  ): Promise<HumanReviewActionResponse> {
+    return request(
+      `/api/adaptive-assessments/reviews/${encodeURIComponent(reviewId)}/dismiss`,
+      {
+        method: 'POST',
+        body: JSON.stringify(payload),
+      }
+    );
+  },
+
+  cancelHumanReview(
+    reviewId: string,
+    payload: {
+      rationale: string;
+      expectedVersion?: number;
+      clientRequestId?: string;
+    }
+  ): Promise<HumanReviewActionResponse> {
+    return request(
+      `/api/adaptive-assessments/reviews/${encodeURIComponent(reviewId)}/cancel`,
+      {
+        method: 'POST',
+        body: JSON.stringify(payload),
+      }
+    );
+  },
+
   resolveGap(gapId: string, resolved: boolean): Promise<KnowledgeGap[]> {
     return request<KnowledgeGap[]>(
       `/api/gaps/${encodeURIComponent(gapId)}`,
@@ -638,6 +829,101 @@ export const apiClient = {
     );
   },
 
+  // --- Phase 4.6: Long-Term Retention & Adaptive Reassessment ---
+
+  getRetentionPlan(learningPathId?: string): Promise<RetentionPlanResponse> {
+    const qs = new URLSearchParams();
+    if (learningPathId) qs.set('learningPathId', learningPathId);
+    const query = qs.toString();
+    return request<RetentionPlanResponse>(
+      `/api/retention/plan${query ? `?${query}` : ''}`
+    );
+  },
+
+  createRetentionRevisionSession(
+    payload: CreateRetentionRevisionSessionRequest
+  ): Promise<RetentionRevisionActionResponse> {
+    return request<RetentionRevisionActionResponse>('/api/retention/sessions', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    });
+  },
+
+  listRetentionRevisionSessions(filter?: {
+    learningPathId?: string;
+    workflowMode?: RetentionRevisionSessionMode;
+    status?: RetentionRevisionSessionStatus;
+    limit?: number;
+  }): Promise<{ sessions: RetentionRevisionSessionPublic[] }> {
+    const qs = new URLSearchParams();
+    if (filter?.learningPathId) qs.set('learningPathId', filter.learningPathId);
+    if (filter?.workflowMode) qs.set('workflowMode', filter.workflowMode);
+    if (filter?.status) qs.set('status', filter.status);
+    if (typeof filter?.limit === 'number') {
+      qs.set('limit', String(filter.limit));
+    }
+    const query = qs.toString();
+    return request<{ sessions: RetentionRevisionSessionPublic[] }>(
+      `/api/retention/sessions${query ? `?${query}` : ''}`
+    );
+  },
+
+  getRetentionRevisionSession(
+    sessionId: string
+  ): Promise<RetentionRevisionActionResponse> {
+    return request<RetentionRevisionActionResponse>(
+      `/api/retention/sessions/${encodeURIComponent(sessionId)}`
+    );
+  },
+
+  requestRetentionRevisionHint(
+    sessionId: string,
+    payload?: {
+      slotIndex?: number;
+      requestWorkedSolution?: boolean;
+      expectedVersion?: number;
+      clientRequestId?: string;
+    }
+  ): Promise<RetentionRevisionActionResponse> {
+    return request<RetentionRevisionActionResponse>(
+      `/api/retention/sessions/${encodeURIComponent(sessionId)}/hint`,
+      {
+        method: 'POST',
+        body: JSON.stringify(payload ?? {}),
+      }
+    );
+  },
+
+  submitRetentionRevisionAttempt(
+    sessionId: string,
+    payload: SubmitRetentionRevisionRequest
+  ): Promise<RetentionRevisionActionResponse> {
+    return request<RetentionRevisionActionResponse>(
+      `/api/retention/sessions/${encodeURIComponent(sessionId)}/submit`,
+      {
+        method: 'POST',
+        body: JSON.stringify(payload),
+      }
+    );
+  },
+
+  updateRetentionRevisionSessionStatus(
+    sessionId: string,
+    payload: {
+      action: 'complete' | 'abandon' | 'resume';
+      expectedVersion?: number;
+      clientRequestId?: string;
+    }
+  ): Promise<RetentionRevisionActionResponse> {
+    return request<RetentionRevisionActionResponse>(
+      `/api/retention/sessions/${encodeURIComponent(sessionId)}/status`,
+      {
+        method: 'POST',
+        body: JSON.stringify(payload),
+      }
+    );
+  },
+
   // --- Stage 5: Practical Sandboxed Coding Labs ---
 
   getLabExercises(): Promise<{
@@ -655,6 +941,7 @@ export const apiClient = {
     files: LabFile[];
     learningPathId?: string;
     competencyId?: string;
+    assisted?: boolean;
   }): Promise<{
     submission: LabSubmission;
     evidence?: CompetencyEvidence;
@@ -718,5 +1005,22 @@ export const apiClient = {
       method: 'POST',
       body: JSON.stringify(payload),
     });
+  },
+
+  getOrchestratorPlan(params?: {
+    learningPathId?: string;
+    moduleId?: string;
+    lessonId?: string;
+    competencyId?: string;
+  }): Promise<{ plan: LearnerOrchestrationPlan }> {
+    const qs = new URLSearchParams();
+    if (params?.learningPathId) qs.set('learningPathId', params.learningPathId);
+    if (params?.moduleId) qs.set('moduleId', params.moduleId);
+    if (params?.lessonId) qs.set('lessonId', params.lessonId);
+    if (params?.competencyId) qs.set('competencyId', params.competencyId);
+    const query = qs.toString();
+    return request<{ plan: LearnerOrchestrationPlan }>(
+      `/api/orchestrator/recommendation${query ? `?${query}` : ''}`
+    );
   },
 };

@@ -3,22 +3,32 @@ import { AlertCircle, Loader2 } from 'lucide-react';
 import type {
   LearningPath,
   NavSection,
+  OrchestratorRecommendation,
   WorkspaceSnapshot,
 } from '../shared/types';
 import { LearningJourneyArchitect } from './components/architect/LearningJourneyArchitect';
 import { AppShell } from './components/layout/AppShell';
 import { RetentionReviewModal } from './components/retention/RetentionReviewModal';
-import { AssessmentsView } from './components/views/AssessmentsView';
+import {
+  AssessmentsView,
+  type AssessmentLaunchPreset,
+} from './components/views/AssessmentsView';
 import { ClassroomView } from './components/views/ClassroomView';
 import { CodingLabsView } from './components/views/CodingLabsView';
 import { DashboardView } from './components/views/DashboardView';
 import { ExploreSubjectsView } from './components/views/ExploreSubjectsView';
+import { HumanReviewsView } from './components/views/HumanReviewsView';
 import { LearningPathsView } from './components/views/LearningPathsView';
 import { MentorView } from './components/views/MentorView';
 import { ProgressSkillsView } from './components/views/ProgressSkillsView';
+import { RetentionView } from './components/views/RetentionView';
 import { SettingsView } from './components/views/SettingsView';
 import { useAuth } from './context/AuthContext';
 import { apiClient } from './services/apiClient';
+import {
+  type ClassroomOrchestratorIntent,
+  resolveLessonTargetForRecommendation,
+} from './utils/orchestratorUi';
 import { classifyScheduleStatus } from './utils/retention';
 
 export default function App() {
@@ -41,6 +51,10 @@ export default function App() {
   const [selectedPathId, setSelectedPathId] = useState<string | null>(null);
   const [selectedModuleId, setSelectedModuleId] = useState<string | null>(null);
   const [selectedLessonId, setSelectedLessonId] = useState<string | null>(null);
+  const [assessmentPreset, setAssessmentPreset] =
+    useState<AssessmentLaunchPreset | null>(null);
+  const [classroomIntent, setClassroomIntent] =
+    useState<ClassroomOrchestratorIntent | null>(null);
 
   const loadWorkspace = useCallback(async () => {
     try {
@@ -77,6 +91,16 @@ export default function App() {
     }
   }, [authReady, firebaseUser?.uid, loadWorkspace]);
 
+  const canAccessReviews = Boolean(
+    workspace?.capabilities?.isReviewer || workspace?.capabilities?.isAdmin
+  );
+
+  useEffect(() => {
+    if (workspace && activeSection === 'reviews' && !canAccessReviews) {
+      setActiveSection('dashboard');
+    }
+  }, [workspace, activeSection, canAccessReviews]);
+
   const openJourneyArchitect = (prefill = '') => {
     setArchitectPrompt(prefill);
     setArchitectOpen(true);
@@ -101,6 +125,128 @@ export default function App() {
   const handleOpenAssessment = (moduleId: string) => {
     setSelectedModuleId(moduleId);
     setActiveSection('assessments');
+  };
+
+  const handleLaunchFormalRetentionAssessment = (
+    learningPathId: string,
+    competencyId?: string
+  ) => {
+    setAssessmentPreset({
+      learningPathId,
+      assessmentType: 'retention',
+      competencyId,
+      requestKey: Date.now(),
+    });
+    setActiveSection('assessments');
+  };
+
+  const handleExecuteOrchestratorRecommendation = (
+    rec: OrchestratorRecommendation
+  ) => {
+    if (!workspace) return;
+    const target = rec.actionTarget;
+    const nowKey = Date.now();
+
+    if (rec.actionType === 'human_review_followup') {
+      if (target.moduleId) setSelectedModuleId(target.moduleId);
+      setAssessmentPreset({
+        learningPathId: target.learningPathId,
+        moduleId: target.moduleId,
+        assessmentType: target.assessmentType ?? 'module',
+        competencyId: target.competencyId,
+        sessionId: target.assessmentSessionId,
+        requestKey: nowKey,
+      });
+      setActiveSection('assessments');
+      return;
+    }
+
+    if (
+      rec.actionType === 'formal_assessment' ||
+      rec.actionType === 'transfer_assessment' ||
+      (rec.actionType === 'retention_revision' &&
+        target.assessmentType === 'retention') ||
+      (rec.actionType === 'progress_next_objective' &&
+        target.assessmentType === 'final_mastery')
+    ) {
+      if (target.moduleId) setSelectedModuleId(target.moduleId);
+      setAssessmentPreset({
+        learningPathId: target.learningPathId,
+        moduleId: target.moduleId,
+        assessmentType:
+          target.assessmentType ??
+          (rec.actionType === 'transfer_assessment' ? 'transfer' : 'module'),
+        competencyId: target.competencyId,
+        sessionId: target.assessmentSessionId,
+        requestKey: nowKey,
+      });
+      setActiveSection('assessments');
+      return;
+    }
+
+    if (rec.actionType === 'retention_revision') {
+      if (target.scheduleId) {
+        openRetentionReview(target.scheduleId);
+      } else {
+        setActiveSection('retention');
+      }
+      return;
+    }
+
+    if (rec.actionType === 'revisit_prerequisite' && target.scheduleId) {
+      openRetentionReview(target.scheduleId);
+      return;
+    }
+
+    const lessonTarget = resolveLessonTargetForRecommendation(workspace, rec);
+    if (lessonTarget) {
+      setSelectedPathId(lessonTarget.learningPathId);
+      setSelectedModuleId(lessonTarget.moduleId);
+      setSelectedLessonId(lessonTarget.lessonId);
+
+      if (rec.actionType === 'alternative_explanation') {
+        setClassroomIntent({
+          kind: 'explain',
+          ...lessonTarget,
+          explanationMode: target.explanationMode ?? 'explain_differently',
+          requestKey: nowKey,
+        });
+      } else if (rec.actionType === 'socratic_tutoring') {
+        setClassroomIntent({
+          kind: 'tutor',
+          ...lessonTarget,
+          requestKey: nowKey,
+        });
+      } else if (
+        rec.actionType === 'guided_practice' ||
+        rec.actionType === 'independent_practice' ||
+        (rec.actionType === 'revisit_prerequisite' && target.practiceMode)
+      ) {
+        setClassroomIntent({
+          kind: 'practice',
+          ...lessonTarget,
+          practiceMode:
+            target.practiceMode ??
+            (rec.actionType === 'guided_practice' ||
+            rec.actionType === 'revisit_prerequisite'
+              ? 'guided'
+              : 'application'),
+          requestKey: nowKey,
+        });
+      } else {
+        setClassroomIntent(null);
+      }
+
+      setActiveSection('classroom');
+      return;
+    }
+
+    if (rec.actionType === 'progress_next_objective') {
+      setActiveSection('paths');
+      return;
+    }
+
+    setActiveSection('progress');
   };
 
   const handleApprovePath = async (pathId: string) => {
@@ -181,6 +327,7 @@ export default function App() {
         activePathTitle={primaryActivePath?.title}
         openGapCount={openGapCount}
         dueReviewCount={dueReviewCount}
+        isReviewer={canAccessReviews}
         onOpenRetentionReview={() => openRetentionReview()}
       >
         {activeSection === 'dashboard' && (
@@ -192,6 +339,7 @@ export default function App() {
             onNavigate={setActiveSection}
             onResolveGap={handleResolveGap}
             onOpenRetentionReview={openRetentionReview}
+            onExecuteRecommendation={handleExecuteOrchestratorRecommendation}
           />
         )}
 
@@ -223,6 +371,9 @@ export default function App() {
             onWorkspaceRefresh={loadWorkspace}
             onOpenAssessment={handleOpenAssessment}
             onOpenRetentionReview={openRetentionReview}
+            onExecuteRecommendation={handleExecuteOrchestratorRecommendation}
+            orchestratorIntent={classroomIntent}
+            onConsumeOrchestratorIntent={() => setClassroomIntent(null)}
           />
         )}
 
@@ -237,9 +388,28 @@ export default function App() {
           <AssessmentsView
             workspace={workspace}
             selectedModuleId={selectedModuleId}
+            initialPreset={assessmentPreset}
             onWorkspaceRefresh={loadWorkspace}
             onOpenLesson={handleOpenLesson}
             onOpenRetentionReview={openRetentionReview}
+          />
+        )}
+
+        {activeSection === 'retention' && (
+          <RetentionView
+            workspace={workspace}
+            onWorkspaceRefresh={loadWorkspace}
+            onOpenRetentionReviewModal={openRetentionReview}
+            onLaunchFormalRetentionAssessment={
+              handleLaunchFormalRetentionAssessment
+            }
+          />
+        )}
+
+        {activeSection === 'reviews' && canAccessReviews && (
+          <HumanReviewsView
+            workspace={workspace}
+            onWorkspaceRefresh={loadWorkspace}
           />
         )}
 
@@ -249,6 +419,7 @@ export default function App() {
             onResolveGap={handleResolveGap}
             onOpenLesson={handleOpenLesson}
             onOpenRetentionReview={openRetentionReview}
+            onOpenRetentionStudio={() => setActiveSection('retention')}
           />
         )}
 
@@ -276,6 +447,7 @@ export default function App() {
         initialScheduleId={retentionScheduleId}
         onClose={() => setRetentionModalOpen(false)}
         onWorkspaceRefresh={loadWorkspace}
+        onOpenRetentionStudio={() => setActiveSection('retention')}
       />
 
       {architectOpen && (

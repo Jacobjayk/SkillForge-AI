@@ -126,6 +126,7 @@ function createSeedWorkspaceSnapshot(): WorkspaceSnapshot {
     ...state,
     practiceSessions: [],
     adaptiveAssessmentSessions: [],
+    retentionRevisionSessions: [],
     recommendations: [],
     storageNotice: {
       engine: 'Local File Store',

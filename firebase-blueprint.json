@@ -348,6 +348,134 @@
         "createdAt",
         "updatedAt"
       ]
+    },
+    "HumanReviewRecord": {
+      "title": "HumanReviewRecord",
+      "description": "Server-only human review queue record for adaptive assessments awaiting human verification, tracking status, reviewer assignment, rationale, adjustments, and optimistic concurrency.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "maxLength": 128 },
+        "assessmentSessionId": { "type": "string", "maxLength": 128 },
+        "blueprintId": { "type": "string", "maxLength": 128 },
+        "learningPathId": { "type": "string", "maxLength": 128 },
+        "learnerUserId": { "type": "string", "maxLength": 128 },
+        "learnerEmail": { "type": "string", "maxLength": 200 },
+        "learnerDisplayName": { "type": "string", "maxLength": 120 },
+        "subject": { "type": "string", "maxLength": 200 },
+        "assessmentType": { "type": "string", "maxLength": 40 },
+        "assessmentTitle": { "type": "string", "maxLength": 240 },
+        "competencies": { "type": "array" },
+        "reviewReason": { "type": "string", "maxLength": 1000 },
+        "itemsRequiringReview": { "type": "array" },
+        "status": { "type": "string", "maxLength": 32 },
+        "assignedReviewerId": { "type": "string", "maxLength": 128 },
+        "assignedReviewerEmail": { "type": "string", "maxLength": 200 },
+        "assignedReviewerDisplayName": { "type": "string", "maxLength": 120 },
+        "decision": { "type": "string", "maxLength": 40 },
+        "rationale": { "type": "string", "maxLength": 2000 },
+        "itemAdjustments": { "type": "array" },
+        "escalated": { "type": "boolean" },
+        "escalatedByReviewerId": { "type": "string", "maxLength": 128 },
+        "escalationReason": { "type": "string", "maxLength": 2000 },
+        "resubmissionInstructions": { "type": "string", "maxLength": 2000 },
+        "evidenceIdsApplied": { "type": "array" },
+        "originalItemEvaluations": { "type": "array" },
+        "originalReport": { "type": "object" },
+        "version": { "type": "integer" },
+        "processedRequestIds": { "type": "array" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "claimedAt": { "type": "string", "format": "date-time" },
+        "reviewStartedAt": { "type": "string", "format": "date-time" },
+        "escalatedAt": { "type": "string", "format": "date-time" },
+        "resolvedAt": { "type": "string", "format": "date-time" },
+        "dismissedAt": { "type": "string", "format": "date-time" },
+        "cancelledAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": [
+        "id",
+        "assessmentSessionId",
+        "blueprintId",
+        "learningPathId",
+        "learnerUserId",
+        "reviewReason",
+        "status",
+        "version",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "HumanReviewAuditEvent": {
+      "title": "HumanReviewAuditEvent",
+      "description": "Server-only append-only audit trail preserving original evaluations and every human review lifecycle transition and decision.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "maxLength": 128 },
+        "reviewId": { "type": "string", "maxLength": 128 },
+        "assessmentSessionId": { "type": "string", "maxLength": 128 },
+        "learnerUserId": { "type": "string", "maxLength": 128 },
+        "actorUserId": { "type": "string", "maxLength": 128 },
+        "actorEmail": { "type": "string", "maxLength": 200 },
+        "actorRole": { "type": "string", "maxLength": 32 },
+        "eventType": { "type": "string", "maxLength": 40 },
+        "fromStatus": { "type": "string", "maxLength": 32 },
+        "toStatus": { "type": "string", "maxLength": 32 },
+        "decision": { "type": "string", "maxLength": 40 },
+        "rationale": { "type": "string", "maxLength": 2000 },
+        "originalEvaluationsSnapshot": { "type": "object" },
+        "adjustmentDetails": { "type": "array" },
+        "evidenceImpactSummary": { "type": "string", "maxLength": 1000 },
+        "evidenceIdsApplied": { "type": "array" },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": [
+        "id",
+        "reviewId",
+        "assessmentSessionId",
+        "learnerUserId",
+        "actorUserId",
+        "actorRole",
+        "eventType",
+        "toStatus",
+        "createdAt"
+      ]
+    },
+    "RetentionRevisionSession": {
+      "title": "RetentionRevisionSession",
+      "description": "Server-only Phase 4.6 retention revision session storing spaced practice, overdue review, or interleaved revision slots with answer keys, attempts, and optimistic concurrency version.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "maxLength": 128 },
+        "userId": { "type": "string", "maxLength": 128 },
+        "learningPathId": { "type": "string", "maxLength": 128 },
+        "learningPathTitle": { "type": "string", "maxLength": 240 },
+        "subject": { "type": "string", "maxLength": 200 },
+        "instructionalFormat": { "type": "string", "maxLength": 64 },
+        "title": { "type": "string", "maxLength": 240 },
+        "workflowMode": { "type": "string", "maxLength": 40 },
+        "sessionCategory": { "type": "string", "maxLength": 40 },
+        "status": { "type": "string", "maxLength": 32 },
+        "currentSlotIndex": { "type": "integer" },
+        "slots": { "type": "array" },
+        "attempts": { "type": "array" },
+        "recentFingerprints": { "type": "array" },
+        "version": { "type": "integer" },
+        "processedRequestIds": { "type": "array" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" },
+        "completedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": [
+        "id",
+        "userId",
+        "learningPathId",
+        "workflowMode",
+        "sessionCategory",
+        "status",
+        "version",
+        "createdAt",
+        "updatedAt"
+      ]
     }
   },
   "firestore": {
@@ -390,6 +518,18 @@
     "/users/{userId}/adaptiveAssessmentSessions/{sessionId}": {
       "schema": { "$ref": "#/entities/AdaptiveAssessmentSession" },
       "description": "Server-only adaptive assessment sessions containing unsubmitted answer keys, rubrics, and test harnesses; Admin SDK access only."
+    },
+    "/humanReviews/{reviewId}": {
+      "schema": { "$ref": "#/entities/HumanReviewRecord" },
+      "description": "Server-only human review queue records for adaptive assessments; Admin SDK access only."
+    },
+    "/humanReviewAuditEvents/{eventId}": {
+      "schema": { "$ref": "#/entities/HumanReviewAuditEvent" },
+      "description": "Server-only append-only human review audit events; Admin SDK access only."
+    },
+    "/users/{userId}/retentionSessions/{sessionId}": {
+      "schema": { "$ref": "#/entities/RetentionRevisionSession" },
+      "description": "Server-only Phase 4.6 retention revision sessions containing unsubmitted answer keys and rubrics; Admin SDK access only."
     }
   }
 }

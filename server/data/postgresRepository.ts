@@ -20,6 +20,18 @@ import type {
   EvidenceMaturityLevel,
   EvidenceScopeHint,
   FreshnessStatus,
+  HumanReviewActor,
+  HumanReviewAuditEvent,
+  HumanReviewAuditEventType,
+  HumanReviewCompetencySummary,
+  HumanReviewDecision,
+  HumanReviewFilter,
+  HumanReviewFlaggedItem,
+  HumanReviewItemAdjustment,
+  HumanReviewOriginalSnapshot,
+  HumanReviewRecord,
+  HumanReviewStatus,
+  HumanReviewTransitionAction,
   KnowledgeGap,
   LabExecutionResult,
   LabFile,
@@ -42,6 +54,11 @@ import type {
   PracticeSessionStatus,
   ProficiencyLevel,
   ReferenceDocumentChunk,
+  RetentionRevisionAttemptRecord,
+  RetentionRevisionSession,
+  RetentionRevisionSessionMode,
+  RetentionRevisionSessionStatus,
+  RetentionRevisionSlot,
   ReviewAttempt,
   ReviewFormat,
   ReviewSchedule,
@@ -86,6 +103,18 @@ import {
 import { transitionMisconceptionRecord } from '../adaptive/knowledgeModel';
 import { sanitizePracticeSessionForClient } from '../adaptive/practiceSelector';
 import { sanitizeAssessmentSessionForClient } from '../adaptive/assessmentLifecycle';
+import {
+  mapRevisionAttemptToEvidenceSpec,
+  RetentionEngineError,
+  sanitizeRetentionRevisionSessionForClient,
+} from '../adaptive/retentionEngine';
+import {
+  buildHumanReviewFromAssessmentSession,
+  HumanReviewError,
+  normalizeHumanReviewRecord,
+  prepareHumanReviewTransition,
+} from '../adaptive/humanReviewService';
+import { buildAdaptiveLearningOrchestrationPlan } from '../adaptive/learningOrchestrator';
 import { findExerciseById } from '../labs/exercises';
 import {
   buildRecommendations,
@@ -97,10 +126,13 @@ import {
 } from '../../src/utils/retention';
 import {
   ConcurrentSessionUpdateError,
+  filterAndSortHumanReviews,
   normalizeBoundedAdaptiveAssessmentSession,
   normalizeBoundedAssessmentBlueprint,
   normalizeBoundedPracticeSession,
+  normalizeBoundedRetentionRevisionSession,
   normalizeBoundedTutoringSession,
+  type HumanReviewActionResult,
   type LearningRepository,
 } from './repository';
 import { createSeedState } from './seedData';
@@ -221,6 +253,32 @@ function mapPgPracticeSessionRow(
   };
 }
 
+function mapPgRetentionRevisionSessionRow(
+  r: typeof schema.retentionRevisionSessions.$inferSelect
+): RetentionRevisionSession {
+  return normalizeBoundedRetentionRevisionSession({
+    id: r.id,
+    userId: r.userId,
+    learningPathId: r.learningPathId,
+    learningPathTitle: r.learningPathTitle,
+    subject: r.subject,
+    instructionalFormat: r.instructionalFormat as AdaptiveSubjectFormat,
+    title: r.title,
+    workflowMode: r.workflowMode as RetentionRevisionSessionMode,
+    sessionCategory: 'ordinary_revision_exercise',
+    status: r.status as RetentionRevisionSessionStatus,
+    currentSlotIndex: r.currentSlotIndex,
+    slots: (r.slots as RetentionRevisionSlot[]) ?? [],
+    attempts: (r.attempts as RetentionRevisionAttemptRecord[]) ?? [],
+    recentFingerprints: (r.recentFingerprints as string[]) ?? [],
+    version: r.version,
+    processedRequestIds: (r.processedRequestIds as string[]) ?? [],
+    createdAt: r.createdAt,
+    updatedAt: r.updatedAt,
+    ...(r.completedAt ? { completedAt: r.completedAt } : {}),
+  });
+}
+
 function mapPgTutoringSessionRow(
   r: typeof schema.tutoringSessions.$inferSelect
 ): TutoringSession {
@@ -309,6 +367,14 @@ function mapPgAdaptiveAssessmentSessionRow(
       (r.itemEvaluations as AssessmentItemEvaluation[] | null) ?? undefined,
     report: (r.report as AssessmentEvaluationReport | null) ?? undefined,
     evidenceIdsRecorded: (r.evidenceIdsRecorded as string[]) ?? [],
+    humanReviewId: r.humanReviewId ?? undefined,
+    humanReviewStatus:
+      (r.humanReviewStatus as HumanReviewStatus | null) ?? undefined,
+    humanReviewDecision:
+      (r.humanReviewDecision as HumanReviewDecision | null) ?? undefined,
+    humanReviewedAt: r.humanReviewedAt ?? undefined,
+    humanReviewedBy: r.humanReviewedBy ?? undefined,
+    resubmissionRequested: r.resubmissionRequested ?? undefined,
     version: r.version,
     processedRequestIds: (r.processedRequestIds as string[]) ?? [],
     createdAt: r.createdAt,
@@ -318,6 +384,81 @@ function mapPgAdaptiveAssessmentSessionRow(
     completedAt: r.completedAt ?? undefined,
     updatedAt: r.updatedAt,
   });
+}
+
+function mapPgHumanReviewRow(
+  r: typeof schema.humanReviews.$inferSelect
+): HumanReviewRecord {
+  return normalizeHumanReviewRecord({
+    id: r.id,
+    assessmentSessionId: r.assessmentSessionId,
+    blueprintId: r.blueprintId,
+    learningPathId: r.learningPathId,
+    learnerUserId: r.learnerUserId,
+    learnerEmail: r.learnerEmail ?? undefined,
+    learnerDisplayName: r.learnerDisplayName ?? undefined,
+    subject: r.subject,
+    assessmentType: r.assessmentType as AdaptiveAssessmentType,
+    assessmentTitle: r.assessmentTitle,
+    competencies: (r.competencies as HumanReviewCompetencySummary[]) ?? [],
+    reviewReason: r.reviewReason,
+    itemsRequiringReview:
+      (r.itemsRequiringReview as HumanReviewFlaggedItem[]) ?? [],
+    status: r.status as HumanReviewStatus,
+    assignedReviewerId: r.assignedReviewerId ?? null,
+    assignedReviewerEmail: r.assignedReviewerEmail ?? null,
+    assignedReviewerDisplayName: r.assignedReviewerDisplayName ?? null,
+    decision: (r.decision as HumanReviewDecision | null) ?? null,
+    rationale: r.rationale ?? null,
+    itemAdjustments:
+      (r.itemAdjustments as HumanReviewItemAdjustment[] | null) ?? null,
+    escalated: Boolean(r.escalated),
+    escalatedByReviewerId: r.escalatedByReviewerId ?? null,
+    escalationReason: r.escalationReason ?? null,
+    resubmissionInstructions: r.resubmissionInstructions ?? null,
+    evidenceIdsApplied: (r.evidenceIdsApplied as string[]) ?? [],
+    originalItemEvaluations:
+      (r.originalItemEvaluations as AssessmentItemEvaluation[]) ?? [],
+    originalReport:
+      (r.originalReport as AssessmentEvaluationReport | null) ?? null,
+    version: r.version,
+    processedRequestIds: (r.processedRequestIds as string[]) ?? [],
+    createdAt: r.createdAt,
+    claimedAt: r.claimedAt ?? null,
+    reviewStartedAt: r.reviewStartedAt ?? null,
+    escalatedAt: r.escalatedAt ?? null,
+    resolvedAt: r.resolvedAt ?? null,
+    dismissedAt: r.dismissedAt ?? null,
+    cancelledAt: r.cancelledAt ?? null,
+    updatedAt: r.updatedAt,
+  });
+}
+
+function mapPgHumanReviewAuditEventRow(
+  r: typeof schema.humanReviewAuditEvents.$inferSelect
+): HumanReviewAuditEvent {
+  return {
+    id: r.id,
+    reviewId: r.reviewId,
+    assessmentSessionId: r.assessmentSessionId,
+    learnerUserId: r.learnerUserId,
+    actorUserId: r.actorUserId,
+    actorEmail: r.actorEmail ?? undefined,
+    actorRole: r.actorRole as HumanReviewAuditEvent['actorRole'],
+    eventType: r.eventType as HumanReviewAuditEventType,
+    fromStatus: (r.fromStatus as HumanReviewStatus | null) ?? null,
+    toStatus: r.toStatus as HumanReviewStatus,
+    decision: (r.decision as HumanReviewDecision | null) ?? null,
+    rationale: r.rationale ?? null,
+    originalEvaluationsSnapshot:
+      (r.originalEvaluationsSnapshot as HumanReviewOriginalSnapshot | null) ??
+      null,
+    adjustmentDetails:
+      (r.adjustmentDetails as HumanReviewItemAdjustment[] | null) ?? null,
+    evidenceImpactSummary: r.evidenceImpactSummary ?? null,
+    evidenceIdsApplied: (r.evidenceIdsApplied as string[]) ?? [],
+    createdAt: r.createdAt,
+  };
 }
 
 export type PgDbExecutor = Pick<
@@ -483,6 +624,8 @@ export class PostgresLearningRepository implements LearningRepository {
       practiceSessionRows,
       assessmentBlueprintRows,
       adaptiveAssessmentSessionRows,
+      retentionRevisionSessionRows,
+      humanReviewRows,
     ] = await Promise.all([
       db.select().from(schema.users).where(eq(schema.users.id, this.userId)),
       db
@@ -576,6 +719,18 @@ export class PostgresLearningRepository implements LearningRepository {
         .from(schema.adaptiveAssessmentSessions)
         .where(eq(schema.adaptiveAssessmentSessions.userId, this.userId))
         .orderBy(desc(schema.adaptiveAssessmentSessions.updatedAt))
+        .limit(30),
+      db
+        .select()
+        .from(schema.retentionRevisionSessions)
+        .where(eq(schema.retentionRevisionSessions.userId, this.userId))
+        .orderBy(desc(schema.retentionRevisionSessions.updatedAt))
+        .limit(30),
+      db
+        .select()
+        .from(schema.humanReviews)
+        .where(eq(schema.humanReviews.learnerUserId, this.userId))
+        .orderBy(desc(schema.humanReviews.updatedAt))
         .limit(30),
     ]);
 
@@ -786,7 +941,7 @@ export class PostgresLearningRepository implements LearningRepository {
       reviewSchedules,
     });
 
-    return {
+    const baseSnapshot: WorkspaceSnapshot = {
       user: {
         id: userRow.id,
         email: userRow.email,
@@ -833,6 +988,9 @@ export class PostgresLearningRepository implements LearningRepository {
       adaptiveAssessmentSessions: adaptiveAssessmentSessionRows
         .map(mapPgAdaptiveAssessmentSessionRow)
         .map(sanitizeAssessmentSessionForClient),
+      retentionRevisionSessions: retentionRevisionSessionRows
+        .map(mapPgRetentionRevisionSessionRow)
+        .map(sanitizeRetentionRevisionSessionForClient),
       recommendations,
       storageNotice: {
         engine: 'PostgreSQL + Drizzle ORM',
@@ -840,6 +998,15 @@ export class PostgresLearningRepository implements LearningRepository {
         message: 'PostgreSQL relational persistence active.',
       },
     };
+
+    baseSnapshot.orchestratorPlan = buildAdaptiveLearningOrchestrationPlan(
+      baseSnapshot,
+      {
+        humanReviews: humanReviewRows.map(mapPgHumanReviewRow),
+      }
+    );
+
+    return baseSnapshot;
   }
 
   async updateProfile(patch: Partial<LearnerProfile>): Promise<LearnerProfile> {
@@ -1103,6 +1270,14 @@ export class PostgresLearningRepository implements LearningRepository {
           and(
             eq(schema.practiceSessions.learningPathId, pathId),
             eq(schema.practiceSessions.userId, this.userId)
+          )
+        );
+      await tx
+        .delete(schema.retentionRevisionSessions)
+        .where(
+          and(
+            eq(schema.retentionRevisionSessions.learningPathId, pathId),
+            eq(schema.retentionRevisionSessions.userId, this.userId)
           )
         );
       await tx
@@ -1436,8 +1611,9 @@ export class PostgresLearningRepository implements LearningRepository {
             result,
             competencyId: compId,
           });
+          const compPassed = compProvenance.passed;
 
-          if (pct >= 80 && result.passed && !result.assisted) {
+          if (pct >= 80 && compPassed && !result.assisted) {
             verifiedHighCompIds.add(compId);
           }
 
@@ -1445,7 +1621,7 @@ export class PostgresLearningRepository implements LearningRepository {
             sourceType: 'assessment',
             score: pct,
             assisted: result.assisted,
-            passed: result.passed,
+            passed: compPassed,
             evidenceScope: compProvenance.evidenceScope,
             dimensions: {
               conceptual_understanding: result.conceptualUnderstandingScore,
@@ -1486,10 +1662,10 @@ export class PostgresLearningRepository implements LearningRepository {
             sourceId: result.id,
             verificationType: compProvenance.verificationType,
             assisted: result.assisted,
-            summary: `[${comp.code}] ${comp.title} — Assessment "${assessment.title}" scored ${pct}% (${result.passed ? 'Passed' : 'Needs remediation'}).`,
+            summary: `[${comp.code}] ${comp.title} — Assessment "${assessment.title}" scored ${pct}% (${compPassed ? 'Passed' : 'Needs remediation'}).`,
             score: pct,
             dimension: compProvenance.dimension,
-            passed: result.passed,
+            passed: compPassed,
             resultingStatus: decision.newStatus,
             decisionReason: decision.decisionReason,
             evidenceScope: compProvenance.evidenceScope,
@@ -1701,16 +1877,18 @@ export class PostgresLearningRepository implements LearningRepository {
   }
 
   private async ensureReviewSchedulesInTx(
-    db: PgDbExecutor
+    db: PgDbExecutor,
+    userIdOverride?: string
   ): Promise<ReviewSchedule[]> {
+    const targetUserId = userIdOverride ?? this.userId;
     const comps = await db
       .select()
       .from(schema.competencies)
-      .where(eq(schema.competencies.userId, this.userId));
+      .where(eq(schema.competencies.userId, targetUserId));
     const existing = await db
       .select()
       .from(schema.reviewSchedules)
-      .where(eq(schema.reviewSchedules.userId, this.userId));
+      .where(eq(schema.reviewSchedules.userId, targetUserId));
 
     const existingSet = new Set(existing.map((s) => s.competencyId));
     for (const c of comps) {
@@ -1720,7 +1898,7 @@ export class PostgresLearningRepository implements LearningRepository {
         !existingSet.has(c.id)
       ) {
         const sched = buildInitialScheduleForCompetency({
-          userId: this.userId,
+          userId: targetUserId,
           competency: {
             id: c.id,
             learningPathId: c.learningPathId,
@@ -1743,7 +1921,7 @@ export class PostgresLearningRepository implements LearningRepository {
     const updated = await db
       .select()
       .from(schema.reviewSchedules)
-      .where(eq(schema.reviewSchedules.userId, this.userId));
+      .where(eq(schema.reviewSchedules.userId, targetUserId));
     return updated.map((s) => ({
       ...s,
       moduleId: s.moduleId ?? undefined,
@@ -2036,6 +2214,7 @@ export class PostgresLearningRepository implements LearningRepository {
     files: LabFile[];
     executionResult: LabExecutionResult;
     aiAdvisoryReview?: string;
+    assisted?: boolean;
     sessionId?: string;
   }) {
     const db = this.dbClient();
@@ -2064,6 +2243,7 @@ export class PostgresLearningRepository implements LearningRepository {
         isCuratedExercise: Boolean(findExerciseById(input.exerciseId)),
         competencyId: input.competencyId,
         executionResult: input.executionResult,
+        assisted: input.assisted,
       });
 
       if (input.competencyId && labProv.shouldRecordEvidence) {
@@ -2108,7 +2288,7 @@ export class PostgresLearningRepository implements LearningRepository {
             const decision = evaluateCompetencyTransition(targetComp, {
               sourceType: 'practical_lab',
               score: testScore,
-              assisted: false,
+              assisted: labProv.assisted,
               passed: input.executionResult.passed,
               evidenceScope: labProv.evidenceScope,
               dimensions: {
@@ -2151,8 +2331,8 @@ export class PostgresLearningRepository implements LearningRepository {
             sourceType: labProv.sourceType,
             sourceId: submission.id,
             verificationType: labProv.verificationType,
-            assisted: false,
-            summary: `[${targetComp.code}] ${labProv.sourceType === 'practical_lab' ? 'Practical lab' : 'Custom lab self-check'} "${input.exerciseTitle}" (${input.language}): ${input.executionResult.passedTests}/${input.executionResult.totalTests} tests passed (${input.executionResult.status}).`,
+            assisted: labProv.assisted,
+            summary: `[${targetComp.code}] ${labProv.sourceType === 'practical_lab' ? 'Practical lab' : 'Custom lab self-check'} "${input.exerciseTitle}" (${input.language}${labProv.assisted ? ', assisted' : ''}): ${input.executionResult.passedTests}/${input.executionResult.totalTests} tests passed (${input.executionResult.status}).`,
             score: testScore,
             dimension: labProv.dimension,
             passed: labProv.allowLegacyCompetencyPromotion
@@ -2389,14 +2569,15 @@ export class PostgresLearningRepository implements LearningRepository {
   private async upsertKnowledgeNodeInTx(
     tx: PgDbExecutor,
     node: PersistedKnowledgeNode,
-    options?: { expectedVersion?: number }
+    options?: { expectedVersion?: number; userIdOverride?: string }
   ): Promise<PersistedKnowledgeNode> {
+    const targetUserId = options?.userIdOverride ?? this.userId;
     const [existingRow] = await tx
       .select()
       .from(schema.learnerKnowledgeNodes)
       .where(
         and(
-          eq(schema.learnerKnowledgeNodes.userId, this.userId),
+          eq(schema.learnerKnowledgeNodes.userId, targetUserId),
           eq(schema.learnerKnowledgeNodes.competencyId, node.competencyId)
         )
       )
@@ -2418,7 +2599,7 @@ export class PostgresLearningRepository implements LearningRepository {
         : node.projectionVersion;
     const saved: PersistedKnowledgeNode = {
       ...node,
-      userId: this.userId,
+      userId: targetUserId,
       projectionVersion: nextVersion,
     };
 
@@ -2426,7 +2607,7 @@ export class PostgresLearningRepository implements LearningRepository {
       .insert(schema.learnerKnowledgeNodes)
       .values({
         id: existing?.id ?? saved.id,
-        userId: this.userId,
+        userId: targetUserId,
         competencyId: saved.competencyId,
         learningPathId: saved.learningPathId,
         subject: saved.subject ?? null,
@@ -2487,14 +2668,15 @@ export class PostgresLearningRepository implements LearningRepository {
   private async recomputeKnowledgeNodeInTx(
     tx: PgDbExecutor,
     competency: Competency,
-    options?: { nowIso?: string; expectedVersion?: number }
+    options?: { nowIso?: string; expectedVersion?: number; userIdOverride?: string }
   ): Promise<PersistedKnowledgeNode> {
+    const targetUserId = options?.userIdOverride ?? this.userId;
     const evRows = await tx
       .select()
       .from(schema.competencyEvidence)
       .where(
         and(
-          eq(schema.competencyEvidence.userId, this.userId),
+          eq(schema.competencyEvidence.userId, targetUserId),
           eq(schema.competencyEvidence.competencyId, competency.id)
         )
       );
@@ -2503,7 +2685,7 @@ export class PostgresLearningRepository implements LearningRepository {
       .from(schema.misconceptionRecords)
       .where(
         and(
-          eq(schema.misconceptionRecords.userId, this.userId),
+          eq(schema.misconceptionRecords.userId, targetUserId),
           eq(schema.misconceptionRecords.competencyId, competency.id)
         )
       );
@@ -2512,7 +2694,7 @@ export class PostgresLearningRepository implements LearningRepository {
       .from(schema.learnerKnowledgeNodes)
       .where(
         and(
-          eq(schema.learnerKnowledgeNodes.userId, this.userId),
+          eq(schema.learnerKnowledgeNodes.userId, targetUserId),
           eq(schema.learnerKnowledgeNodes.competencyId, competency.id)
         )
       )
@@ -2523,7 +2705,7 @@ export class PostgresLearningRepository implements LearningRepository {
       .where(
         and(
           eq(schema.learningPaths.id, competency.learningPathId),
-          eq(schema.learningPaths.userId, this.userId)
+          eq(schema.learningPaths.userId, targetUserId)
         )
       )
       .limit(1);
@@ -2556,7 +2738,7 @@ export class PostgresLearningRepository implements LearningRepository {
       : null;
 
     const projected = buildPersistedKnowledgeNodeProjection({
-      userId: this.userId,
+      userId: targetUserId,
       competency,
       subject: pathRows[0]?.subject,
       evidence,
@@ -2570,11 +2752,13 @@ export class PostgresLearningRepository implements LearningRepository {
 
   private async insertTeachingInteractionInTx(
     tx: PgDbExecutor,
-    entry: TeachingInteractionLog
+    entry: TeachingInteractionLog,
+    userIdOverride?: string
   ): Promise<void> {
+    const targetUserId = userIdOverride ?? this.userId;
     await tx.insert(schema.teachingInteractionLogs).values({
       id: entry.id,
-      userId: this.userId,
+      userId: targetUserId,
       competencyId: entry.competencyId,
       learningPathId: entry.learningPathId ?? null,
       sessionId: entry.sessionId ?? null,
@@ -2942,6 +3126,179 @@ export class PostgresLearningRepository implements LearningRepository {
     return rows.map(mapPgTeachingInteractionRow);
   }
 
+  private async recordCompetencyEvidenceInTx(
+    tx: PgDbExecutor,
+    targetUserId: string,
+    input: {
+      id?: string;
+      competencyId?: string;
+      objectiveId?: string;
+      objectiveToCompetencyId?: ReadonlyMap<string, string>;
+      sourceType: CompetencyEvidence['sourceType'];
+      sourceId: string;
+      verificationType: CompetencyEvidence['verificationType'];
+      assisted: boolean;
+      evidenceScope?: EvidenceScopeHint;
+      dimension?: EvidenceDimension;
+      score: number;
+      passed?: boolean;
+      summary: string;
+      sessionId?: string;
+      createdAt?: string;
+    }
+  ): Promise<{
+    evidence: CompetencyEvidence;
+    competency: Competency;
+    knowledgeNode: PersistedKnowledgeNode;
+  }> {
+    const allCompsRows = await tx
+      .select()
+      .from(schema.competencies)
+      .where(eq(schema.competencies.userId, targetUserId));
+    const allComps: Competency[] = allCompsRows.map((c) => ({
+      id: c.id,
+      learningPathId: c.learningPathId,
+      code: c.code,
+      title: c.title,
+      description: c.description,
+      status: c.status as Competency['status'],
+      confidenceScore: c.confidenceScore,
+      lastEvaluatedAt: c.lastEvaluatedAt,
+      dimensionScores:
+        (c.dimensionScores as Competency['dimensionScores']) ?? undefined,
+      independentDemonstrationsCount: c.independentDemonstrationsCount,
+      retentionFailureStreak: c.retentionFailureStreak,
+    }));
+
+    const comp = resolveCompetencyForEvidenceTarget(allComps, {
+      competencyId: input.competencyId,
+      objectiveId: input.objectiveId,
+      objectiveToCompetencyId: input.objectiveToCompetencyId,
+    });
+    if (!comp) {
+      throw new Error(
+        `Target competency not found for competencyId=${input.competencyId ?? 'none'}, objectiveId=${input.objectiveId ?? 'none'}.`
+      );
+    }
+
+    const now = input.createdAt || new Date().toISOString();
+    const provenance = normalizeExplicitEvidenceProvenance({
+      sourceType: input.sourceType,
+      verificationType: input.verificationType,
+      assisted: input.assisted,
+      evidenceScope: input.evidenceScope,
+      dimension: input.dimension,
+    });
+    const passed = input.passed ?? input.score >= 70;
+
+    let resultingStatus = comp.status;
+    let decisionReason =
+      'Self-check formative evidence recorded without status promotion.';
+
+    if (provenance.allowLegacyCompetencyPromotion) {
+      const legacySourceType =
+        provenance.sourceType === 'mentor_review'
+          ? 'exercise'
+          : provenance.sourceType;
+      const decision = evaluateCompetencyTransition(comp, {
+        sourceType: legacySourceType,
+        score: input.score,
+        assisted: provenance.assisted,
+        passed,
+        evidenceScope: provenance.evidenceScope,
+        dimensions: {
+          [provenance.dimension]: input.score,
+        },
+      });
+      comp.status = decision.newStatus;
+      comp.confidenceScore = decision.confidenceScore;
+      comp.dimensionScores = decision.dimensionScores;
+      comp.independentDemonstrationsCount =
+        decision.independentDemonstrationsCount;
+      comp.retentionFailureStreak = decision.retentionFailureStreak;
+      comp.lastTransitionReason = decision.decisionReason;
+      comp.lastEvaluatedAt = now;
+      resultingStatus = decision.newStatus;
+      decisionReason = decision.decisionReason;
+
+      await tx
+        .update(schema.competencies)
+        .set({
+          status: comp.status,
+          confidenceScore: comp.confidenceScore,
+          dimensionScores: comp.dimensionScores,
+          independentDemonstrationsCount:
+            comp.independentDemonstrationsCount ?? 0,
+          retentionFailureStreak: comp.retentionFailureStreak ?? 0,
+          lastTransitionReason: comp.lastTransitionReason,
+          lastEvaluatedAt: now,
+        })
+        .where(eq(schema.competencies.id, comp.id));
+    }
+
+    const evidence: CompetencyEvidence = {
+      id:
+        input.id ||
+        `ev-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+      userId: targetUserId,
+      competencyId: comp.id,
+      sourceType: provenance.sourceType,
+      sourceId: input.sourceId,
+      verificationType: provenance.verificationType,
+      assisted: provenance.assisted,
+      summary: input.summary,
+      score: input.score,
+      dimension: provenance.dimension,
+      passed,
+      resultingStatus,
+      decisionReason,
+      evidenceScope: provenance.evidenceScope,
+      ...(input.sessionId ? { sessionId: input.sessionId } : {}),
+      createdAt: now,
+    };
+
+    await tx.insert(schema.competencyEvidence).values({
+      id: evidence.id,
+      userId: targetUserId,
+      competencyId: comp.id,
+      sourceType: evidence.sourceType,
+      sourceId: evidence.sourceId,
+      verificationType: evidence.verificationType,
+      assisted: evidence.assisted,
+      summary: evidence.summary,
+      score: evidence.score,
+      dimension: evidence.dimension ?? null,
+      passed: evidence.passed ?? null,
+      resultingStatus: evidence.resultingStatus ?? null,
+      decisionReason: evidence.decisionReason ?? null,
+      evidenceScope: evidence.evidenceScope ?? null,
+      sessionId: evidence.sessionId ?? null,
+      createdAt: parsePgTimestamp(now),
+    });
+
+    const knowledgeNode = await this.recomputeKnowledgeNodeInTx(tx, comp, {
+      nowIso: now,
+      userIdOverride: targetUserId,
+    });
+    await this.insertTeachingInteractionInTx(
+      tx,
+      buildBoundedTeachingInteractionLog({
+        userId: targetUserId,
+        competencyId: comp.id,
+        learningPathId: comp.learningPathId,
+        sessionId: input.sessionId,
+        eventType: 'evidence_recorded',
+        evidenceId: evidence.id,
+        reasonSummary: evidence.summary,
+        occurredAt: now,
+      }),
+      targetUserId
+    );
+
+    await this.ensureReviewSchedulesInTx(tx, targetUserId);
+    return { evidence, competency: comp, knowledgeNode };
+  }
+
   async recordCompetencyEvidence(input: {
     id?: string;
     competencyId?: string;
@@ -2964,154 +3321,9 @@ export class PostgresLearningRepository implements LearningRepository {
     knowledgeNode: PersistedKnowledgeNode;
   }> {
     const db = this.dbClient();
-    const result = await db.transaction(async (tx) => {
-      const allCompsRows = await tx
-        .select()
-        .from(schema.competencies)
-        .where(eq(schema.competencies.userId, this.userId));
-      const allComps: Competency[] = allCompsRows.map((c) => ({
-        id: c.id,
-        learningPathId: c.learningPathId,
-        code: c.code,
-        title: c.title,
-        description: c.description,
-        status: c.status as Competency['status'],
-        confidenceScore: c.confidenceScore,
-        lastEvaluatedAt: c.lastEvaluatedAt,
-        dimensionScores:
-          (c.dimensionScores as Competency['dimensionScores']) ?? undefined,
-        independentDemonstrationsCount: c.independentDemonstrationsCount,
-        retentionFailureStreak: c.retentionFailureStreak,
-      }));
-
-      const comp = resolveCompetencyForEvidenceTarget(allComps, {
-        competencyId: input.competencyId,
-        objectiveId: input.objectiveId,
-        objectiveToCompetencyId: input.objectiveToCompetencyId,
-      });
-      if (!comp) {
-        throw new Error(
-          `Target competency not found for competencyId=${input.competencyId ?? 'none'}, objectiveId=${input.objectiveId ?? 'none'}.`
-        );
-      }
-
-      const now = input.createdAt || new Date().toISOString();
-      const provenance = normalizeExplicitEvidenceProvenance({
-        sourceType: input.sourceType,
-        verificationType: input.verificationType,
-        assisted: input.assisted,
-        evidenceScope: input.evidenceScope,
-        dimension: input.dimension,
-      });
-      const passed = input.passed ?? input.score >= 70;
-
-      let resultingStatus = comp.status;
-      let decisionReason =
-        'Self-check formative evidence recorded without status promotion.';
-
-      if (provenance.allowLegacyCompetencyPromotion) {
-        const legacySourceType =
-          provenance.sourceType === 'mentor_review'
-            ? 'exercise'
-            : provenance.sourceType;
-        const decision = evaluateCompetencyTransition(comp, {
-          sourceType: legacySourceType,
-          score: input.score,
-          assisted: provenance.assisted,
-          passed,
-          evidenceScope: provenance.evidenceScope,
-          dimensions: {
-            [provenance.dimension]: input.score,
-          },
-        });
-        comp.status = decision.newStatus;
-        comp.confidenceScore = decision.confidenceScore;
-        comp.dimensionScores = decision.dimensionScores;
-        comp.independentDemonstrationsCount =
-          decision.independentDemonstrationsCount;
-        comp.retentionFailureStreak = decision.retentionFailureStreak;
-        comp.lastTransitionReason = decision.decisionReason;
-        comp.lastEvaluatedAt = now;
-        resultingStatus = decision.newStatus;
-        decisionReason = decision.decisionReason;
-
-        await tx
-          .update(schema.competencies)
-          .set({
-            status: comp.status,
-            confidenceScore: comp.confidenceScore,
-            dimensionScores: comp.dimensionScores,
-            independentDemonstrationsCount:
-              comp.independentDemonstrationsCount ?? 0,
-            retentionFailureStreak: comp.retentionFailureStreak ?? 0,
-            lastTransitionReason: comp.lastTransitionReason,
-            lastEvaluatedAt: now,
-          })
-          .where(eq(schema.competencies.id, comp.id));
-      }
-
-      const evidence: CompetencyEvidence = {
-        id:
-          input.id ||
-          `ev-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
-        userId: this.userId,
-        competencyId: comp.id,
-        sourceType: provenance.sourceType,
-        sourceId: input.sourceId,
-        verificationType: provenance.verificationType,
-        assisted: provenance.assisted,
-        summary: input.summary,
-        score: input.score,
-        dimension: provenance.dimension,
-        passed,
-        resultingStatus,
-        decisionReason,
-        evidenceScope: provenance.evidenceScope,
-        ...(input.sessionId ? { sessionId: input.sessionId } : {}),
-        createdAt: now,
-      };
-
-      await tx.insert(schema.competencyEvidence).values({
-        id: evidence.id,
-        userId: this.userId,
-        competencyId: comp.id,
-        sourceType: evidence.sourceType,
-        sourceId: evidence.sourceId,
-        verificationType: evidence.verificationType,
-        assisted: evidence.assisted,
-        summary: evidence.summary,
-        score: evidence.score,
-        dimension: evidence.dimension ?? null,
-        passed: evidence.passed ?? null,
-        resultingStatus: evidence.resultingStatus ?? null,
-        decisionReason: evidence.decisionReason ?? null,
-        evidenceScope: evidence.evidenceScope ?? null,
-        sessionId: evidence.sessionId ?? null,
-        createdAt: parsePgTimestamp(now),
-      });
-
-      const knowledgeNode = await this.recomputeKnowledgeNodeInTx(tx, comp, {
-        nowIso: now,
-      });
-      await this.insertTeachingInteractionInTx(
-        tx,
-        buildBoundedTeachingInteractionLog({
-          userId: this.userId,
-          competencyId: comp.id,
-          learningPathId: comp.learningPathId,
-          sessionId: input.sessionId,
-          eventType: 'evidence_recorded',
-          evidenceId: evidence.id,
-          reasonSummary: evidence.summary,
-          occurredAt: now,
-        })
-      );
-
-      await this.ensureReviewSchedulesInTx(tx);
-      return { evidence, competency: comp, knowledgeNode };
-    });
-
-    return result;
+    return db.transaction((tx) =>
+      this.recordCompetencyEvidenceInTx(tx, this.userId, input)
+    );
   }
 
   async getTutoringSession(sessionId: string): Promise<TutoringSession | null> {
@@ -3603,6 +3815,12 @@ export class PostgresLearningRepository implements LearningRepository {
       itemEvaluations: normalized.itemEvaluations ?? null,
       report: normalized.report ?? null,
       evidenceIdsRecorded: normalized.evidenceIdsRecorded,
+      humanReviewId: normalized.humanReviewId ?? null,
+      humanReviewStatus: normalized.humanReviewStatus ?? null,
+      humanReviewDecision: normalized.humanReviewDecision ?? null,
+      humanReviewedAt: normalized.humanReviewedAt ?? null,
+      humanReviewedBy: normalized.humanReviewedBy ?? null,
+      resubmissionRequested: normalized.resubmissionRequested ?? false,
       version: normalized.version,
       processedRequestIds: normalized.processedRequestIds,
       createdAt: normalized.createdAt,
@@ -3737,6 +3955,12 @@ export class PostgresLearningRepository implements LearningRepository {
           itemEvaluations: saved.itemEvaluations ?? null,
           report: saved.report ?? null,
           evidenceIdsRecorded: saved.evidenceIdsRecorded,
+          humanReviewId: saved.humanReviewId ?? null,
+          humanReviewStatus: saved.humanReviewStatus ?? null,
+          humanReviewDecision: saved.humanReviewDecision ?? null,
+          humanReviewedAt: saved.humanReviewedAt ?? null,
+          humanReviewedBy: saved.humanReviewedBy ?? null,
+          resubmissionRequested: saved.resubmissionRequested ?? false,
           startedAt: saved.startedAt ?? null,
           expiresAt: saved.expiresAt ?? null,
           submittedAt: saved.submittedAt ?? null,
@@ -3761,6 +3985,1101 @@ export class PostgresLearningRepository implements LearningRepository {
       }
 
       return saved;
+    });
+  }
+
+  async ensureReviewForAssessmentSession(input: {
+    session: AdaptiveAssessmentSession;
+    reviewReason?: string;
+    learnerEmail?: string;
+    learnerDisplayName?: string;
+    nowIso?: string;
+  }): Promise<{ review: HumanReviewRecord; created: boolean }> {
+    const db = this.dbClient();
+    return db.transaction(async (tx) => {
+      const [existingRow] = await tx
+        .select()
+        .from(schema.humanReviews)
+        .where(eq(schema.humanReviews.assessmentSessionId, input.session.id))
+        .limit(1);
+      if (existingRow) {
+        return {
+          review: mapPgHumanReviewRow(existingRow),
+          created: false,
+        };
+      }
+
+      let resolvedEmail = input.learnerEmail;
+      let resolvedDisplayName = input.learnerDisplayName;
+      if (!resolvedEmail || !resolvedDisplayName) {
+        const [userRow] = await tx
+          .select()
+          .from(schema.users)
+          .where(eq(schema.users.id, input.session.userId))
+          .limit(1);
+        resolvedEmail = resolvedEmail ?? userRow?.email;
+        resolvedDisplayName = resolvedDisplayName ?? userRow?.displayName;
+      }
+
+      const { review, createdEvent } = buildHumanReviewFromAssessmentSession({
+        session: input.session,
+        learnerEmail: resolvedEmail,
+        learnerDisplayName: resolvedDisplayName,
+        reviewReason: input.reviewReason,
+        nowIso: input.nowIso,
+      });
+
+      await tx.insert(schema.humanReviews).values({
+        id: review.id,
+        assessmentSessionId: review.assessmentSessionId,
+        blueprintId: review.blueprintId,
+        learningPathId: review.learningPathId,
+        learnerUserId: review.learnerUserId,
+        learnerEmail: review.learnerEmail ?? null,
+        learnerDisplayName: review.learnerDisplayName ?? null,
+        subject: review.subject,
+        assessmentType: review.assessmentType,
+        assessmentTitle: review.assessmentTitle,
+        competencies: review.competencies,
+        reviewReason: review.reviewReason,
+        itemsRequiringReview: review.itemsRequiringReview,
+        status: review.status,
+        assignedReviewerId: review.assignedReviewerId ?? null,
+        assignedReviewerEmail: review.assignedReviewerEmail ?? null,
+        assignedReviewerDisplayName: review.assignedReviewerDisplayName ?? null,
+        decision: review.decision ?? null,
+        rationale: review.rationale ?? null,
+        itemAdjustments: review.itemAdjustments ?? null,
+        escalated: review.escalated,
+        escalatedByReviewerId: review.escalatedByReviewerId ?? null,
+        escalationReason: review.escalationReason ?? null,
+        resubmissionInstructions: review.resubmissionInstructions ?? null,
+        evidenceIdsApplied: review.evidenceIdsApplied,
+        originalItemEvaluations: review.originalItemEvaluations,
+        originalReport: review.originalReport ?? null,
+        version: review.version,
+        processedRequestIds: review.processedRequestIds,
+        createdAt: review.createdAt,
+        claimedAt: review.claimedAt ?? null,
+        reviewStartedAt: review.reviewStartedAt ?? null,
+        escalatedAt: review.escalatedAt ?? null,
+        resolvedAt: review.resolvedAt ?? null,
+        dismissedAt: review.dismissedAt ?? null,
+        cancelledAt: review.cancelledAt ?? null,
+        updatedAt: review.updatedAt,
+      });
+
+      await tx.insert(schema.humanReviewAuditEvents).values({
+        id: createdEvent.id,
+        reviewId: createdEvent.reviewId,
+        assessmentSessionId: createdEvent.assessmentSessionId,
+        learnerUserId: createdEvent.learnerUserId,
+        actorUserId: createdEvent.actorUserId,
+        actorEmail: createdEvent.actorEmail ?? null,
+        actorRole: createdEvent.actorRole,
+        eventType: createdEvent.eventType,
+        fromStatus: createdEvent.fromStatus ?? null,
+        toStatus: createdEvent.toStatus,
+        decision: createdEvent.decision ?? null,
+        rationale: createdEvent.rationale ?? null,
+        originalEvaluationsSnapshot:
+          createdEvent.originalEvaluationsSnapshot ?? null,
+        adjustmentDetails: createdEvent.adjustmentDetails ?? null,
+        evidenceImpactSummary: createdEvent.evidenceImpactSummary ?? null,
+        evidenceIdsApplied: createdEvent.evidenceIdsApplied,
+        createdAt: createdEvent.createdAt,
+      });
+
+      await tx
+        .update(schema.adaptiveAssessmentSessions)
+        .set({
+          humanReviewId: review.id,
+          humanReviewStatus: review.status,
+        })
+        .where(
+          and(
+            eq(schema.adaptiveAssessmentSessions.id, input.session.id),
+            eq(schema.adaptiveAssessmentSessions.userId, input.session.userId)
+          )
+        );
+
+      return { review, created: true };
+    });
+  }
+
+  async getHumanReview(reviewId: string): Promise<HumanReviewRecord | null> {
+    const db = this.dbClient();
+    const [row] = await db
+      .select()
+      .from(schema.humanReviews)
+      .where(eq(schema.humanReviews.id, reviewId))
+      .limit(1);
+    return row ? mapPgHumanReviewRow(row) : null;
+  }
+
+  async getHumanReviewBySessionId(
+    sessionId: string
+  ): Promise<HumanReviewRecord | null> {
+    const db = this.dbClient();
+    const [row] = await db
+      .select()
+      .from(schema.humanReviews)
+      .where(eq(schema.humanReviews.assessmentSessionId, sessionId))
+      .limit(1);
+    return row ? mapPgHumanReviewRow(row) : null;
+  }
+
+  async listHumanReviews(
+    filter?: HumanReviewFilter
+  ): Promise<HumanReviewRecord[]> {
+    const db = this.dbClient();
+    const conditions = [];
+    if (filter?.status) {
+      conditions.push(eq(schema.humanReviews.status, filter.status));
+    }
+    if (filter?.learnerUserId) {
+      conditions.push(
+        eq(schema.humanReviews.learnerUserId, filter.learnerUserId)
+      );
+    }
+    if (filter?.assignedReviewerId) {
+      conditions.push(
+        eq(schema.humanReviews.assignedReviewerId, filter.assignedReviewerId)
+      );
+    }
+    if (filter?.learningPathId) {
+      conditions.push(
+        eq(schema.humanReviews.learningPathId, filter.learningPathId)
+      );
+    }
+    if (filter?.assessmentSessionId) {
+      conditions.push(
+        eq(schema.humanReviews.assessmentSessionId, filter.assessmentSessionId)
+      );
+    }
+    if (typeof filter?.escalated === 'boolean') {
+      conditions.push(eq(schema.humanReviews.escalated, filter.escalated));
+    }
+
+    const baseQuery = db.select().from(schema.humanReviews);
+    const filteredQuery =
+      conditions.length > 0 ? baseQuery.where(and(...conditions)) : baseQuery;
+    const rows = await filteredQuery.orderBy(desc(schema.humanReviews.updatedAt));
+    return filterAndSortHumanReviews(rows.map(mapPgHumanReviewRow), filter);
+  }
+
+  async listHumanReviewAuditEvents(
+    reviewId: string
+  ): Promise<HumanReviewAuditEvent[]> {
+    const db = this.dbClient();
+    const rows = await db
+      .select()
+      .from(schema.humanReviewAuditEvents)
+      .where(eq(schema.humanReviewAuditEvents.reviewId, reviewId));
+    return rows
+      .map(mapPgHumanReviewAuditEventRow)
+      .sort((a, b) => a.createdAt.localeCompare(b.createdAt));
+  }
+
+  async getAdaptiveAssessmentSessionForReview(reviewId: string): Promise<{
+    review: HumanReviewRecord;
+    session: AdaptiveAssessmentSession;
+  } | null> {
+    const review = await this.getHumanReview(reviewId);
+    if (!review) return null;
+    const db = this.dbClient();
+    const [row] = await db
+      .select()
+      .from(schema.adaptiveAssessmentSessions)
+      .where(
+        and(
+          eq(schema.adaptiveAssessmentSessions.id, review.assessmentSessionId),
+          eq(schema.adaptiveAssessmentSessions.userId, review.learnerUserId)
+        )
+      )
+      .limit(1);
+    if (!row) return null;
+    return {
+      review,
+      session: mapPgAdaptiveAssessmentSessionRow(row),
+    };
+  }
+
+  async applyHumanReviewTransition(input: {
+    reviewId: string;
+    actor: HumanReviewActor;
+    action: HumanReviewTransitionAction;
+    decision?: HumanReviewDecision;
+    rationale?: string;
+    itemAdjustments?: HumanReviewItemAdjustment[];
+    resubmissionInstructions?: string;
+    expectedVersion?: number;
+    clientRequestId?: string;
+    nowIso?: string;
+  }): Promise<HumanReviewActionResult> {
+    const db = this.dbClient();
+    return db.transaction(async (tx) => {
+      const [reviewRow] = await tx
+        .select()
+        .from(schema.humanReviews)
+        .where(eq(schema.humanReviews.id, input.reviewId))
+        .limit(1);
+
+      if (!reviewRow) {
+        throw new HumanReviewError(
+          `Human review ${input.reviewId} not found.`,
+          404,
+          'REVIEW_NOT_FOUND'
+        );
+      }
+
+      const review = mapPgHumanReviewRow(reviewRow);
+      const learnerUserId = review.learnerUserId;
+
+      const [sessionRow] = await tx
+        .select()
+        .from(schema.adaptiveAssessmentSessions)
+        .where(
+          and(
+            eq(schema.adaptiveAssessmentSessions.id, review.assessmentSessionId),
+            eq(schema.adaptiveAssessmentSessions.userId, learnerUserId)
+          )
+        )
+        .limit(1);
+
+      if (!sessionRow) {
+        throw new HumanReviewError(
+          `Assessment session ${review.assessmentSessionId} not found for review ${review.id}.`,
+          404,
+          'ASSESSMENT_SESSION_NOT_FOUND'
+        );
+      }
+
+      const session = mapPgAdaptiveAssessmentSessionRow(sessionRow);
+
+      const existingEvRows = await tx
+        .select()
+        .from(schema.competencyEvidence)
+        .where(
+          and(
+            eq(schema.competencyEvidence.userId, learnerUserId),
+            or(
+              eq(schema.competencyEvidence.sourceId, session.id),
+              eq(schema.competencyEvidence.sessionId, session.id)
+            )
+          )
+        );
+      const existingEvidenceForSession: CompetencyEvidence[] = existingEvRows.map(
+        (e) => ({
+          id: e.id,
+          userId: e.userId,
+          competencyId: e.competencyId,
+          sourceType: e.sourceType as CompetencyEvidence['sourceType'],
+          sourceId: e.sourceId,
+          verificationType:
+            e.verificationType as CompetencyEvidence['verificationType'],
+          assisted: e.assisted,
+          summary: e.summary,
+          score: e.score,
+          dimension: (e.dimension as EvidenceDimension) ?? undefined,
+          passed: e.passed ?? undefined,
+          resultingStatus:
+            (e.resultingStatus as Competency['status']) ?? undefined,
+          decisionReason: e.decisionReason ?? undefined,
+          evidenceScope: (e.evidenceScope as EvidenceScopeHint) ?? undefined,
+          sessionId: e.sessionId ?? undefined,
+          createdAt:
+            e.createdAt instanceof Date
+              ? e.createdAt.toISOString()
+              : String(e.createdAt),
+        })
+      );
+
+      const prepared = prepareHumanReviewTransition({
+        review,
+        session,
+        existingEvidenceForSession,
+        actor: input.actor,
+        action: input.action,
+        decision: input.decision,
+        rationale: input.rationale,
+        itemAdjustments: input.itemAdjustments,
+        resubmissionInstructions: input.resubmissionInstructions,
+        expectedVersion: input.expectedVersion,
+        clientRequestId: input.clientRequestId,
+        nowIso: input.nowIso,
+      });
+
+      if (prepared.idempotentReplay) {
+        const auditRows = await tx
+          .select()
+          .from(schema.humanReviewAuditEvents)
+          .where(eq(schema.humanReviewAuditEvents.reviewId, review.id));
+        return {
+          review,
+          auditEvents: auditRows
+            .map(mapPgHumanReviewAuditEventRow)
+            .sort((a, b) => a.createdAt.localeCompare(b.createdAt)),
+          session,
+          evidenceRecorded: [],
+          updatedKnowledgeNodes: [],
+          idempotentReplay: true,
+        };
+      }
+
+      const evidenceRecorded: CompetencyEvidence[] = [];
+      const updatedKnowledgeNodes: PersistedKnowledgeNode[] = [];
+      const evidenceIdsApplied: string[] = [];
+      const nowIso = prepared.nextReview.updatedAt;
+
+      for (const spec of prepared.evidenceSpecsToRecord) {
+        if (!spec.shouldRecord) continue;
+        const recorded = await this.recordCompetencyEvidenceInTx(
+          tx,
+          learnerUserId,
+          {
+            competencyId: spec.competencyId,
+            sourceType: spec.sourceType,
+            sourceId: session.id,
+            verificationType: spec.verificationType,
+            assisted: spec.assisted,
+            evidenceScope: spec.evidenceScope,
+            dimension: spec.dimension,
+            score: spec.score,
+            passed: spec.passed,
+            summary: `${spec.summary} [Human reviewed: ${prepared.nextReview.decision}]`,
+            sessionId: session.id,
+            createdAt: nowIso,
+          }
+        );
+        evidenceRecorded.push(recorded.evidence);
+        updatedKnowledgeNodes.push(recorded.knowledgeNode);
+        evidenceIdsApplied.push(recorded.evidence.id);
+      }
+
+      const finalReview = normalizeHumanReviewRecord({
+        ...prepared.nextReview,
+        evidenceIdsApplied: Array.from(
+          new Set([
+            ...prepared.nextReview.evidenceIdsApplied,
+            ...evidenceIdsApplied,
+          ])
+        ),
+      });
+
+      const finalSession = normalizeBoundedAdaptiveAssessmentSession(
+        {
+          ...prepared.nextSession,
+          evidenceIdsRecorded: Array.from(
+            new Set([
+              ...prepared.nextSession.evidenceIdsRecorded,
+              ...evidenceIdsApplied,
+            ])
+          ),
+          version: session.version + 1,
+        },
+        learnerUserId
+      );
+
+      const updatedReviewRows = await tx
+        .update(schema.humanReviews)
+        .set({
+          status: finalReview.status,
+          assignedReviewerId: finalReview.assignedReviewerId ?? null,
+          assignedReviewerEmail: finalReview.assignedReviewerEmail ?? null,
+          assignedReviewerDisplayName:
+            finalReview.assignedReviewerDisplayName ?? null,
+          decision: finalReview.decision ?? null,
+          rationale: finalReview.rationale ?? null,
+          itemAdjustments: finalReview.itemAdjustments ?? null,
+          escalated: finalReview.escalated,
+          escalatedByReviewerId: finalReview.escalatedByReviewerId ?? null,
+          escalationReason: finalReview.escalationReason ?? null,
+          resubmissionInstructions: finalReview.resubmissionInstructions ?? null,
+          evidenceIdsApplied: finalReview.evidenceIdsApplied,
+          version: finalReview.version,
+          processedRequestIds: finalReview.processedRequestIds,
+          claimedAt: finalReview.claimedAt ?? null,
+          reviewStartedAt: finalReview.reviewStartedAt ?? null,
+          escalatedAt: finalReview.escalatedAt ?? null,
+          resolvedAt: finalReview.resolvedAt ?? null,
+          dismissedAt: finalReview.dismissedAt ?? null,
+          cancelledAt: finalReview.cancelledAt ?? null,
+          updatedAt: finalReview.updatedAt,
+        })
+        .where(
+          and(
+            eq(schema.humanReviews.id, finalReview.id),
+            eq(schema.humanReviews.version, review.version)
+          )
+        )
+        .returning();
+
+      if (updatedReviewRows.length === 0) {
+        throw new HumanReviewError(
+          `Human review ${finalReview.id} was updated concurrently.`,
+          409,
+          'CONCURRENT_SESSION_UPDATE'
+        );
+      }
+
+      await tx
+        .update(schema.adaptiveAssessmentSessions)
+        .set({
+          status: finalSession.status,
+          evidenceIdsRecorded: finalSession.evidenceIdsRecorded,
+          humanReviewId: finalSession.humanReviewId ?? null,
+          humanReviewStatus: finalSession.humanReviewStatus ?? null,
+          humanReviewDecision: finalSession.humanReviewDecision ?? null,
+          humanReviewedAt: finalSession.humanReviewedAt ?? null,
+          humanReviewedBy: finalSession.humanReviewedBy ?? null,
+          resubmissionRequested: finalSession.resubmissionRequested ?? false,
+          completedAt: finalSession.completedAt ?? null,
+          version: finalSession.version,
+          updatedAt: finalSession.updatedAt,
+        })
+        .where(
+          and(
+            eq(schema.adaptiveAssessmentSessions.id, finalSession.id),
+            eq(schema.adaptiveAssessmentSessions.userId, learnerUserId)
+          )
+        );
+
+      const auditEvent: HumanReviewAuditEvent = {
+        ...prepared.auditEvent!,
+        evidenceIdsApplied,
+      };
+      await tx.insert(schema.humanReviewAuditEvents).values({
+        id: auditEvent.id,
+        reviewId: auditEvent.reviewId,
+        assessmentSessionId: auditEvent.assessmentSessionId,
+        learnerUserId: auditEvent.learnerUserId,
+        actorUserId: auditEvent.actorUserId,
+        actorEmail: auditEvent.actorEmail ?? null,
+        actorRole: auditEvent.actorRole,
+        eventType: auditEvent.eventType,
+        fromStatus: auditEvent.fromStatus ?? null,
+        toStatus: auditEvent.toStatus,
+        decision: auditEvent.decision ?? null,
+        rationale: auditEvent.rationale ?? null,
+        originalEvaluationsSnapshot:
+          auditEvent.originalEvaluationsSnapshot ?? null,
+        adjustmentDetails: auditEvent.adjustmentDetails ?? null,
+        evidenceImpactSummary: auditEvent.evidenceImpactSummary ?? null,
+        evidenceIdsApplied: auditEvent.evidenceIdsApplied,
+        createdAt: auditEvent.createdAt,
+      });
+
+      if (prepared.teachingInteractionSummary) {
+        const primaryCompId =
+          finalSession.competencyId ??
+          finalSession.blueprint.competencies[0]?.competencyId ??
+          '';
+        if (primaryCompId) {
+          await this.insertTeachingInteractionInTx(
+            tx,
+            buildBoundedTeachingInteractionLog({
+              userId: learnerUserId,
+              competencyId: primaryCompId,
+              learningPathId: finalSession.learningPathId,
+              sessionId: finalSession.id,
+              eventType: 'human_review',
+              evidenceId: evidenceIdsApplied[0],
+              reasonSummary: prepared.teachingInteractionSummary,
+              occurredAt: nowIso,
+            }),
+            learnerUserId
+          );
+        }
+      }
+
+      const auditRows = await tx
+        .select()
+        .from(schema.humanReviewAuditEvents)
+        .where(eq(schema.humanReviewAuditEvents.reviewId, finalReview.id));
+
+      return {
+        review: finalReview,
+        auditEvents: auditRows
+          .map(mapPgHumanReviewAuditEventRow)
+          .sort((a, b) => a.createdAt.localeCompare(b.createdAt)),
+        session: finalSession,
+        evidenceRecorded,
+        updatedKnowledgeNodes,
+        idempotentReplay: false,
+      };
+    });
+  }
+
+  async createRetentionRevisionSession(
+    session: RetentionRevisionSession
+  ): Promise<RetentionRevisionSession> {
+    const db = this.dbClient();
+    const normalized = normalizeBoundedRetentionRevisionSession(
+      { ...session, version: 1 },
+      this.userId
+    );
+    await db.insert(schema.retentionRevisionSessions).values({
+      id: normalized.id,
+      userId: this.userId,
+      learningPathId: normalized.learningPathId,
+      learningPathTitle: normalized.learningPathTitle,
+      subject: normalized.subject,
+      instructionalFormat: normalized.instructionalFormat,
+      title: normalized.title,
+      workflowMode: normalized.workflowMode,
+      sessionCategory: normalized.sessionCategory,
+      status: normalized.status,
+      currentSlotIndex: normalized.currentSlotIndex,
+      slots: normalized.slots,
+      attempts: normalized.attempts,
+      recentFingerprints: normalized.recentFingerprints,
+      version: normalized.version,
+      processedRequestIds: normalized.processedRequestIds,
+      createdAt: normalized.createdAt,
+      updatedAt: normalized.updatedAt,
+      completedAt: normalized.completedAt ?? null,
+    });
+    return normalized;
+  }
+
+  async getRetentionRevisionSession(
+    sessionId: string
+  ): Promise<RetentionRevisionSession | null> {
+    const db = this.dbClient();
+    const [row] = await db
+      .select()
+      .from(schema.retentionRevisionSessions)
+      .where(
+        and(
+          eq(schema.retentionRevisionSessions.id, sessionId),
+          eq(schema.retentionRevisionSessions.userId, this.userId)
+        )
+      )
+      .limit(1);
+    return row ? mapPgRetentionRevisionSessionRow(row) : null;
+  }
+
+  async listRetentionRevisionSessions(filter?: {
+    learningPathId?: string;
+    workflowMode?: RetentionRevisionSessionMode;
+    status?: RetentionRevisionSessionStatus;
+    limit?: number;
+  }): Promise<RetentionRevisionSession[]> {
+    const db = this.dbClient();
+    const conditions = [
+      eq(schema.retentionRevisionSessions.userId, this.userId),
+    ];
+    if (filter?.learningPathId) {
+      conditions.push(
+        eq(
+          schema.retentionRevisionSessions.learningPathId,
+          filter.learningPathId
+        )
+      );
+    }
+    if (filter?.workflowMode) {
+      conditions.push(
+        eq(schema.retentionRevisionSessions.workflowMode, filter.workflowMode)
+      );
+    }
+    if (filter?.status) {
+      conditions.push(
+        eq(schema.retentionRevisionSessions.status, filter.status)
+      );
+    }
+    const baseQuery = db
+      .select()
+      .from(schema.retentionRevisionSessions)
+      .where(and(...conditions))
+      .orderBy(desc(schema.retentionRevisionSessions.updatedAt));
+    const rows =
+      typeof filter?.limit === 'number'
+        ? await baseQuery.limit(Math.max(0, filter.limit))
+        : await baseQuery;
+    return rows.map(mapPgRetentionRevisionSessionRow);
+  }
+
+  async updateRetentionRevisionSession(
+    session: RetentionRevisionSession,
+    options?: { expectedVersion?: number }
+  ): Promise<RetentionRevisionSession> {
+    const db = this.dbClient();
+    return db.transaction(async (tx) => {
+      const [existingRow] = await tx
+        .select()
+        .from(schema.retentionRevisionSessions)
+        .where(
+          and(
+            eq(schema.retentionRevisionSessions.id, session.id),
+            eq(schema.retentionRevisionSessions.userId, this.userId)
+          )
+        )
+        .limit(1);
+      if (!existingRow) {
+        throw new RetentionEngineError(
+          `Retention revision session ${session.id} not found.`,
+          404,
+          'RETENTION_SESSION_NOT_FOUND'
+        );
+      }
+      const expected = options?.expectedVersion ?? existingRow.version;
+      if (existingRow.version !== expected) {
+        throw new ConcurrentSessionUpdateError(
+          `Retention revision session ${session.id} version mismatch: expected ${expected}, found ${existingRow.version}.`
+        );
+      }
+      const saved = normalizeBoundedRetentionRevisionSession(
+        {
+          ...session,
+          version: existingRow.version + 1,
+        },
+        this.userId
+      );
+      await tx
+        .update(schema.retentionRevisionSessions)
+        .set({
+          status: saved.status,
+          currentSlotIndex: saved.currentSlotIndex,
+          slots: saved.slots,
+          attempts: saved.attempts,
+          recentFingerprints: saved.recentFingerprints,
+          version: saved.version,
+          processedRequestIds: saved.processedRequestIds,
+          updatedAt: saved.updatedAt,
+          completedAt: saved.completedAt ?? null,
+        })
+        .where(
+          and(
+            eq(schema.retentionRevisionSessions.id, session.id),
+            eq(schema.retentionRevisionSessions.userId, this.userId),
+            eq(schema.retentionRevisionSessions.version, existingRow.version)
+          )
+        );
+      return saved;
+    });
+  }
+
+  async recordRevisionItemAttempt(input: {
+    sessionId: string;
+    slotIndex: number;
+    submission: RetentionRevisionAttemptRecord['submission'];
+    evaluation: RetentionRevisionAttemptRecord['evaluation'];
+    assistanceLevel:
+      | 'independent'
+      | 'small_hint'
+      | 'substantial_assistance'
+      | 'worked_solution';
+    expectedVersion?: number;
+    clientRequestId?: string;
+    nowIso?: string;
+  }): Promise<{
+    session: RetentionRevisionSession;
+    attempt?: RetentionRevisionAttemptRecord;
+    schedule?: ReviewSchedule;
+    competency?: Competency;
+    evidence?: CompetencyEvidence;
+    knowledgeNode?: PersistedKnowledgeNode;
+    gapCreated?: KnowledgeGap;
+    idempotentReplay: boolean;
+  }> {
+    const db = this.dbClient();
+    return db.transaction(async (tx) => {
+      const [existingRow] = await tx
+        .select()
+        .from(schema.retentionRevisionSessions)
+        .where(
+          and(
+            eq(schema.retentionRevisionSessions.id, input.sessionId),
+            eq(schema.retentionRevisionSessions.userId, this.userId)
+          )
+        )
+        .limit(1);
+      if (!existingRow) {
+        throw new RetentionEngineError(
+          `Retention revision session ${input.sessionId} not found.`,
+          404,
+          'RETENTION_SESSION_NOT_FOUND'
+        );
+      }
+      const existing = mapPgRetentionRevisionSessionRow(existingRow);
+      const reqId = input.clientRequestId?.trim();
+      if (reqId && existing.processedRequestIds.includes(reqId)) {
+        const prevAttempt = [...existing.attempts]
+          .reverse()
+          .find((a) => a.slotIndex === input.slotIndex);
+        return {
+          session: existing,
+          attempt: prevAttempt,
+          idempotentReplay: true,
+        };
+      }
+
+      const expected = input.expectedVersion ?? existing.version;
+      if (existing.version !== expected) {
+        throw new ConcurrentSessionUpdateError(
+          `Retention revision session ${existing.id} version mismatch: expected ${expected}, found ${existing.version}.`
+        );
+      }
+      if (existing.status !== 'active') {
+        throw new RetentionEngineError(
+          `Cannot submit to revision session in status "${existing.status}".`,
+          409,
+          'RETENTION_SESSION_NOT_ACTIVE'
+        );
+      }
+
+      const slot = existing.slots[input.slotIndex];
+      if (!slot || !slot.exercise) {
+        throw new RetentionEngineError(
+          `Revision slot ${input.slotIndex} does not have an active exercise.`,
+          400,
+          'INVALID_RETENTION_SLOT'
+        );
+      }
+      if (slot.submitted) {
+        throw new RetentionEngineError(
+          `Revision slot ${input.slotIndex} has already been submitted.`,
+          409,
+          'RETENTION_SLOT_ALREADY_SUBMITTED'
+        );
+      }
+
+      const [compRow] = await tx
+        .select()
+        .from(schema.competencies)
+        .where(
+          and(
+            eq(schema.competencies.id, slot.competencyId),
+            eq(schema.competencies.userId, this.userId)
+          )
+        )
+        .limit(1);
+      if (!compRow) {
+        throw new RetentionEngineError(
+          `Competency ${slot.competencyId} not found.`,
+          404,
+          'COMPETENCY_NOT_FOUND'
+        );
+      }
+
+      const competency: Competency = {
+        id: compRow.id,
+        learningPathId: compRow.learningPathId,
+        code: compRow.code,
+        title: compRow.title,
+        description: compRow.description,
+        status: compRow.status as Competency['status'],
+        confidenceScore: compRow.confidenceScore,
+        lastEvaluatedAt: compRow.lastEvaluatedAt,
+        dimensionScores:
+          (compRow.dimensionScores as Competency['dimensionScores']) ?? undefined,
+        independentDemonstrationsCount: compRow.independentDemonstrationsCount,
+        retentionFailureStreak: compRow.retentionFailureStreak,
+        lastTransitionReason: compRow.lastTransitionReason ?? undefined,
+      };
+
+      const now = input.nowIso ?? new Date().toISOString();
+      const previousStatus = competency.status;
+      const attemptId = `retatt-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
+
+      const evidenceSpec = mapRevisionAttemptToEvidenceSpec({
+        slot,
+        exercise: slot.exercise,
+        evaluation: input.evaluation,
+        assistanceLevel: input.assistanceLevel,
+      });
+
+      let evidence: CompetencyEvidence | undefined;
+      if (evidenceSpec.shouldRecord) {
+        const decision = evaluateCompetencyTransition(competency, {
+          sourceType: 'exercise',
+          score: evidenceSpec.score,
+          assisted: evidenceSpec.assisted,
+          passed: evidenceSpec.passed,
+          evidenceScope: evidenceSpec.evidenceScope,
+          dimensions: {
+            [evidenceSpec.dimension]: evidenceSpec.score,
+          },
+        });
+        competency.status = decision.newStatus;
+        competency.confidenceScore = decision.confidenceScore;
+        competency.dimensionScores = decision.dimensionScores;
+        competency.independentDemonstrationsCount =
+          decision.independentDemonstrationsCount;
+        competency.retentionFailureStreak = decision.retentionFailureStreak;
+        competency.lastTransitionReason = decision.decisionReason;
+        competency.lastEvaluatedAt = now;
+
+        await tx
+          .update(schema.competencies)
+          .set({
+            status: competency.status,
+            confidenceScore: competency.confidenceScore,
+            dimensionScores: competency.dimensionScores,
+            independentDemonstrationsCount:
+              competency.independentDemonstrationsCount ?? 0,
+            retentionFailureStreak: competency.retentionFailureStreak ?? 0,
+            lastTransitionReason: competency.lastTransitionReason,
+            lastEvaluatedAt: now,
+          })
+          .where(eq(schema.competencies.id, competency.id));
+
+        evidence = {
+          id: `ev-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+          userId: this.userId,
+          competencyId: competency.id,
+          sourceType: 'exercise',
+          sourceId: attemptId,
+          verificationType: evidenceSpec.verificationType,
+          assisted: evidenceSpec.assisted,
+          summary: evidenceSpec.summary,
+          score: evidenceSpec.score,
+          dimension: evidenceSpec.dimension,
+          passed: evidenceSpec.passed,
+          resultingStatus: decision.newStatus,
+          decisionReason: decision.decisionReason,
+          evidenceScope: evidenceSpec.evidenceScope,
+          sessionId: existing.id,
+          createdAt: now,
+        };
+        await tx.insert(schema.competencyEvidence).values({
+          id: evidence.id,
+          userId: this.userId,
+          competencyId: competency.id,
+          sourceType: evidence.sourceType,
+          sourceId: evidence.sourceId,
+          verificationType: evidence.verificationType,
+          assisted: evidence.assisted,
+          summary: evidence.summary,
+          score: evidence.score,
+          dimension: evidence.dimension ?? null,
+          passed: evidence.passed ?? null,
+          resultingStatus: evidence.resultingStatus ?? null,
+          decisionReason: evidence.decisionReason ?? null,
+          evidenceScope: evidence.evidenceScope ?? null,
+          sessionId: evidence.sessionId ?? null,
+          createdAt: parsePgTimestamp(now),
+        });
+      }
+
+      const knowledgeNode = await this.recomputeKnowledgeNodeInTx(
+        tx,
+        competency,
+        { nowIso: now }
+      );
+      if (evidence) {
+        await this.insertTeachingInteractionInTx(
+          tx,
+          buildBoundedTeachingInteractionLog({
+            userId: this.userId,
+            competencyId: competency.id,
+            learningPathId: existing.learningPathId,
+            sessionId: existing.id,
+            eventType: 'evidence_recorded',
+            evidenceId: evidence.id,
+            reasonSummary: evidence.summary,
+            occurredAt: now,
+          })
+        );
+      }
+
+      let nextSchedule: ReviewSchedule | undefined;
+      if (evidenceSpec.shouldRecord) {
+        const [schedRow] = await tx
+          .select()
+          .from(schema.reviewSchedules)
+          .where(
+            slot.scheduleId
+              ? and(
+                  eq(schema.reviewSchedules.id, slot.scheduleId),
+                  eq(schema.reviewSchedules.userId, this.userId)
+                )
+              : and(
+                  eq(schema.reviewSchedules.competencyId, competency.id),
+                  eq(schema.reviewSchedules.userId, this.userId)
+                )
+          )
+          .limit(1);
+        if (schedRow) {
+          const schedule: ReviewSchedule = {
+            id: schedRow.id,
+            userId: schedRow.userId,
+            learningPathId: schedRow.learningPathId,
+            moduleId: schedRow.moduleId ?? undefined,
+            competencyId: schedRow.competencyId,
+            competencyCode: schedRow.competencyCode,
+            competencyTitle: schedRow.competencyTitle,
+            intervalDays: schedRow.intervalDays,
+            easeFactor: Number(schedRow.easeFactor),
+            repetitions: schedRow.repetitions,
+            retentionFailureCount: schedRow.retentionFailureCount,
+            lastReviewedAt: schedRow.lastReviewedAt,
+            nextDueAt: schedRow.nextDueAt,
+            lastScore: schedRow.lastScore,
+            preferredFormat: schedRow.preferredFormat as ReviewFormat,
+            createdAt: schedRow.createdAt,
+            updatedAt: schedRow.updatedAt,
+          };
+          const { nextSchedule: computed } = computeNextReviewSchedule({
+            schedule,
+            competency,
+            scorePercent: input.evaluation.scorePercent,
+            passed: input.evaluation.passed,
+            assisted: evidenceSpec.assisted,
+            nowIso: now,
+          });
+          await tx
+            .update(schema.reviewSchedules)
+            .set({
+              intervalDays: computed.intervalDays,
+              easeFactor: String(computed.easeFactor),
+              repetitions: computed.repetitions,
+              retentionFailureCount: computed.retentionFailureCount,
+              lastReviewedAt: computed.lastReviewedAt,
+              nextDueAt: computed.nextDueAt,
+              lastScore: computed.lastScore,
+              preferredFormat: computed.preferredFormat,
+              updatedAt: now,
+            })
+            .where(eq(schema.reviewSchedules.id, computed.id));
+          nextSchedule = computed;
+        }
+      }
+
+      let gapCreated: KnowledgeGap | undefined;
+      if (evidenceSpec.shouldRecord && !input.evaluation.passed) {
+        const existingGaps = await tx
+          .select()
+          .from(schema.knowledgeGaps)
+          .where(
+            and(
+              eq(schema.knowledgeGaps.competencyId, competency.id),
+              eq(schema.knowledgeGaps.userId, this.userId),
+              eq(schema.knowledgeGaps.resolved, false)
+            )
+          )
+          .limit(1);
+        if (existingGaps.length === 0) {
+          gapCreated = {
+            id: `gap-rev-${Date.now()}-${Math.random().toString(36).slice(2, 5)}`,
+            userId: this.userId,
+            learningPathId: existing.learningPathId,
+            competencyId: competency.id,
+            topic: `${competency.title} Retrieval Gap`,
+            description:
+              input.evaluation.reasoningGaps[0] ||
+              input.evaluation.feedbackSummary,
+            severity:
+              (competency.retentionFailureStreak ?? 0) >= 2
+                ? 'high'
+                : 'medium',
+            recommendedAction: `Revisit ${competency.title} and complete a targeted retention reassessment once ready.`,
+            resolved: false,
+            createdAt: now,
+          };
+          await tx.insert(schema.knowledgeGaps).values({
+            id: gapCreated.id,
+            userId: this.userId,
+            learningPathId: gapCreated.learningPathId,
+            competencyId: gapCreated.competencyId ?? null,
+            topic: gapCreated.topic,
+            description: gapCreated.description,
+            severity: gapCreated.severity,
+            recommendedAction: gapCreated.recommendedAction,
+            resolved: false,
+            createdAt: now,
+          });
+        }
+      }
+
+      const attemptRecord: RetentionRevisionAttemptRecord = {
+        id: attemptId,
+        slotIndex: slot.slotIndex,
+        competencyId: slot.competencyId,
+        competencyCode: slot.competencyCode,
+        competencyTitle: slot.competencyTitle,
+        ...(nextSchedule?.id ?? slot.scheduleId
+          ? { scheduleId: nextSchedule?.id ?? slot.scheduleId }
+          : {}),
+        format: slot.format,
+        difficulty: slot.difficulty,
+        retrievalFocus: slot.retrievalFocus,
+        title: slot.exercise.title,
+        prompt: slot.exercise.prompt,
+        assisted: evidenceSpec.assisted,
+        submission: input.submission,
+        evaluation: input.evaluation,
+        ...(evidence ? { evidenceId: evidence.id } : {}),
+        evidenceRecorded: Boolean(evidence),
+        evidenceNote: evidenceSpec.reason,
+        previousStatus,
+        newStatus: competency.status,
+        scheduleUpdated: Boolean(nextSchedule),
+        ...(nextSchedule
+          ? {
+              nextIntervalDays: nextSchedule.intervalDays,
+              nextDueAt: nextSchedule.nextDueAt,
+            }
+          : {}),
+        ...(gapCreated ? { gapCreatedId: gapCreated.id } : {}),
+        submittedAt: now,
+      };
+
+      const nextSlots = existing.slots.map((s) =>
+        s.slotIndex === slot.slotIndex ? { ...s, submitted: true } : s
+      );
+      const nextPendingIdx = nextSlots.findIndex((s) => !s.submitted);
+      const allSubmitted = nextPendingIdx === -1;
+
+      const savedSession = normalizeBoundedRetentionRevisionSession(
+        {
+          ...existing,
+          status: allSubmitted ? 'completed' : 'active',
+          currentSlotIndex: allSubmitted ? slot.slotIndex : nextPendingIdx,
+          slots: nextSlots,
+          attempts: [...existing.attempts, attemptRecord],
+          processedRequestIds: reqId
+            ? [...existing.processedRequestIds, reqId]
+            : existing.processedRequestIds,
+          version: existing.version + 1,
+          updatedAt: now,
+          ...(allSubmitted ? { completedAt: now } : {}),
+        },
+        this.userId
+      );
+
+      await tx
+        .update(schema.retentionRevisionSessions)
+        .set({
+          status: savedSession.status,
+          currentSlotIndex: savedSession.currentSlotIndex,
+          slots: savedSession.slots,
+          attempts: savedSession.attempts,
+          recentFingerprints: savedSession.recentFingerprints,
+          version: savedSession.version,
+          processedRequestIds: savedSession.processedRequestIds,
+          updatedAt: savedSession.updatedAt,
+          completedAt: savedSession.completedAt ?? null,
+        })
+        .where(
+          and(
+            eq(schema.retentionRevisionSessions.id, existing.id),
+            eq(schema.retentionRevisionSessions.userId, this.userId),
+            eq(schema.retentionRevisionSessions.version, existing.version)
+          )
+        );
+
+      return {
+        session: savedSession,
+        attempt: attemptRecord,
+        schedule: nextSchedule,
+        competency,
+        evidence,
+        knowledgeNode,
+        gapCreated,
+        idempotentReplay: false,
+      };
     });
   }
 

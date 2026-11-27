@@ -1,4 +1,4 @@
-import { useState } from 'react';
+import { useCallback, useEffect, useState } from 'react';
 import {
   AlertTriangle,
   ArrowRight,
@@ -6,6 +6,8 @@ import {
   ChevronDown,
   ChevronUp,
   Info,
+  Loader2,
+  RefreshCw,
   ShieldAlert,
   ShieldCheck,
   Terminal,
@@ -16,7 +18,9 @@ import type {
   AssessmentEvaluationReport,
   AssessmentItemEvaluation,
   AssessmentRemediationRecommendation,
+  HumanReviewLearnerStatusSummary,
 } from '../../../shared/types';
+import { apiClient } from '../../services/apiClient';
 import {
   ADAPTIVE_ASSESSMENT_TYPE_META,
   formatAssessmentStatus,
@@ -25,6 +29,7 @@ import {
   formatVerificationMethodLabel,
   getRemediationActionLabel,
 } from '../../utils/adaptiveAssessmentUi';
+import { describeLearnerReviewSummary } from '../../utils/humanReviewUi';
 
 interface AssessmentResultsReportProps {
   session: AdaptiveAssessmentSessionPublic;
@@ -53,11 +58,52 @@ export function AssessmentResultsReport({
     }
   );
 
+  const shouldCheckHumanReview =
+    session.status === 'awaiting_review' ||
+    Boolean(session.humanReviewId) ||
+    Boolean(session.resubmissionRequested) ||
+    Boolean(report.requiresReview);
+
+  const [reviewSummary, setReviewSummary] =
+    useState<HumanReviewLearnerStatusSummary | null>(null);
+  const [reviewLoading, setReviewLoading] = useState(shouldCheckHumanReview);
+  const [reviewError, setReviewError] = useState<string | null>(null);
+
+  const loadReviewStatus = useCallback(async () => {
+    if (!shouldCheckHumanReview) {
+      setReviewSummary(null);
+      setReviewError(null);
+      setReviewLoading(false);
+      return;
+    }
+    setReviewLoading(true);
+    setReviewError(null);
+    try {
+      const resp = await apiClient.getAssessmentSessionReview(session.id);
+      setReviewSummary(resp.humanReview);
+    } catch (err) {
+      setReviewError(
+        err instanceof Error
+          ? err.message
+          : 'Unable to load human review status.'
+      );
+    } finally {
+      setReviewLoading(false);
+    }
+  }, [session.id, shouldCheckHumanReview]);
+
+  useEffect(() => {
+    void loadReviewStatus();
+  }, [loadReviewStatus]);
+
   const toggleItem = (itemId: string) => {
     setExpandedItemIds((prev) => ({ ...prev, [itemId]: !prev[itemId] }));
   };
 
   const cc = report.completionConditions;
+  const learnerReview = reviewSummary
+    ? describeLearnerReviewSummary(reviewSummary)
+    : null;
 
   return (
     <section
@@ -84,21 +130,27 @@ export function AssessmentResultsReport({
           <div className="sm:text-right shrink-0">
             <div
               className={`font-mono text-3xl font-bold tabular-nums ${
-                report.requiresReview
-                  ? 'text-amber-400'
-                  : report.passed
-                    ? 'text-emerald-400'
-                    : 'text-amber-400'
+                learnerReview?.tone === 'emerald'
+                  ? 'text-emerald-400'
+                  : report.requiresReview || learnerReview?.isPending
+                    ? 'text-amber-400'
+                    : report.passed
+                      ? 'text-emerald-400'
+                      : 'text-amber-400'
               }`}
             >
               {report.overallScorePercent}%
             </div>
             <div className="text-xs text-slate-300 mt-0.5">
-              {report.requiresReview
-                ? 'Awaiting Review'
-                : report.passingCriteriaMet
-                  ? 'Passing Criteria Met'
-                  : 'Criteria Not Yet Met'}
+              {learnerReview
+                ? learnerReview.isPending
+                  ? 'Awaiting Review'
+                  : learnerReview.stageLabel
+                : report.requiresReview && session.status === 'awaiting_review'
+                  ? 'Awaiting Review'
+                  : report.passingCriteriaMet
+                    ? 'Passing Criteria Met'
+                    : 'Criteria Not Yet Met'}
             </div>
             <div className="text-[11px] text-slate-400">
               Evaluation confidence: {report.overallEvaluationConfidence}
@@ -106,21 +158,117 @@ export function AssessmentResultsReport({
           </div>
         </div>
 
-        {/* Review Notice */}
-        {report.requiresReview && (
-          <div className="px-5 py-4 bg-amber-500/10 flex items-start gap-3 text-xs text-amber-100">
-            <ShieldAlert className="w-4 h-4 text-amber-400 shrink-0 mt-0.5" />
-            <div className="space-y-1">
-              <div className="font-semibold text-amber-300">
-                Uncertain Evaluation — Review Required
+        {/* Learner-Facing Human Review Status */}
+        {shouldCheckHumanReview && (
+          <div
+            data-testid="learner-human-review-status"
+            data-review-loaded={reviewLoading ? 'false' : 'true'}
+            className={`px-5 py-4 space-y-3 text-xs ${
+              learnerReview?.tone === 'emerald'
+                ? 'bg-emerald-500/[0.08] text-emerald-100'
+                : learnerReview?.tone === 'slate'
+                  ? 'bg-[#0E121B] text-slate-200'
+                  : 'bg-amber-500/10 text-amber-100'
+            }`}
+          >
+            <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
+              <div className="flex items-start gap-2.5">
+                {reviewLoading && !learnerReview ? (
+                  <Loader2 className="w-4 h-4 animate-spin text-amber-400 shrink-0 mt-0.5" />
+                ) : learnerReview?.tone === 'emerald' ? (
+                  <CheckCircle2 className="w-4 h-4 text-emerald-400 shrink-0 mt-0.5" />
+                ) : (
+                  <ShieldAlert className="w-4 h-4 text-amber-400 shrink-0 mt-0.5" />
+                )}
+                <div className="space-y-1">
+                  <div className="font-semibold text-white">
+                    {reviewLoading && !learnerReview
+                      ? 'Checking Human Review Status...'
+                      : learnerReview
+                        ? learnerReview.headline
+                        : 'Uncertain Evaluation — Review Required'}
+                  </div>
+                  <div className="text-[11px] text-slate-300">
+                    Stage:{' '}
+                    <span className="font-medium text-white">
+                      {reviewLoading && !learnerReview
+                        ? 'Loading'
+                        : learnerReview
+                          ? learnerReview.stageLabel
+                          : 'Awaiting Review'}
+                    </span>
+                    {reviewSummary?.resolvedAt && (
+                      <>
+                        {' · '}
+                        <span className="font-mono tabular-nums text-slate-400">
+                          Updated{' '}
+                          {new Date(reviewSummary.resolvedAt).toLocaleDateString()}
+                        </span>
+                      </>
+                    )}
+                  </div>
+                </div>
               </div>
-              <p className="leading-relaxed">
+
+              <button
+                type="button"
+                onClick={() => void loadReviewStatus()}
+                disabled={reviewLoading}
+                className="inline-flex items-center gap-1.5 min-h-[36px] px-3 rounded-lg border border-white/15 bg-black/20 hover:bg-black/35 text-[11px] font-medium text-slate-100 disabled:opacity-50 self-start sm:self-auto shrink-0"
+              >
+                <RefreshCw
+                  className={`w-3 h-3 ${reviewLoading ? 'animate-spin' : ''}`}
+                  aria-hidden="true"
+                />
+                <span>Check Review Status</span>
+              </button>
+            </div>
+
+            {reviewError ? (
+              <p className="text-red-200">{reviewError}</p>
+            ) : learnerReview ? (
+              <div className="space-y-2.5 pl-6">
+                <p className="leading-relaxed text-slate-200 max-w-[74ch]">
+                  {learnerReview.description}
+                </p>
+
+                {reviewSummary?.reviewReason && (
+                  <p className="text-[11px] text-slate-400">
+                    Flagged reason: {reviewSummary.reviewReason}
+                  </p>
+                )}
+
+                {learnerReview.isResubmissionRequested &&
+                  learnerReview.additionalWorkNotice && (
+                    <div
+                      data-testid="learner-resubmission-notice"
+                      className="rounded-lg border border-amber-400/35 bg-[#0B0E14] p-3.5 space-y-2"
+                    >
+                      <div className="font-semibold text-amber-300">
+                        Requested Additional Work
+                      </div>
+                      <p className="text-slate-100 leading-relaxed whitespace-pre-wrap">
+                        {learnerReview.additionalWorkNotice}
+                      </p>
+                      <button
+                        type="button"
+                        onClick={onStartNewAssessment}
+                        className="inline-flex items-center gap-1.5 min-h-[36px] px-3.5 rounded-lg bg-blue-600 hover:bg-blue-500 text-white text-xs font-medium"
+                      >
+                        <span>Prepare New Assessment Attempt</span>
+                        <ArrowRight className="w-3.5 h-3.5" aria-hidden="true" />
+                      </button>
+                    </div>
+                  )}
+              </div>
+            ) : (
+              <p className="leading-relaxed pl-6">
                 {report.itemsRequiringReview.length} item
                 {report.itemsRequiringReview.length === 1 ? '' : 's'} had low
-                automated evaluation confidence or ambiguity. Mastery promotion is
-                paused for affected competencies until verified.
+                automated evaluation confidence or ambiguity. Mastery promotion
+                is paused for affected competencies until verified.
               </p>
-            </div>
+            )}
           </div>
         )}
 

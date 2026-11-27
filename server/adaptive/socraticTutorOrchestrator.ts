@@ -206,6 +206,7 @@ export interface SocraticStepDecision {
   shouldGenerateVerification: boolean;
   shouldRecordVerificationEvidence: boolean;
   verificationPassedUnaided: boolean;
+  assistedDuringVerification: boolean;
   substantialAssistanceUsed: boolean;
   askClarifyingOnly: boolean;
   reason: string;
@@ -237,6 +238,9 @@ export function decideNextSocraticStep(params: {
 
   // Handle ambiguous/brief answers first across all active stages without burning attempts or falsely promoting
   if (evaluation.outcome === 'ambiguous') {
+    const assistedDuringVerification =
+      isVerificationStage &&
+      (session.verificationTask?.verificationHintsUsed ?? 0) > 0;
     return {
       nextStage: isVerificationStage
         ? 'independent_verification'
@@ -252,6 +256,7 @@ export function decideNextSocraticStep(params: {
       shouldGenerateVerification: false,
       shouldRecordVerificationEvidence: false,
       verificationPassedUnaided: false,
+      assistedDuringVerification,
       substantialAssistanceUsed: session.substantialAssistanceUsed,
       askClarifyingOnly: true,
       reason:
@@ -262,12 +267,13 @@ export function decideNextSocraticStep(params: {
   if (isVerificationStage) {
     const hintsUsedInVerification =
       session.verificationTask?.verificationHintsUsed ?? 0;
+    const assistedDuringVerification = hintsUsedInVerification > 0;
 
     if (
       evaluation.outcome === 'correct' &&
       evaluation.reasoningQuality !== 'superficial'
     ) {
-      const unaidedDuringVerification = hintsUsedInVerification === 0;
+      const unaidedDuringVerification = !assistedDuringVerification;
       return {
         nextStage: 'completed',
         status: 'completed',
@@ -279,6 +285,7 @@ export function decideNextSocraticStep(params: {
         shouldGenerateVerification: false,
         shouldRecordVerificationEvidence: true,
         verificationPassedUnaided: unaidedDuringVerification,
+        assistedDuringVerification,
         substantialAssistanceUsed: session.substantialAssistanceUsed,
         askClarifyingOnly: false,
         reason: unaidedDuringVerification
@@ -302,6 +309,7 @@ export function decideNextSocraticStep(params: {
         shouldGenerateVerification: false,
         shouldRecordVerificationEvidence: false,
         verificationPassedUnaided: false,
+        assistedDuringVerification,
         substantialAssistanceUsed: session.substantialAssistanceUsed,
         askClarifyingOnly: true,
         reason:
@@ -325,6 +333,7 @@ export function decideNextSocraticStep(params: {
       shouldGenerateVerification: false,
       shouldRecordVerificationEvidence: true,
       verificationPassedUnaided: false,
+      assistedDuringVerification,
       substantialAssistanceUsed:
         session.substantialAssistanceUsed || escalateToWorked,
       askClarifyingOnly: false,
@@ -349,6 +358,7 @@ export function decideNextSocraticStep(params: {
         shouldGenerateVerification: false,
         shouldRecordVerificationEvidence: false,
         verificationPassedUnaided: false,
+        assistedDuringVerification: false,
         substantialAssistanceUsed: session.substantialAssistanceUsed,
         askClarifyingOnly: true,
         reason:
@@ -369,6 +379,7 @@ export function decideNextSocraticStep(params: {
       shouldGenerateVerification: true,
       shouldRecordVerificationEvidence: false,
       verificationPassedUnaided: false,
+      assistedDuringVerification: false,
       substantialAssistanceUsed: session.substantialAssistanceUsed,
       askClarifyingOnly: false,
       reason: session.substantialAssistanceUsed
@@ -395,6 +406,7 @@ export function decideNextSocraticStep(params: {
       shouldGenerateVerification: false,
       shouldRecordVerificationEvidence: false,
       verificationPassedUnaided: false,
+      assistedDuringVerification: false,
       substantialAssistanceUsed: true,
       askClarifyingOnly: false,
       reason:
@@ -419,6 +431,7 @@ export function decideNextSocraticStep(params: {
     shouldGenerateVerification: false,
     shouldRecordVerificationEvidence: false,
     verificationPassedUnaided: false,
+    assistedDuringVerification: false,
     substantialAssistanceUsed: isSubstantialAssistanceActive({
       currentHintLevel: nextHintLevel,
       maxHintLevelReached: Math.max(
@@ -593,7 +606,7 @@ export function buildVerificationEvidenceInput(params: {
     assisted: params.assistedDuringVerification,
     score,
     passed: params.passed,
-    summary: `[${params.session.competencyCode}] Socratic independent verification (${params.assistedDuringVerification ? 'assisted' : 'unaided'}): ${params.evaluation.whatUnderstood.slice(0, 160)}`,
+    summary: `[${params.session.competencyCode}] Socratic independent verification (${params.assistedDuringVerification ? 'assisted' : 'unaided'}, ${params.passed ? 'passed' : 'not passed'}): ${params.evaluation.whatUnderstood.slice(0, 160)}`,
   };
 }
 

@@ -6,12 +6,20 @@ export interface AuthenticatedLearner {
   email: string;
   displayName: string;
   authMode: 'firebase_authenticated' | 'local_workspace';
+  emailVerified?: boolean;
+  isReviewer?: boolean;
+  isAdmin?: boolean;
 }
 
 export interface DecodedTokenPayload {
   uid: string;
   email?: string;
   name?: string;
+  email_verified?: boolean;
+  role?: string;
+  roles?: string[];
+  reviewer?: boolean;
+  admin?: boolean;
 }
 
 declare global {
@@ -42,12 +50,76 @@ export function shouldRequireAuthentication(
   return env.REQUIRE_AUTH === 'true';
 }
 
+function parseAllowlist(raw?: string): Set<string> {
+  if (!raw || typeof raw !== 'string') return new Set();
+  return new Set(
+    raw
+      .split(',')
+      .map((s) => s.trim())
+      .filter(Boolean)
+  );
+}
+
+/**
+ * Resolves reviewer/admin privileges strictly from server-verified token claims
+ * and server-configured allowlists (`REVIEWER_USER_IDS`, `REVIEWER_EMAILS`,
+ * `ADMIN_USER_IDS`, `ADMIN_EMAILS`). Never inspects client headers or request body.
+ */
+export function resolveServerPrivileges(
+  decoded: DecodedTokenPayload,
+  env: NodeJS.ProcessEnv = process.env
+): { isReviewer: boolean; isAdmin: boolean; emailVerified: boolean } {
+  const uid = decoded.uid.trim();
+  const email = typeof decoded.email === 'string' ? decoded.email.trim().toLowerCase() : '';
+  const emailVerified = decoded.email_verified === true;
+  const isProd = isProductionEnvironment(env);
+
+  const normalizedRoles = new Set<string>(
+    Array.isArray(decoded.roles)
+      ? decoded.roles
+          .filter((r): r is string => typeof r === 'string')
+          .map((r) => r.trim().toLowerCase())
+      : []
+  );
+  if (typeof decoded.role === 'string' && decoded.role.trim()) {
+    normalizedRoles.add(decoded.role.trim().toLowerCase());
+  }
+
+  const adminIds = parseAllowlist(env.ADMIN_USER_IDS);
+  const adminEmails = new Set(
+    [...parseAllowlist(env.ADMIN_EMAILS)].map((e) => e.toLowerCase())
+  );
+  const reviewerIds = parseAllowlist(env.REVIEWER_USER_IDS);
+  const reviewerEmails = new Set(
+    [...parseAllowlist(env.REVIEWER_EMAILS)].map((e) => e.toLowerCase())
+  );
+
+  // Email-based allowlist matching requires verified email in production (or when email_verified is explicitly false, reject).
+  const canMatchEmail =
+    Boolean(email) && (isProd ? emailVerified : decoded.email_verified !== false);
+
+  const isAdmin =
+    decoded.admin === true ||
+    normalizedRoles.has('admin') ||
+    adminIds.has(uid) ||
+    (canMatchEmail && adminEmails.has(email));
+
+  const isReviewer =
+    isAdmin ||
+    decoded.reviewer === true ||
+    normalizedRoles.has('reviewer') ||
+    reviewerIds.has(uid) ||
+    (canMatchEmail && reviewerEmails.has(email));
+
+  return { isReviewer, isAdmin, emailVerified };
+}
+
 /**
  * Verifies incoming Firebase ID token (Authorization: Bearer <idToken>).
  * - In production (`NODE_ENV === 'production'`), authentication is ALWAYS required;
  *   local workspace fallback is strictly disabled.
  * - In local/dev preview without `REQUIRE_AUTH=true`, unauthenticated requests
- *   map to the local demo workspace (`user-primary`).
+ *   map to the local demo workspace (`user-primary`) with NO reviewer privileges.
  * - Any invalid, expired, malformed, or missing-uid Bearer token is always rejected with 401.
  */
 export function createAuthMiddleware(options?: AuthMiddlewareOptions) {
@@ -88,6 +160,7 @@ export function createAuthMiddleware(options?: AuthMiddlewareOptions) {
           });
           return;
         }
+        const privileges = resolveServerPrivileges(decoded);
         req.learner = {
           uid: decoded.uid.trim(),
           email: decoded.email || `${decoded.uid.trim()}@skillforge.user`,
@@ -96,6 +169,9 @@ export function createAuthMiddleware(options?: AuthMiddlewareOptions) {
             decoded.email?.split('@')[0] ||
             'Learner',
           authMode: 'firebase_authenticated',
+          emailVerified: privileges.emailVerified,
+          isReviewer: privileges.isReviewer,
+          isAdmin: privileges.isAdmin,
         };
         next();
         return;
@@ -128,6 +204,9 @@ export function createAuthMiddleware(options?: AuthMiddlewareOptions) {
       email: 'learner@skillforge.local',
       displayName: 'Alex Rivera',
       authMode: 'local_workspace',
+      emailVerified: false,
+      isReviewer: false,
+      isAdmin: false,
     };
     next();
   };

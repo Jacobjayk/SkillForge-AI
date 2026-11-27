@@ -799,7 +799,29 @@ export function mapPracticeAttemptToEvidenceSpec(params: {
     };
   }
 
-  const assisted = assistanceLevel !== 'independent';
+  if (
+    evaluation.verificationMethod === 'sandbox_execution' &&
+    (evaluation.sandboxSummary?.status === 'security_blocked' ||
+      evaluation.sandboxSummary?.executed === false)
+  ) {
+    return {
+      shouldRecord: false,
+      reason:
+        'Sandbox blocked or did not execute the submitted code; no competency evidence was recorded.',
+      competencyId: targetCompetencyId,
+      sourceType: 'practical_lab',
+      verificationType: 'sandbox_execution',
+      assisted: assistanceLevel !== 'independent' || exercise.mode === 'guided',
+      evidenceScope: 'mixed_or_practical',
+      dimension: 'practical_implementation',
+      score: evaluation.scorePercent,
+      passed: false,
+      summary: `[${exercise.targetCompetencyCode}] Sandbox execution blocked before running for "${exercise.title}" (no competency evidence recorded).`,
+    };
+  }
+
+  const isGuidedPractice = exercise.mode === 'guided';
+  const assisted = assistanceLevel !== 'independent' || isGuidedPractice;
   const isObjectiveFormat = OBJECTIVE_ONLY_FORMATS.has(exercise.format);
 
   let sourceType: CompetencyEvidence['sourceType'] = 'exercise';
@@ -808,13 +830,16 @@ export function mapPracticeAttemptToEvidenceSpec(params: {
   let dimension: EvidenceDimension = 'independent_problem_solving';
 
   if (evaluation.verificationMethod === 'sandbox_execution') {
-    sourceType = 'practical_lab';
+    sourceType =
+      exercise.mode === 'retention' ? 'retention_review' : 'practical_lab';
     verificationType = 'sandbox_execution';
     evidenceScope = 'mixed_or_practical';
     dimension =
       exercise.mode === 'transfer' && !assisted
         ? 'transfer_unfamiliar'
-        : 'practical_implementation';
+        : exercise.mode === 'retention'
+          ? 'knowledge_retention'
+          : 'practical_implementation';
   } else if (isObjectiveFormat) {
     sourceType = exercise.mode === 'retention' ? 'retention_review' : 'exercise';
     verificationType = 'deterministic';
@@ -825,10 +850,13 @@ export function mapPracticeAttemptToEvidenceSpec(params: {
         : 'conceptual_understanding';
   } else if (evaluation.verificationMethod === 'ai_advisory_unexecuted') {
     // Strictly never claim sandbox execution or practical lab credit for unexecuted code
-    sourceType = 'exercise';
+    sourceType = exercise.mode === 'retention' ? 'retention_review' : 'exercise';
     verificationType = 'ai_rubric';
     evidenceScope = 'mixed_or_practical';
-    dimension = 'explanation_reasoning';
+    dimension =
+      exercise.mode === 'retention'
+        ? 'knowledge_retention'
+        : 'explanation_reasoning';
   } else {
     sourceType = exercise.mode === 'retention' ? 'retention_review' : 'exercise';
     verificationType = 'ai_rubric';
@@ -849,20 +877,27 @@ export function mapPracticeAttemptToEvidenceSpec(params: {
     }
   }
 
-  const assistanceNote = assisted
-    ? ` (${assistanceLevel.replace(/_/g, ' ')})`
-    : ' (independent)';
+  const assistanceNote =
+    assistanceLevel !== 'independent'
+      ? ` (${assistanceLevel.replace(/_/g, ' ')})`
+      : isGuidedPractice
+        ? ' (guided practice — scaffolded)'
+        : ' (independent)';
   const verificationNote =
     evaluation.verificationMethod === 'ai_advisory_unexecuted'
       ? ' [AI advisory review — code not executed]'
       : evaluation.verificationMethod === 'sandbox_execution'
-        ? ' [sandbox verified]'
+        ? evaluation.passed
+          ? ' [sandbox tests passed]'
+          : ' [sandbox tests failed]'
         : '';
 
   return {
     shouldRecord: true,
     reason: assisted
-      ? `Recorded as assisted ${sourceType} evidence (${evidenceScope}); cannot establish independent mastery.`
+      ? isGuidedPractice && assistanceLevel === 'independent'
+        ? `Recorded as assisted ${sourceType} evidence (${evidenceScope}, scaffolded guided practice); cannot establish independent mastery.`
+        : `Recorded as assisted ${sourceType} evidence (${evidenceScope}); cannot establish independent mastery.`
       : isObjectiveFormat
         ? `Recorded as objective-only ${sourceType} evidence (capped at 65 confidence, cannot establish independent mastery alone).`
         : `Recorded as independent ${sourceType} evidence (${dimension}, ${verificationType}).`,

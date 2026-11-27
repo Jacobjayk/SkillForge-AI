@@ -129,7 +129,7 @@ export function classifyAssessmentCompetencyProvenance(params: {
   assessment: Assessment;
   result: AssessmentResult;
   competencyId: string;
-}): DerivedEvidenceProvenance {
+}): DerivedEvidenceProvenance & { passed: boolean; competencyScorePercent: number } {
   const matchedPairs = params.assessment.questions
     .filter((q) => q.competencyId === params.competencyId)
     .map((question) => ({
@@ -147,28 +147,72 @@ export function classifyAssessmentCompetencyProvenance(params: {
       } => Boolean(pair.evaluation)
     );
 
-  const hasSubstantiveRubricQuestion = matchedPairs.some(
+  const totalMaxPoints = matchedPairs.reduce(
+    (sum, { evaluation }) => sum + evaluation.maxPoints,
+    0
+  );
+  const totalEarnedPoints = matchedPairs.reduce(
+    (sum, { evaluation }) => sum + evaluation.earnedPoints,
+    0
+  );
+
+  let competencyScorePercent: number;
+  let passed: boolean;
+  if (matchedPairs.length > 0 && totalMaxPoints > 0) {
+    competencyScorePercent = Math.round(
+      (totalEarnedPoints / totalMaxPoints) * 100
+    );
+    passed = competencyScorePercent >= params.assessment.passThresholdPercent;
+  } else {
+    competencyScorePercent = params.result.scorePercent;
+    passed = params.result.passed;
+  }
+
+  const hasAttemptedSubstantiveRubric = matchedPairs.some(
     ({ question, evaluation }) =>
       evaluation.verificationMethod === 'ai_rubric' &&
       !OBJECTIVE_QUESTION_TYPES.has(question.type)
   );
 
+  const hasPassedSubstantiveRubric = matchedPairs.some(
+    ({ question, evaluation }) =>
+      evaluation.verificationMethod === 'ai_rubric' &&
+      !OBJECTIVE_QUESTION_TYPES.has(question.type) &&
+      evaluation.isCorrect
+  );
+
+  const hasObjectiveQuestion = matchedPairs.some(
+    ({ question, evaluation }) =>
+      OBJECTIVE_QUESTION_TYPES.has(question.type) ||
+      evaluation.verificationMethod === 'deterministic'
+  );
+
   const hasPracticalQuestion = matchedPairs.some(
     ({ question, evaluation }) =>
       evaluation.verificationMethod === 'ai_rubric' &&
+      (!passed || evaluation.isCorrect) &&
       (question.type === 'code_completion' ||
         question.type === 'debugging' ||
         question.type === 'practical_task' ||
         question.type === 'architecture_design')
   );
 
-  const verificationType: CompetencyEvidence['verificationType'] =
-    hasSubstantiveRubricQuestion ? 'ai_rubric' : 'deterministic';
+  const qualifiesAsSubstantive = passed
+    ? hasPassedSubstantiveRubric
+    : hasAttemptedSubstantiveRubric;
 
-  const evidenceScope: EvidenceScopeHint =
-    hasSubstantiveRubricQuestion && params.result.questionEvaluations.length >= 2
-      ? 'mixed_or_practical'
-      : 'objective_only';
+  const verificationType: CompetencyEvidence['verificationType'] =
+    qualifiesAsSubstantive
+      ? 'ai_rubric'
+      : hasObjectiveQuestion
+        ? 'deterministic'
+        : hasAttemptedSubstantiveRubric
+          ? 'ai_rubric'
+          : 'deterministic';
+
+  const evidenceScope: EvidenceScopeHint = qualifiesAsSubstantive
+    ? 'mixed_or_practical'
+    : 'objective_only';
 
   const dimension: EvidenceDimension =
     evidenceScope === 'objective_only'
@@ -184,6 +228,8 @@ export function classifyAssessmentCompetencyProvenance(params: {
     dimension,
     assisted: params.result.assisted,
     allowLegacyCompetencyPromotion: true,
+    passed,
+    competencyScorePercent,
   };
 }
 
@@ -240,11 +286,14 @@ export function classifyLabEvidenceProvenance(input: {
   isCuratedExercise: boolean;
   competencyId?: string;
   executionResult: LabExecutionResult;
+  assisted?: boolean;
 }): (DerivedEvidenceProvenance & { shouldRecordEvidence: boolean }) {
+  const assisted = Boolean(input.assisted);
   const hasComp =
     typeof input.competencyId === 'string' && input.competencyId.trim().length > 0;
   const testsExecuted =
     input.executionResult.status !== 'unavailable_runtime' &&
+    input.executionResult.status !== 'security_blocked' &&
     input.executionResult.totalTests > 0;
 
   if (!hasComp || !testsExecuted) {
@@ -254,15 +303,13 @@ export function classifyLabEvidenceProvenance(input: {
       verificationType: 'sandbox_execution',
       evidenceScope: 'mixed_or_practical',
       dimension: 'practical_implementation',
-      assisted: false,
+      assisted,
       allowLegacyCompetencyPromotion: false,
     };
   }
 
   const isVerifiedCuratedLab =
-    input.isCuratedExercise &&
-    input.exerciseId !== 'custom-lab' &&
-    input.executionResult.status !== 'security_blocked';
+    input.isCuratedExercise && input.exerciseId !== 'custom-lab';
 
   if (isVerifiedCuratedLab) {
     return {
@@ -271,7 +318,7 @@ export function classifyLabEvidenceProvenance(input: {
       verificationType: 'sandbox_execution',
       evidenceScope: 'mixed_or_practical',
       dimension: 'practical_implementation',
-      assisted: false,
+      assisted,
       allowLegacyCompetencyPromotion: true,
     };
   }
@@ -282,7 +329,7 @@ export function classifyLabEvidenceProvenance(input: {
     verificationType: 'self_check',
     evidenceScope: 'objective_only',
     dimension: 'practical_implementation',
-    assisted: false,
+    assisted,
     allowLegacyCompetencyPromotion: false,
   };
 }

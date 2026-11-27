@@ -19,8 +19,14 @@ import type {
   AssessmentItemEvaluation,
   AssessmentItemFull,
   AssessmentResponseRecord,
+  HumanReviewCompetencySummary,
+  HumanReviewFlaggedItem,
+  HumanReviewItemAdjustment,
+  HumanReviewOriginalSnapshot,
   PracticeAttemptRecord,
   PracticeExerciseFull,
+  RetentionRevisionAttemptRecord,
+  RetentionRevisionSlot,
   TutoringHintEntry,
   TutoringTurnEntry,
   TutoringVerificationTask,
@@ -706,6 +712,12 @@ export const adaptiveAssessmentSessions = pgTable(
       .$type<string[]>()
       .notNull()
       .default([]),
+    humanReviewId: text('human_review_id'),
+    humanReviewStatus: text('human_review_status'),
+    humanReviewDecision: text('human_review_decision'),
+    humanReviewedAt: text('human_reviewed_at'),
+    humanReviewedBy: text('human_reviewed_by'),
+    resubmissionRequested: boolean('resubmission_requested').default(false),
     version: integer('version').notNull().default(1),
     processedRequestIds: jsonb('processed_request_ids')
       .$type<string[]>()
@@ -732,6 +744,167 @@ export const adaptiveAssessmentSessions = pgTable(
   ]
 );
 
+export const humanReviews = pgTable(
+  'human_reviews',
+  {
+    id: text('id').primaryKey(),
+    assessmentSessionId: text('assessment_session_id')
+      .notNull()
+      .references(() => adaptiveAssessmentSessions.id, { onDelete: 'cascade' }),
+    blueprintId: text('blueprint_id')
+      .notNull()
+      .references(() => assessmentBlueprints.id, { onDelete: 'cascade' }),
+    learningPathId: text('learning_path_id')
+      .notNull()
+      .references(() => learningPaths.id, { onDelete: 'cascade' }),
+    learnerUserId: text('learner_user_id')
+      .notNull()
+      .references(() => users.id, { onDelete: 'cascade' }),
+    learnerEmail: text('learner_email'),
+    learnerDisplayName: text('learner_display_name'),
+    subject: text('subject').notNull(),
+    assessmentType: text('assessment_type').notNull(),
+    assessmentTitle: text('assessment_title').notNull(),
+    competencies: jsonb('competencies')
+      .$type<HumanReviewCompetencySummary[]>()
+      .notNull()
+      .default([]),
+    reviewReason: text('review_reason').notNull(),
+    itemsRequiringReview: jsonb('items_requiring_review')
+      .$type<HumanReviewFlaggedItem[]>()
+      .notNull()
+      .default([]),
+    status: text('status').notNull(),
+    assignedReviewerId: text('assigned_reviewer_id'),
+    assignedReviewerEmail: text('assigned_reviewer_email'),
+    assignedReviewerDisplayName: text('assigned_reviewer_display_name'),
+    decision: text('decision'),
+    rationale: text('rationale'),
+    itemAdjustments: jsonb('item_adjustments').$type<
+      HumanReviewItemAdjustment[] | null
+    >(),
+    escalated: boolean('escalated').notNull().default(false),
+    escalatedByReviewerId: text('escalated_by_reviewer_id'),
+    escalationReason: text('escalation_reason'),
+    resubmissionInstructions: text('resubmission_instructions'),
+    evidenceIdsApplied: jsonb('evidence_ids_applied')
+      .$type<string[]>()
+      .notNull()
+      .default([]),
+    originalItemEvaluations: jsonb('original_item_evaluations')
+      .$type<AssessmentItemEvaluation[]>()
+      .notNull()
+      .default([]),
+    originalReport: jsonb('original_report').$type<AssessmentEvaluationReport | null>(),
+    version: integer('version').notNull().default(1),
+    processedRequestIds: jsonb('processed_request_ids')
+      .$type<string[]>()
+      .notNull()
+      .default([]),
+    createdAt: text('created_at').notNull(),
+    claimedAt: text('claimed_at'),
+    reviewStartedAt: text('review_started_at'),
+    escalatedAt: text('escalated_at'),
+    resolvedAt: text('resolved_at'),
+    dismissedAt: text('dismissed_at'),
+    cancelledAt: text('cancelled_at'),
+    updatedAt: text('updated_at').notNull(),
+  },
+  (table) => [
+    uniqueIndex('uq_human_reviews_assessment_session').on(table.assessmentSessionId),
+    index('idx_human_reviews_status_updated').on(table.status, table.updatedAt),
+    index('idx_human_reviews_learner_status').on(table.learnerUserId, table.status),
+    index('idx_human_reviews_reviewer_status').on(
+      table.assignedReviewerId,
+      table.status
+    ),
+  ]
+);
 
+export const humanReviewAuditEvents = pgTable(
+  'human_review_audit_events',
+  {
+    id: text('id').primaryKey(),
+    reviewId: text('review_id')
+      .notNull()
+      .references(() => humanReviews.id, { onDelete: 'cascade' }),
+    assessmentSessionId: text('assessment_session_id').notNull(),
+    learnerUserId: text('learner_user_id').notNull(),
+    actorUserId: text('actor_user_id').notNull(),
+    actorEmail: text('actor_email'),
+    actorRole: text('actor_role').notNull(),
+    eventType: text('event_type').notNull(),
+    fromStatus: text('from_status'),
+    toStatus: text('to_status').notNull(),
+    decision: text('decision'),
+    rationale: text('rationale'),
+    originalEvaluationsSnapshot: jsonb('original_evaluations_snapshot').$type<
+      HumanReviewOriginalSnapshot | null
+    >(),
+    adjustmentDetails: jsonb('adjustment_details').$type<
+      HumanReviewItemAdjustment[] | null
+    >(),
+    evidenceImpactSummary: text('evidence_impact_summary'),
+    evidenceIdsApplied: jsonb('evidence_ids_applied')
+      .$type<string[]>()
+      .notNull()
+      .default([]),
+    createdAt: text('created_at').notNull(),
+  },
+  (table) => [
+    index('idx_human_review_audit_events_review').on(table.reviewId, table.createdAt),
+    index('idx_human_review_audit_events_session').on(
+      table.assessmentSessionId,
+      table.createdAt
+    ),
+  ]
+);
 
-
+export const retentionRevisionSessions = pgTable(
+  'retention_revision_sessions',
+  {
+    id: text('id').primaryKey(),
+    userId: text('user_id')
+      .notNull()
+      .references(() => users.id, { onDelete: 'cascade' }),
+    learningPathId: text('learning_path_id')
+      .notNull()
+      .references(() => learningPaths.id, { onDelete: 'cascade' }),
+    learningPathTitle: text('learning_path_title').notNull(),
+    subject: text('subject').notNull(),
+    instructionalFormat: text('instructional_format').notNull(),
+    title: text('title').notNull(),
+    workflowMode: text('workflow_mode').notNull(),
+    sessionCategory: text('session_category').notNull(),
+    status: text('status').notNull(),
+    currentSlotIndex: integer('current_slot_index').notNull().default(0),
+    slots: jsonb('slots').$type<RetentionRevisionSlot[]>().notNull().default([]),
+    attempts: jsonb('attempts')
+      .$type<RetentionRevisionAttemptRecord[]>()
+      .notNull()
+      .default([]),
+    recentFingerprints: jsonb('recent_fingerprints')
+      .$type<string[]>()
+      .notNull()
+      .default([]),
+    version: integer('version').notNull().default(1),
+    processedRequestIds: jsonb('processed_request_ids')
+      .$type<string[]>()
+      .notNull()
+      .default([]),
+    createdAt: text('created_at').notNull(),
+    updatedAt: text('updated_at').notNull(),
+    completedAt: text('completed_at'),
+  },
+  (table) => [
+    index('idx_retention_revision_sessions_user_path').on(
+      table.userId,
+      table.learningPathId
+    ),
+    index('idx_retention_revision_sessions_user_status').on(
+      table.userId,
+      table.status,
+      table.updatedAt
+    ),
+  ]
+);

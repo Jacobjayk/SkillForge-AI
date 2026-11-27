@@ -28,6 +28,7 @@ interface RetentionReviewModalProps {
   initialScheduleId?: string | null;
   onClose: () => void;
   onWorkspaceRefresh: () => Promise<void>;
+  onOpenRetentionStudio?: () => void;
 }
 
 interface SubmissionOutcome {
@@ -44,6 +45,7 @@ export function RetentionReviewModal({
   initialScheduleId,
   onClose,
   onWorkspaceRefresh,
+  onOpenRetentionStudio,
 }: RetentionReviewModalProps) {
   const [selectedScheduleId, setSelectedScheduleId] = useState<string>('');
   const [format, setFormat] = useState<ReviewFormat>('applied_scenario');
@@ -506,11 +508,24 @@ export function RetentionReviewModal({
                             <strong className="text-slate-200 font-mono">
                               {outcome.attempt.nextIntervalDays} day(s)
                             </strong>
-                            .
+                            . Ordinary recall updates schedule and formative
+                            confidence without granting mastery on a single recall.
                           </div>
                         </div>
 
-                        <div className="flex items-center justify-end gap-3 pt-1">
+                        <div className="flex flex-wrap items-center justify-end gap-3 pt-1">
+                          {onOpenRetentionStudio && (
+                            <button
+                              type="button"
+                              onClick={() => {
+                                onClose();
+                                onOpenRetentionStudio();
+                              }}
+                              className="px-3.5 py-2 rounded-lg border border-white/12 hover:bg-white/5 text-slate-200 text-xs font-medium"
+                            >
+                              Open Retention Studio
+                            </button>
+                          )}
                           <button
                             type="button"
                             onClick={onClose}

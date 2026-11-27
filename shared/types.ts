@@ -658,8 +658,15 @@ export interface WorkspaceSnapshot {
   practiceSessions?: PracticeSessionPublic[];
   assessmentBlueprints?: AssessmentBlueprint[];
   adaptiveAssessmentSessions?: AdaptiveAssessmentSessionPublic[];
+  retentionRevisionSessions?: RetentionRevisionSessionPublic[];
   recommendations: NextActivityRecommendation[];
+  orchestratorPlan?: LearnerOrchestrationPlan;
   authMode?: 'local_workspace' | 'firebase_authenticated';
+  capabilities?: {
+    isReviewer: boolean;
+    isAdmin: boolean;
+    authMode: 'local_workspace' | 'firebase_authenticated';
+  };
   storageNotice: {
     engine: string;
     postgresqlReady: boolean;
@@ -674,6 +681,8 @@ export type NavSection =
   | 'classroom'
   | 'labs'
   | 'assessments'
+  | 'retention'
+  | 'reviews'
   | 'progress'
   | 'mentor'
   | 'settings';
@@ -1010,7 +1019,8 @@ export type TeachingInteractionEventType =
   | 'adaptive_explanation'
   | 'socratic_tutoring'
   | 'adaptive_practice'
-  | 'adaptive_assessment';
+  | 'adaptive_assessment'
+  | 'human_review';
 
 export interface TeachingInteractionLog {
   id: string;
@@ -2208,6 +2218,12 @@ export interface AdaptiveAssessmentSession {
   itemEvaluations?: AssessmentItemEvaluation[];
   report?: AssessmentEvaluationReport;
   evidenceIdsRecorded: string[];
+  humanReviewId?: string;
+  humanReviewStatus?: HumanReviewStatus;
+  humanReviewDecision?: HumanReviewDecision;
+  humanReviewedAt?: string;
+  humanReviewedBy?: string;
+  resubmissionRequested?: boolean;
   version: number;
   processedRequestIds: string[];
   createdAt: string;
@@ -2237,6 +2253,11 @@ export interface AdaptiveAssessmentSessionPublic {
   itemEvaluations?: AssessmentItemEvaluation[];
   report?: AssessmentEvaluationReport;
   evidenceIdsRecorded: string[];
+  humanReviewId?: string;
+  humanReviewStatus?: HumanReviewStatus;
+  humanReviewDecision?: HumanReviewDecision;
+  humanReviewedAt?: string;
+  resubmissionRequested?: boolean;
   version: number;
   createdAt: string;
   startedAt?: string;
@@ -2300,10 +2321,568 @@ export interface AdaptiveAssessmentActionResponse {
   report?: AssessmentEvaluationReport;
   evidenceRecorded?: CompetencyEvidence[];
   updatedKnowledgeNodes?: PersistedKnowledgeNode[];
+  humanReview?: HumanReviewLearnerStatusSummary;
 }
 
+// ============================================================================
+// Phase 4.5B — Human Review Backend Types
+// ============================================================================
 
+export type HumanReviewStatus =
+  | 'pending'
+  | 'claimed'
+  | 'in_review'
+  | 'resolved'
+  | 'dismissed'
+  | 'cancelled';
 
+export type HumanReviewDecision =
+  | 'accept_evaluation'
+  | 'adjust_evaluation'
+  | 'reject_evidence'
+  | 'request_resubmission'
+  | 'escalate';
 
+export type HumanReviewTransitionAction =
+  | 'claim'
+  | 'start_review'
+  | 'resolve'
+  | 'request_resubmission'
+  | 'escalate'
+  | 'dismiss'
+  | 'cancel';
 
+export type HumanReviewAuditEventType =
+  | 'created'
+  | 'claimed'
+  | 'review_started'
+  | 'decision_recorded'
+  | 'resubmission_requested'
+  | 'escalated'
+  | 'dismissed'
+  | 'cancelled';
 
+export interface HumanReviewCompetencySummary {
+  competencyId: string;
+  competencyCode: string;
+  competencyTitle: string;
+  scorePercent: number;
+  itemsRequiringReview: number;
+  objectiveOnly: boolean;
+  assisted: boolean;
+}
+
+export interface HumanReviewFlaggedItem {
+  itemId: string;
+  index: number;
+  title: string;
+  competencyId: string;
+  competencyCode: string;
+  reason: string;
+}
+
+export interface HumanReviewItemAdjustment {
+  itemId: string;
+  adjustedScorePercent: number;
+  adjustedPassed?: boolean;
+  adjustmentNote?: string;
+}
+
+export interface HumanReviewOriginalSnapshot {
+  overallScorePercent: number;
+  passingCriteriaMet: boolean;
+  itemEvaluations: AssessmentItemEvaluation[];
+  report?: AssessmentEvaluationReport;
+  responses: Record<string, AssessmentResponseRecord>;
+  capturedAt: string;
+}
+
+export interface HumanReviewRecord {
+  id: string;
+  assessmentSessionId: string;
+  blueprintId: string;
+  learningPathId: string;
+  learnerUserId: string;
+  learnerEmail?: string;
+  learnerDisplayName?: string;
+  subject: string;
+  assessmentType: AdaptiveAssessmentType;
+  assessmentTitle: string;
+  competencies: HumanReviewCompetencySummary[];
+  reviewReason: string;
+  itemsRequiringReview: HumanReviewFlaggedItem[];
+  status: HumanReviewStatus;
+  assignedReviewerId: string | null;
+  assignedReviewerEmail?: string | null;
+  assignedReviewerDisplayName?: string | null;
+  decision: HumanReviewDecision | null;
+  rationale: string | null;
+  itemAdjustments?: HumanReviewItemAdjustment[] | null;
+  escalated: boolean;
+  escalatedByReviewerId?: string | null;
+  escalationReason?: string | null;
+  resubmissionInstructions?: string | null;
+  evidenceIdsApplied: string[];
+  originalItemEvaluations: AssessmentItemEvaluation[];
+  originalReport?: AssessmentEvaluationReport | null;
+  version: number;
+  processedRequestIds: string[];
+  createdAt: string;
+  claimedAt?: string | null;
+  reviewStartedAt?: string | null;
+  escalatedAt?: string | null;
+  resolvedAt?: string | null;
+  dismissedAt?: string | null;
+  cancelledAt?: string | null;
+  updatedAt: string;
+}
+
+export interface HumanReviewAuditEvent {
+  id: string;
+  reviewId: string;
+  assessmentSessionId: string;
+  learnerUserId: string;
+  actorUserId: string;
+  actorEmail?: string;
+  actorRole: 'system' | 'reviewer' | 'admin' | 'learner';
+  eventType: HumanReviewAuditEventType;
+  fromStatus: HumanReviewStatus | null;
+  toStatus: HumanReviewStatus;
+  decision?: HumanReviewDecision | null;
+  rationale?: string | null;
+  originalEvaluationsSnapshot?: HumanReviewOriginalSnapshot | null;
+  adjustmentDetails?: HumanReviewItemAdjustment[] | null;
+  evidenceImpactSummary?: string | null;
+  evidenceIdsApplied: string[];
+  createdAt: string;
+}
+
+export interface HumanReviewActor {
+  uid: string;
+  email: string;
+  displayName: string;
+  role: 'reviewer' | 'admin' | 'system' | 'learner';
+}
+
+export interface HumanReviewFilter {
+  status?: HumanReviewStatus;
+  learnerUserId?: string;
+  assignedReviewerId?: string;
+  learningPathId?: string;
+  competencyId?: string;
+  assessmentSessionId?: string;
+  escalated?: boolean;
+  limit?: number;
+}
+
+export interface HumanReviewLearnerStatusSummary {
+  id: string;
+  assessmentSessionId: string;
+  status: HumanReviewStatus;
+  reviewReason: string;
+  decision: HumanReviewDecision | null;
+  rationale: string | null;
+  resubmissionInstructions?: string | null;
+  escalated: boolean;
+  evidenceIdsApplied: string[];
+  createdAt: string;
+  claimedAt?: string | null;
+  reviewStartedAt?: string | null;
+  resolvedAt?: string | null;
+  dismissedAt?: string | null;
+  cancelledAt?: string | null;
+  updatedAt: string;
+}
+
+export interface HumanReviewAssessmentDetail {
+  id: string;
+  userId: string;
+  learningPathId: string;
+  subject: string;
+  assessmentType: AdaptiveAssessmentType;
+  title: string;
+  status: AdaptiveAssessmentStatus;
+  items: AssessmentItemFull[];
+  responses: Record<string, AssessmentResponseRecord>;
+  itemEvaluations: AssessmentItemEvaluation[];
+  report?: AssessmentEvaluationReport;
+  hintsUsedByItem: Record<string, number>;
+  selfReportedAssisted: boolean;
+  submittedAt?: string;
+  completedAt?: string;
+}
+
+export interface HumanReviewDetailResponse {
+  review: HumanReviewRecord;
+  assessment: HumanReviewAssessmentDetail | null;
+  auditEvents: HumanReviewAuditEvent[];
+}
+
+export interface HumanReviewActionResponse {
+  review: HumanReviewRecord;
+  auditEvents: HumanReviewAuditEvent[];
+  session?: AdaptiveAssessmentSessionPublic;
+  evidenceRecorded?: CompetencyEvidence[];
+  updatedKnowledgeNodes?: PersistedKnowledgeNode[];
+  idempotentReplay?: boolean;
+}
+
+// ============================================================================
+// Phase 4.6 — Long-Term Retention & Adaptive Reassessment Types
+// ============================================================================
+
+export type RetentionWorkflowMode =
+  | 'spaced_practice'
+  | 'interleaved_revision'
+  | 'overdue_review'
+  | 'targeted_reassessment';
+
+export type RetentionRevisionSessionMode =
+  | 'spaced_practice'
+  | 'interleaved_revision'
+  | 'overdue_review';
+
+export type RetentionSessionCategory =
+  | 'ordinary_revision_exercise'
+  | 'formal_retention_assessment';
+
+export type RetentionRevisionSessionStatus = 'active' | 'completed' | 'abandoned';
+
+export type RetentionCompetencyUrgency = 'critical' | 'high' | 'moderate' | 'healthy';
+
+export type RetentionRetrievalFocus =
+  | 'spaced_recall'
+  | 'overdue_recovery'
+  | 'interleaved_mix'
+  | 'misconception_guard';
+
+export interface RetentionCompetencyPlanItem {
+  scheduleId: string;
+  competencyId: string;
+  competencyCode: string;
+  competencyTitle: string;
+  learningPathId: string;
+  learningPathTitle: string;
+  subject: string;
+  moduleId?: string;
+  moduleTitle?: string;
+  proficiency: ProficiencyLevel;
+  evidenceMaturity: EvidenceMaturityLevel;
+  transferStatus: TransferStatus;
+  confidenceScore: number;
+  appliedConfidenceCap: number;
+  freshnessScale: number;
+  freshnessStatus: FreshnessStatus;
+  retentionFailureStreak: number;
+  dueStatus: ReviewScheduleStatus;
+  intervalDays: number;
+  easeFactor: number;
+  repetitions: number;
+  lastReviewedAt: string | null;
+  nextDueAt: string;
+  lastScore: number | null;
+  daysOverdue: number;
+  openGapsCount: number;
+  activeMisconceptionsCount: number;
+  activeMisconceptionLabels: string[];
+  priorityScore: number;
+  urgency: RetentionCompetencyUrgency;
+  recommendedWorkflow: RetentionWorkflowMode;
+  recommendedKind: RetentionSessionCategory;
+  recommendedFormats: PracticeExerciseFormat[];
+  recommendationReasons: string[];
+  requiresFormalReassessment: boolean;
+  singleRecallCannotGrantMasteryNote: string;
+}
+
+export interface InterleavedRevisionPlan {
+  id: string;
+  learningPathId: string;
+  learningPathTitle: string;
+  subject: string;
+  title: string;
+  rationale: string;
+  competencyIds: string[];
+  competencyCodes: string[];
+  scheduleIds: string[];
+  recommendedFormats: PracticeExerciseFormat[];
+  estimatedMinutes: number;
+}
+
+export interface RetentionPlanSummary {
+  totalScheduled: number;
+  dueCount: number;
+  overdueCount: number;
+  staleCount: number;
+  needsReassessmentCount: number;
+  openRetentionGapsCount: number;
+  interleavedReadyCount: number;
+  healthyCount: number;
+}
+
+export interface RetentionRevisionSlot {
+  slotIndex: number;
+  competencyId: string;
+  competencyCode: string;
+  competencyTitle: string;
+  scheduleId?: string;
+  moduleId?: string;
+  moduleTitle?: string;
+  format: PracticeExerciseFormat;
+  difficulty: PracticeDifficulty;
+  retrievalFocus: RetentionRetrievalFocus;
+  targetGapTopic?: string;
+  targetMisconceptionLabel?: string;
+  exercise: PracticeExerciseFull | null;
+  hintsRevealedCount: number;
+  workedSolutionRevealed: boolean;
+  submitted: boolean;
+}
+
+export interface RetentionRevisionSlotPublic {
+  slotIndex: number;
+  competencyId: string;
+  competencyCode: string;
+  competencyTitle: string;
+  scheduleId?: string;
+  moduleId?: string;
+  moduleTitle?: string;
+  format: PracticeExerciseFormat;
+  difficulty: PracticeDifficulty;
+  retrievalFocus: RetentionRetrievalFocus;
+  targetGapTopic?: string;
+  targetMisconceptionLabel?: string;
+  exercise: PracticeExercisePublic | null;
+  hintsRevealedCount: number;
+  workedSolutionRevealed: boolean;
+  submitted: boolean;
+}
+
+export interface RetentionRevisionAttemptRecord {
+  id: string;
+  slotIndex: number;
+  competencyId: string;
+  competencyCode: string;
+  competencyTitle: string;
+  scheduleId?: string;
+  format: PracticeExerciseFormat;
+  difficulty: PracticeDifficulty;
+  retrievalFocus: RetentionRetrievalFocus;
+  title: string;
+  prompt: string;
+  assisted: boolean;
+  submission: PracticeSubmissionPayload;
+  evaluation: PracticeEvaluationResult;
+  evidenceId?: string;
+  evidenceRecorded: boolean;
+  evidenceNote: string;
+  previousStatus: CompetencyStatus;
+  newStatus: CompetencyStatus;
+  scheduleUpdated: boolean;
+  nextIntervalDays?: number;
+  nextDueAt?: string;
+  gapCreatedId?: string;
+  submittedAt: string;
+}
+
+export interface RetentionRevisionSession {
+  id: string;
+  userId: string;
+  learningPathId: string;
+  learningPathTitle: string;
+  subject: string;
+  instructionalFormat: AdaptiveSubjectFormat;
+  title: string;
+  workflowMode: RetentionRevisionSessionMode;
+  sessionCategory: 'ordinary_revision_exercise';
+  status: RetentionRevisionSessionStatus;
+  currentSlotIndex: number;
+  slots: RetentionRevisionSlot[];
+  attempts: RetentionRevisionAttemptRecord[];
+  recentFingerprints: string[];
+  version: number;
+  processedRequestIds: string[];
+  createdAt: string;
+  updatedAt: string;
+  completedAt?: string;
+}
+
+export interface RetentionRevisionSessionPublic {
+  id: string;
+  userId: string;
+  learningPathId: string;
+  learningPathTitle: string;
+  subject: string;
+  instructionalFormat: AdaptiveSubjectFormat;
+  title: string;
+  workflowMode: RetentionRevisionSessionMode;
+  sessionCategory: 'ordinary_revision_exercise';
+  status: RetentionRevisionSessionStatus;
+  currentSlotIndex: number;
+  slots: RetentionRevisionSlotPublic[];
+  attempts: RetentionRevisionAttemptRecord[];
+  version: number;
+  createdAt: string;
+  updatedAt: string;
+  completedAt?: string;
+}
+
+export interface RetentionPlanResponse {
+  generatedAt: string;
+  summary: RetentionPlanSummary;
+  items: RetentionCompetencyPlanItem[];
+  spacedPracticeItems: RetentionCompetencyPlanItem[];
+  overdueItems: RetentionCompetencyPlanItem[];
+  targetedReassessmentItems: RetentionCompetencyPlanItem[];
+  interleavedPlans: InterleavedRevisionPlan[];
+  revisionSessions: RetentionRevisionSessionPublic[];
+}
+
+export interface CreateRetentionRevisionSessionRequest {
+  learningPathId: string;
+  workflowMode: RetentionRevisionSessionMode;
+  competencyIds?: string[];
+  scheduleIds?: string[];
+  targetItemCount?: number;
+  preferredFormats?: PracticeExerciseFormat[];
+  title?: string;
+  clientRequestId?: string;
+}
+
+export interface SubmitRetentionRevisionRequest {
+  slotIndex?: number;
+  submission: PracticeSubmissionPayload;
+  assisted?: boolean;
+  expectedVersion?: number;
+  clientRequestId?: string;
+}
+
+export interface RetentionRevisionActionResponse {
+  session: RetentionRevisionSessionPublic;
+  sessionCategory: 'ordinary_revision_exercise';
+  attempt?: RetentionRevisionAttemptRecord;
+  schedule?: ReviewSchedule;
+  competency?: Competency;
+  evidence?: CompetencyEvidence;
+  knowledgeNode?: PersistedKnowledgeNode;
+  gapCreated?: KnowledgeGap;
+  requiresFormalReassessment?: boolean;
+  idempotentReplay?: boolean;
+}
+
+// ============================================================================
+// Phase 4.7 — Central Adaptive Learning Orchestrator Types
+// ============================================================================
+
+export type OrchestratorActionType =
+  | 'learn_new_concept'
+  | 'revisit_prerequisite'
+  | 'alternative_explanation'
+  | 'socratic_tutoring'
+  | 'guided_practice'
+  | 'independent_practice'
+  | 'formal_assessment'
+  | 'transfer_assessment'
+  | 'retention_revision'
+  | 'human_review_followup'
+  | 'progress_next_objective';
+
+export type OrchestratorPriorityTier = 'critical' | 'high' | 'normal' | 'low';
+
+export interface OrchestratorActionTarget {
+  learningPathId: string;
+  moduleId?: string;
+  lessonId?: string;
+  competencyId?: string;
+  explanationMode?: ExplanationRequestMode;
+  practiceMode?: PracticeMode;
+  practiceSessionId?: string;
+  tutoringSessionId?: string;
+  assessmentType?: AdaptiveAssessmentType;
+  assessmentSessionId?: string;
+  scheduleId?: string;
+  retentionWorkflowMode?: RetentionWorkflowMode;
+  humanReviewId?: string;
+  humanReviewStatus?: HumanReviewStatus | 'resubmission_requested';
+  projectId?: string;
+}
+
+export interface OrchestratorRecommendation {
+  id: string;
+  actionType: OrchestratorActionType;
+  priorityTier: OrchestratorPriorityTier;
+  priorityScore: number;
+  ruleId: string;
+  title: string;
+  summary: string;
+  rationale: string;
+  explanationFactors: string[];
+  learningPathId: string;
+  learningPathTitle: string;
+  subject: string;
+  milestoneId?: string;
+  moduleId?: string;
+  moduleTitle?: string;
+  lessonId?: string;
+  lessonTitle?: string;
+  competencyId?: string;
+  competencyCode?: string;
+  competencyTitle?: string;
+  actionTarget: OrchestratorActionTarget;
+  blockedBy?: string[];
+  evidenceIntegrityNote?: string;
+  isResumable?: boolean;
+  estimatedMinutes?: number;
+}
+
+export interface ProgressionGate {
+  scopeType: 'module' | 'competency' | 'learning_path';
+  scopeId: string;
+  scopeTitle: string;
+  blockedAction: 'progress_next_objective' | 'formal_assessment' | 'final_mastery';
+  reason: string;
+  blockingType:
+    | 'prerequisite'
+    | 'human_review'
+    | 'misconception'
+    | 'evidence_integrity'
+    | 'retention_overdue'
+    | 'incomplete_lessons';
+  blockingCompetencyIds?: string[];
+  blockingReviewIds?: string[];
+}
+
+export interface OrchestratorLessonContextGuidance {
+  learningPathId: string;
+  moduleId: string;
+  lessonId: string;
+  competencyId?: string;
+  primaryRecommendation: OrchestratorRecommendation;
+  secondaryRecommendations: OrchestratorRecommendation[];
+  activeGate?: ProgressionGate;
+}
+
+export interface LearnerOrchestrationPlan {
+  generatedAt: string;
+  learningPathId?: string;
+  primaryRecommendation: OrchestratorRecommendation | null;
+  recommendations: OrchestratorRecommendation[];
+  progressionGates: ProgressionGate[];
+  lessonGuidance?: OrchestratorLessonContextGuidance;
+  summary: {
+    totalActivePaths: number;
+    blockedScopesCount: number;
+    dueRetentionCount: number;
+    pendingReviewsCount: number;
+    readyToAdvanceCount: number;
+    activeMisconceptionsCount: number;
+  };
+}
+
+export interface OrchestratorCoachingBriefResponse {
+  recommendationId: string;
+  actionType: OrchestratorActionType;
+  coachingBrief: string;
+  focusChecklist: string[];
+  generatedByModel: string;
+}

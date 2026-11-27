@@ -201,5 +201,23 @@ service cloud.firestore {
       allow get, list: if false;
       allow create, update, delete: if false;
     }
+
+    // Server-only Human Review Queue Records (Admin SDK access only)
+    match /humanReviews/{reviewId} {
+      allow get, list: if false;
+      allow create, update, delete: if false;
+    }
+
+    // Server-only Human Review Audit Events (Admin SDK access only)
+    match /humanReviewAuditEvents/{eventId} {
+      allow get, list: if false;
+      allow create, update, delete: if false;
+    }
+
+    // Server-only Retention Revision Sessions (contains unsubmitted answer keys & rubrics; Admin SDK access only)
+    match /users/{userId}/retentionSessions/{sessionId} {
+      allow get, list: if false;
+      allow create, update, delete: if false;
+    }
   }
 }

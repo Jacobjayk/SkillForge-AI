@@ -154,12 +154,12 @@ export function classifyEvidenceRichness(
     return 'unsupported';
   }
 
-  if (ev.evidenceScope === 'objective_only') {
-    return 'objective_only';
+  if (ev.sourceType === 'mentor_review' && mechanism !== 'deterministic') {
+    return 'assisted_formative';
   }
 
-  if (ev.sourceType === 'mentor_review') {
-    return 'assisted_formative';
+  if (ev.evidenceScope === 'objective_only') {
+    return 'objective_only';
   }
 
   if (mechanism === 'deterministic') {

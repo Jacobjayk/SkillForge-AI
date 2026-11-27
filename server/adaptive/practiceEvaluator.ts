@@ -332,7 +332,9 @@ function buildSandboxEvaluationResult(params: {
     explanation: exercise.explanation,
     referenceSolution: exercise.referenceSolution,
     sandboxSummary: {
-      executed: true,
+      executed:
+        execResult.status !== 'security_blocked' &&
+        execResult.status !== 'unavailable_runtime',
       language: execResult.language,
       status: execResult.status,
       passedTests: passedCount,
@@ -342,9 +344,13 @@ function buildSandboxEvaluationResult(params: {
       durationMs: execResult.durationMs,
       isolationMode: execResult.sandboxIsolation.mode,
       note:
-        execResult.sandboxIsolation.mode === 'dev_subprocess'
-          ? 'Executed in isolated local subprocess sandbox (not multi-tenant container).'
-          : 'Executed in container sandbox.',
+        execResult.status === 'security_blocked'
+          ? 'Code was blocked by sandbox security policy before execution.'
+          : execResult.status === 'unavailable_runtime'
+            ? 'Sandbox runtime was unavailable; code was not executed.'
+            : execResult.sandboxIsolation.mode === 'dev_subprocess'
+              ? 'Executed in isolated local subprocess sandbox (not multi-tenant container).'
+              : 'Executed in container sandbox.',
     },
     evaluatedAt: nowIso,
   };

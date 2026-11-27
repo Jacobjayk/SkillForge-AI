@@ -136,11 +136,22 @@ export function CodingLabsView({
     setRunningSandbox(true);
     setErrorMsg(null);
     try {
-      const matchedComp = activeExercise.competencyCode
+      const explicitComp = activeExercise.competencyId
         ? workspace.competencies.find(
-            (c) => c.code === activeExercise.competencyCode
+            (c) => c.id === activeExercise.competencyId
           )
         : undefined;
+      const activePathMatches =
+        !explicitComp && activeExercise.competencyCode && activePath?.id
+          ? workspace.competencies.filter(
+              (c) =>
+                c.learningPathId === activePath.id &&
+                c.code === activeExercise.competencyCode
+            )
+          : [];
+      const matchedComp =
+        explicitComp ??
+        (activePathMatches.length === 1 ? activePathMatches[0] : undefined);
 
       const resp = await apiClient.runLabSubmission({
         exerciseId: activeExercise.id,
@@ -148,7 +159,7 @@ export function CodingLabsView({
         language: activeExercise.language,
         files,
         learningPathId: matchedComp?.learningPathId ?? activePath?.id,
-        competencyId: matchedComp?.id ?? activeExercise.competencyId,
+        competencyId: matchedComp?.id,
       });
 
       setLatestSubmission(resp.submission);

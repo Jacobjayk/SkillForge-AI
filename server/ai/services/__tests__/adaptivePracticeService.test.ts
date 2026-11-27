@@ -21,6 +21,7 @@ function buildFixture(subjectOverride?: string) {
     ...state,
     practiceSessions: [],
     adaptiveAssessmentSessions: [],
+    retentionRevisionSessions: [],
     recommendations: [],
     storageNotice: {
       engine: 'Local File Store',

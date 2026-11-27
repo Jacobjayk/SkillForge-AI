@@ -685,12 +685,22 @@ export async function evaluateWrittenPracticeResponse(params: {
   const model = getModelForRole('practice');
   const nowIso = params.nowIso ?? new Date().toISOString();
 
-  const learnerResponseText = (
-    params.submission.codeResponse ??
-    params.submission.textResponse ??
-    params.submission.numericResponse ??
-    ''
-  ).trim();
+  const isCodeFormat =
+    params.exercise.format === 'code_writing' ||
+    params.exercise.format === 'debugging';
+  const learnerResponseText = isCodeFormat
+    ? (
+        params.submission.codeResponse ||
+        params.submission.textResponse ||
+        params.submission.numericResponse ||
+        ''
+      ).trim()
+    : (
+        params.submission.textResponse ||
+        params.submission.numericResponse ||
+        params.submission.codeResponse ||
+        ''
+      ).trim();
 
   const rubricBlock = params.exercise.rubricCriteria
     .map(

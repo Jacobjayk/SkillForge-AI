@@ -14,6 +14,13 @@ import type {
   CompetencyEvidence,
   EvidenceDimension,
   EvidenceScopeHint,
+  HumanReviewActor,
+  HumanReviewAuditEvent,
+  HumanReviewDecision,
+  HumanReviewFilter,
+  HumanReviewItemAdjustment,
+  HumanReviewRecord,
+  HumanReviewTransitionAction,
   KnowledgeGap,
   LabExecutionResult,
   LabFile,
@@ -29,16 +36,33 @@ import type {
   PracticeSession,
   PracticeSessionStatus,
   ReferenceDocumentChunk,
+  RetentionRevisionAttemptRecord,
+  RetentionRevisionSession,
+  RetentionRevisionSessionStatus,
+  RetentionRevisionSessionMode,
   ReviewAttempt,
   ReviewFormat,
   ReviewSchedule,
   TeachingInteractionLog,
   TutoringSession,
   TutoringSessionStatus,
+  User,
   WorkspaceSnapshot,
 } from '../../shared/types';
 import { sanitizePracticeSessionForClient } from '../adaptive/practiceSelector';
 import { sanitizeAssessmentSessionForClient } from '../adaptive/assessmentLifecycle';
+import {
+  mapRevisionAttemptToEvidenceSpec,
+  RetentionEngineError,
+  sanitizeRetentionRevisionSessionForClient,
+} from '../adaptive/retentionEngine';
+import {
+  buildHumanReviewFromAssessmentSession,
+  HumanReviewError,
+  normalizeHumanReviewRecord,
+  prepareHumanReviewTransition,
+} from '../adaptive/humanReviewService';
+import { buildAdaptiveLearningOrchestrationPlan } from '../adaptive/learningOrchestrator';
 import {
   appendBoundedTeachingInteractionInList,
   buildBoundedTeachingInteractionLog,
@@ -63,6 +87,15 @@ import {
   computeNextReviewSchedule,
 } from '../../src/utils/retention';
 import { createSeedState, type DatabaseState } from './seedData';
+
+export interface HumanReviewActionResult {
+  review: HumanReviewRecord;
+  auditEvents: HumanReviewAuditEvent[];
+  session: AdaptiveAssessmentSession;
+  evidenceRecorded: CompetencyEvidence[];
+  updatedKnowledgeNodes: PersistedKnowledgeNode[];
+  idempotentReplay: boolean;
+}
 
 export interface LearningRepository {
   getSnapshot(): Promise<WorkspaceSnapshot>;
@@ -149,6 +182,7 @@ export interface LearningRepository {
     files: LabFile[];
     executionResult: LabExecutionResult;
     aiAdvisoryReview?: string;
+    assisted?: boolean;
     sessionId?: string;
   }): Promise<{
     submission: LabSubmission;
@@ -299,6 +333,72 @@ export interface LearningRepository {
     session: AdaptiveAssessmentSession,
     options?: { expectedVersion?: number }
   ): Promise<AdaptiveAssessmentSession>;
+  ensureReviewForAssessmentSession(input: {
+    session: AdaptiveAssessmentSession;
+    reviewReason?: string;
+    learnerEmail?: string;
+    learnerDisplayName?: string;
+    nowIso?: string;
+  }): Promise<{ review: HumanReviewRecord; created: boolean }>;
+  getHumanReview(reviewId: string): Promise<HumanReviewRecord | null>;
+  getHumanReviewBySessionId(
+    sessionId: string
+  ): Promise<HumanReviewRecord | null>;
+  listHumanReviews(filter?: HumanReviewFilter): Promise<HumanReviewRecord[]>;
+  listHumanReviewAuditEvents(
+    reviewId: string
+  ): Promise<HumanReviewAuditEvent[]>;
+  getAdaptiveAssessmentSessionForReview(reviewId: string): Promise<{
+    review: HumanReviewRecord;
+    session: AdaptiveAssessmentSession;
+  } | null>;
+  applyHumanReviewTransition(input: {
+    reviewId: string;
+    actor: HumanReviewActor;
+    action: HumanReviewTransitionAction;
+    decision?: HumanReviewDecision;
+    rationale?: string;
+    itemAdjustments?: HumanReviewItemAdjustment[];
+    resubmissionInstructions?: string;
+    expectedVersion?: number;
+    clientRequestId?: string;
+    nowIso?: string;
+  }): Promise<HumanReviewActionResult>;
+  createRetentionRevisionSession(
+    session: RetentionRevisionSession
+  ): Promise<RetentionRevisionSession>;
+  getRetentionRevisionSession(
+    sessionId: string
+  ): Promise<RetentionRevisionSession | null>;
+  listRetentionRevisionSessions(filter?: {
+    learningPathId?: string;
+    workflowMode?: RetentionRevisionSessionMode;
+    status?: RetentionRevisionSessionStatus;
+    limit?: number;
+  }): Promise<RetentionRevisionSession[]>;
+  updateRetentionRevisionSession(
+    session: RetentionRevisionSession,
+    options?: { expectedVersion?: number }
+  ): Promise<RetentionRevisionSession>;
+  recordRevisionItemAttempt(input: {
+    sessionId: string;
+    slotIndex: number;
+    submission: RetentionRevisionAttemptRecord['submission'];
+    evaluation: RetentionRevisionAttemptRecord['evaluation'];
+    assistanceLevel: 'independent' | 'small_hint' | 'substantial_assistance' | 'worked_solution';
+    expectedVersion?: number;
+    clientRequestId?: string;
+    nowIso?: string;
+  }): Promise<{
+    session: RetentionRevisionSession;
+    attempt?: RetentionRevisionAttemptRecord;
+    schedule?: ReviewSchedule;
+    competency?: Competency;
+    evidence?: CompetencyEvidence;
+    knowledgeNode?: PersistedKnowledgeNode;
+    gapCreated?: KnowledgeGap;
+    idempotentReplay: boolean;
+  }>;
   resetToSeed(): Promise<WorkspaceSnapshot>;
 }
 
@@ -462,6 +562,71 @@ export function normalizeBoundedAdaptiveAssessmentSession(
 const DEFAULT_DATA_DIR = path.resolve(process.cwd(), '.skillforge-data');
 const DEFAULT_DB_FILE = path.join(DEFAULT_DATA_DIR, 'db.json');
 
+const fileMutationQueues = new Map<string, Promise<void>>();
+
+function enqueueFileMutation<T>(
+  filePath: string,
+  fn: () => Promise<T>
+): Promise<T> {
+  const resolved = path.resolve(filePath);
+  const prev = fileMutationQueues.get(resolved) ?? Promise.resolve();
+  const next = prev.then(fn, fn);
+  fileMutationQueues.set(
+    resolved,
+    next.then(
+      () => undefined,
+      () => undefined
+    )
+  );
+  return next;
+}
+
+function sanitizeUidForFile(uid: string): string {
+  return uid.replace(/[^a-zA-Z0-9_-]/g, '_').slice(0, 96);
+}
+
+export const MAX_RETENTION_SESSIONS_IN_STATE = 50;
+export const MAX_RETENTION_FINGERPRINTS = 40;
+export const MAX_RETENTION_REQUEST_IDS = 50;
+
+export function normalizeBoundedRetentionRevisionSession(
+  session: RetentionRevisionSession,
+  userIdOverride?: string
+): RetentionRevisionSession {
+  const uniqueFingerprints = Array.from(
+    new Set(
+      (session.recentFingerprints ?? [])
+        .map((fp) => String(fp).trim().slice(0, 180))
+        .filter(Boolean)
+    )
+  ).slice(-MAX_RETENTION_FINGERPRINTS);
+
+  const uniqueReqIds = Array.from(
+    new Set(
+      (session.processedRequestIds ?? [])
+        .map((id) => String(id).trim().slice(0, 128))
+        .filter(Boolean)
+    )
+  ).slice(-MAX_RETENTION_REQUEST_IDS);
+
+  return {
+    ...session,
+    userId: userIdOverride ?? session.userId,
+    title: String(session.title ?? '').trim().slice(0, 240),
+    sessionCategory: 'ordinary_revision_exercise',
+    slots: (session.slots ?? []).slice(0, 8),
+    attempts: (session.attempts ?? []).slice(-24),
+    recentFingerprints: uniqueFingerprints,
+    processedRequestIds: uniqueReqIds,
+    version:
+      typeof session.version === 'number' &&
+      Number.isFinite(session.version) &&
+      session.version >= 1
+        ? Math.floor(session.version)
+        : 1,
+  };
+}
+
 export function ensureAdaptiveStateCollections(db: DatabaseState): void {
   db.reviewSchedules ??= [];
   db.reviewAttempts ??= [];
@@ -474,6 +639,156 @@ export function ensureAdaptiveStateCollections(db: DatabaseState): void {
   db.practiceSessions ??= [];
   db.assessmentBlueprints ??= [];
   db.adaptiveAssessmentSessions ??= [];
+  db.humanReviews ??= [];
+  db.humanReviewAuditEvents ??= [];
+  db.retentionRevisionSessions ??= [];
+}
+
+export function filterAndSortHumanReviews(
+  reviews: readonly HumanReviewRecord[],
+  filter?: HumanReviewFilter
+): HumanReviewRecord[] {
+  const filtered = reviews
+    .filter(
+      (r) =>
+        (!filter?.status || r.status === filter.status) &&
+        (!filter?.learnerUserId || r.learnerUserId === filter.learnerUserId) &&
+        (!filter?.assignedReviewerId ||
+          r.assignedReviewerId === filter.assignedReviewerId) &&
+        (!filter?.learningPathId || r.learningPathId === filter.learningPathId) &&
+        (!filter?.competencyId ||
+          r.competencies.some((c) => c.competencyId === filter.competencyId)) &&
+        (!filter?.assessmentSessionId ||
+          r.assessmentSessionId === filter.assessmentSessionId) &&
+        (typeof filter?.escalated !== 'boolean' ||
+          r.escalated === filter.escalated)
+    )
+    .map(normalizeHumanReviewRecord)
+    .sort((a, b) => b.updatedAt.localeCompare(a.updatedAt));
+  return typeof filter?.limit === 'number'
+    ? filtered.slice(0, Math.max(0, filter.limit))
+    : filtered;
+}
+
+export function recordCompetencyEvidenceInState(
+  db: DatabaseState,
+  input: {
+    id?: string;
+    competencyId?: string;
+    objectiveId?: string;
+    objectiveToCompetencyId?: ReadonlyMap<string, string>;
+    sourceType: CompetencyEvidence['sourceType'];
+    sourceId: string;
+    verificationType: CompetencyEvidence['verificationType'];
+    assisted: boolean;
+    evidenceScope?: EvidenceScopeHint;
+    dimension?: EvidenceDimension;
+    score: number;
+    passed?: boolean;
+    summary: string;
+    sessionId?: string;
+    createdAt?: string;
+  }
+): {
+  evidence: CompetencyEvidence;
+  competency: Competency;
+  knowledgeNode: PersistedKnowledgeNode;
+  interactionLog: TeachingInteractionLog;
+} {
+  ensureAdaptiveStateCollections(db);
+  const comp = resolveCompetencyForEvidenceTarget(db.competencies, {
+    competencyId: input.competencyId,
+    objectiveId: input.objectiveId,
+    objectiveToCompetencyId: input.objectiveToCompetencyId,
+  });
+  if (!comp) {
+    throw new Error(
+      `Target competency not found for competencyId=${input.competencyId ?? 'none'}, objectiveId=${input.objectiveId ?? 'none'}.`
+    );
+  }
+
+  const now = input.createdAt || new Date().toISOString();
+  const provenance = normalizeExplicitEvidenceProvenance({
+    sourceType: input.sourceType,
+    verificationType: input.verificationType,
+    assisted: input.assisted,
+    evidenceScope: input.evidenceScope,
+    dimension: input.dimension,
+  });
+  const passed = input.passed ?? input.score >= 70;
+
+  let resultingStatus = comp.status;
+  let decisionReason =
+    'Self-check formative evidence recorded without status promotion.';
+
+  if (provenance.allowLegacyCompetencyPromotion) {
+    const legacySourceType =
+      provenance.sourceType === 'mentor_review'
+        ? 'exercise'
+        : provenance.sourceType;
+    const decision = evaluateCompetencyTransition(comp, {
+      sourceType: legacySourceType,
+      score: input.score,
+      assisted: provenance.assisted,
+      passed,
+      evidenceScope: provenance.evidenceScope,
+      dimensions: {
+        [provenance.dimension]: input.score,
+      },
+    });
+    comp.status = decision.newStatus;
+    comp.confidenceScore = decision.confidenceScore;
+    comp.dimensionScores = decision.dimensionScores;
+    comp.independentDemonstrationsCount = decision.independentDemonstrationsCount;
+    comp.retentionFailureStreak = decision.retentionFailureStreak;
+    comp.lastTransitionReason = decision.decisionReason;
+    comp.lastEvaluatedAt = now;
+    resultingStatus = decision.newStatus;
+    decisionReason = decision.decisionReason;
+  }
+
+  const evidence: CompetencyEvidence = {
+    id:
+      input.id ||
+      `ev-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+    userId: db.user.id,
+    competencyId: comp.id,
+    sourceType: provenance.sourceType,
+    sourceId: input.sourceId,
+    verificationType: provenance.verificationType,
+    assisted: provenance.assisted,
+    summary: input.summary,
+    score: input.score,
+    dimension: provenance.dimension,
+    passed,
+    resultingStatus,
+    decisionReason,
+    evidenceScope: provenance.evidenceScope,
+    ...(input.sessionId ? { sessionId: input.sessionId } : {}),
+    createdAt: now,
+  };
+  db.competencyEvidence.unshift(evidence);
+  ensureReviewSchedulesInState(db);
+
+  const knowledgeNode = recomputeKnowledgeNodeInState(db, comp.id, {
+    nowIso: now,
+  });
+  const interactionLog = buildBoundedTeachingInteractionLog({
+    userId: db.user.id,
+    competencyId: comp.id,
+    learningPathId: comp.learningPathId,
+    sessionId: input.sessionId,
+    eventType: 'evidence_recorded',
+    evidenceId: evidence.id,
+    reasonSummary: evidence.summary,
+    occurredAt: now,
+  });
+  db.teachingInteractions = appendBoundedTeachingInteractionInList(
+    db.teachingInteractions!,
+    interactionLog
+  );
+
+  return { evidence, competency: comp, knowledgeNode, interactionLog };
 }
 
 export function recomputeKnowledgeNodeInState(
@@ -545,24 +860,63 @@ export class FileLearningRepository implements LearningRepository {
   private writeQueue: Promise<void> = Promise.resolve();
   private readonly dbFile: string;
   private readonly dataDir: string;
+  private readonly overrideUser?: Partial<User>;
 
-  constructor(dbFilePath = DEFAULT_DB_FILE) {
+  constructor(dbFilePath = DEFAULT_DB_FILE, overrideUser?: Partial<User>) {
     this.dbFile = dbFilePath;
     this.dataDir = path.dirname(dbFilePath);
+    this.overrideUser = overrideUser;
   }
 
-  private ensureFile(): DatabaseState {
-    if (!fs.existsSync(this.dataDir)) {
-      fs.mkdirSync(this.dataDir, { recursive: true });
+  private isMultiUserFileMode(): boolean {
+    return path.basename(this.dataDir) === 'users';
+  }
+
+  private seedOverrideForFile(filePath: string): Partial<User> | undefined {
+    if (this.overrideUser && filePath === this.dbFile) {
+      return this.overrideUser;
     }
-    if (!fs.existsSync(this.dbFile)) {
-      const seed = createSeedState();
-      fs.writeFileSync(this.dbFile, JSON.stringify(seed, null, 2), 'utf-8');
+    if (this.isMultiUserFileMode()) {
+      const derivedUid = path.basename(filePath, '.json');
+      if (derivedUid && derivedUid !== 'user-primary') {
+        return { id: derivedUid };
+      }
+    }
+    return undefined;
+  }
+
+  private sharedReviewStorePath(): string {
+    return path.join(path.dirname(this.dataDir), 'human-reviews.json');
+  }
+
+  private learnerDbFilePath(learnerUserId: string): string {
+    if (!this.isMultiUserFileMode()) {
+      return this.dbFile;
+    }
+    const candidate = path.join(
+      this.dataDir,
+      `${sanitizeUidForFile(learnerUserId)}.json`
+    );
+    if (fs.existsSync(candidate)) {
+      return candidate;
+    }
+    return this.dbFile;
+  }
+
+  private readStateFromFile(filePath: string): DatabaseState {
+    const dir = path.dirname(filePath);
+    if (!fs.existsSync(dir)) {
+      fs.mkdirSync(dir, { recursive: true });
+    }
+    const seedOverride = this.seedOverrideForFile(filePath);
+    if (!fs.existsSync(filePath)) {
+      const seed = createSeedState(seedOverride);
+      fs.writeFileSync(filePath, JSON.stringify(seed, null, 2), 'utf-8');
       return seed;
     }
-    const raw = fs.readFileSync(this.dbFile, 'utf-8');
+    const raw = fs.readFileSync(filePath, 'utf-8');
     const parsed = JSON.parse(raw) as DatabaseState;
-    const seed = createSeedState();
+    const seed = createSeedState(seedOverride);
 
     // Non-destructive schema upgrade for existing local workspaces (preserves historical evidence as-is)
     parsed.reviewSchedules ??= seed.reviewSchedules;
@@ -573,22 +927,58 @@ export class FileLearningRepository implements LearningRepository {
     return parsed;
   }
 
-  private async mutate<T>(fn: (db: DatabaseState) => T | Promise<T>): Promise<T> {
-    const run = async (): Promise<T> => {
-      const db = this.ensureFile();
-      const result = await fn(db);
-      const tmp = `${this.dbFile}.tmp`;
-      fs.writeFileSync(tmp, JSON.stringify(db, null, 2), 'utf-8');
-      fs.renameSync(tmp, this.dbFile);
-      return result;
-    };
+  private ensureFile(): DatabaseState {
+    return this.readStateFromFile(this.dbFile);
+  }
 
-    const next = this.writeQueue.then(run, run);
-    this.writeQueue = next.then(
-      () => undefined,
-      () => undefined
-    );
-    return next;
+  private readSharedReviewStore(): {
+    humanReviews: HumanReviewRecord[];
+    humanReviewAuditEvents: HumanReviewAuditEvent[];
+  } {
+    const storePath = this.sharedReviewStorePath();
+    if (!fs.existsSync(storePath)) {
+      return { humanReviews: [], humanReviewAuditEvents: [] };
+    }
+    const parsed = JSON.parse(fs.readFileSync(storePath, 'utf-8')) as {
+      humanReviews?: HumanReviewRecord[];
+      humanReviewAuditEvents?: HumanReviewAuditEvent[];
+    };
+    return {
+      humanReviews: parsed.humanReviews ?? [],
+      humanReviewAuditEvents: parsed.humanReviewAuditEvents ?? [],
+    };
+  }
+
+  private writeSharedReviewStore(store: {
+    humanReviews: HumanReviewRecord[];
+    humanReviewAuditEvents: HumanReviewAuditEvent[];
+  }): void {
+    const storePath = this.sharedReviewStorePath();
+    const dir = path.dirname(storePath);
+    if (!fs.existsSync(dir)) {
+      fs.mkdirSync(dir, { recursive: true });
+    }
+    const tmp = `${storePath}.tmp`;
+    fs.writeFileSync(tmp, JSON.stringify(store, null, 2), 'utf-8');
+    fs.renameSync(tmp, storePath);
+  }
+
+  private async mutateSpecificFile<T>(
+    filePath: string,
+    fn: (db: DatabaseState) => T | Promise<T>
+  ): Promise<T> {
+    return enqueueFileMutation(filePath, async () => {
+      const db = this.readStateFromFile(filePath);
+      const result = await fn(db);
+      const tmp = `${filePath}.tmp`;
+      fs.writeFileSync(tmp, JSON.stringify(db, null, 2), 'utf-8');
+      fs.renameSync(tmp, filePath);
+      return result;
+    });
+  }
+
+  private async mutate<T>(fn: (db: DatabaseState) => T | Promise<T>): Promise<T> {
+    return this.mutateSpecificFile(this.dbFile, fn);
   }
 
   async getSnapshot(): Promise<WorkspaceSnapshot> {
@@ -602,7 +992,7 @@ export class FileLearningRepository implements LearningRepository {
       reviewSchedules: db.reviewSchedules,
     });
 
-    return {
+    const baseSnapshot: WorkspaceSnapshot = {
       user: db.user,
       profile: db.profile,
       learningPaths: db.learningPaths,
@@ -628,6 +1018,9 @@ export class FileLearningRepository implements LearningRepository {
       adaptiveAssessmentSessions: (db.adaptiveAssessmentSessions ?? []).map(
         sanitizeAssessmentSessionForClient
       ),
+      retentionRevisionSessions: (db.retentionRevisionSessions ?? []).map(
+        sanitizeRetentionRevisionSessionForClient
+      ),
       recommendations,
       authMode: 'local_workspace',
       storageNotice: {
@@ -637,6 +1030,17 @@ export class FileLearningRepository implements LearningRepository {
           'Active local workspace repository. Normalized relational schema, Drizzle ORM, and pgvector migrations are also included; sign in with Google to use isolated cloud persistence.',
       },
     };
+
+    baseSnapshot.orchestratorPlan = buildAdaptiveLearningOrchestrationPlan(
+      baseSnapshot,
+      {
+        humanReviews: (db.humanReviews ?? []).filter(
+          (r) => r.learnerUserId === db.user.id
+        ),
+      }
+    );
+
+    return baseSnapshot;
   }
 
   async updateProfile(patch: Partial<LearnerProfile>): Promise<LearnerProfile> {
@@ -744,7 +1148,45 @@ export class FileLearningRepository implements LearningRepository {
       db.adaptiveAssessmentSessions = (db.adaptiveAssessmentSessions ?? []).filter(
         (s) => s.learningPathId !== pathId
       );
+      const removedReviewIds = new Set(
+        (db.humanReviews ?? [])
+          .filter((r) => r.learningPathId === pathId)
+          .map((r) => r.id)
+      );
+      db.humanReviews = (db.humanReviews ?? []).filter(
+        (r) => r.learningPathId !== pathId
+      );
+      db.humanReviewAuditEvents = (db.humanReviewAuditEvents ?? []).filter(
+        (e) => !removedReviewIds.has(e.reviewId)
+      );
+      db.retentionRevisionSessions = (db.retentionRevisionSessions ?? []).filter(
+        (s) => s.learningPathId !== pathId
+      );
     });
+
+    if (this.isMultiUserFileMode()) {
+      await enqueueFileMutation(this.sharedReviewStorePath(), async () => {
+        const db = this.ensureFile();
+        const store = this.readSharedReviewStore();
+        const removedIds = new Set(
+          store.humanReviews
+            .filter(
+              (r) =>
+                r.learnerUserId === db.user.id && r.learningPathId === pathId
+            )
+            .map((r) => r.id)
+        );
+        if (removedIds.size > 0) {
+          store.humanReviews = store.humanReviews.filter(
+            (r) => !removedIds.has(r.id)
+          );
+          store.humanReviewAuditEvents = store.humanReviewAuditEvents.filter(
+            (e) => !removedIds.has(e.reviewId)
+          );
+          this.writeSharedReviewStore(store);
+        }
+      });
+    }
   }
 
   async saveGeneratedLesson(
@@ -938,8 +1380,9 @@ export class FileLearningRepository implements LearningRepository {
             result,
             competencyId: compId,
           });
+          const compPassed = compProvenance.passed;
 
-          if (pct >= 80 && result.passed && !result.assisted) {
+          if (pct >= 80 && compPassed && !result.assisted) {
             verifiedHighCompIds.add(compId);
           }
 
@@ -947,7 +1390,7 @@ export class FileLearningRepository implements LearningRepository {
             sourceType: 'assessment',
             score: pct,
             assisted: result.assisted,
-            passed: result.passed,
+            passed: compPassed,
             evidenceScope: compProvenance.evidenceScope,
             dimensions: {
               conceptual_understanding: result.conceptualUnderstandingScore,
@@ -973,10 +1416,10 @@ export class FileLearningRepository implements LearningRepository {
             sourceId: result.id,
             verificationType: compProvenance.verificationType,
             assisted: result.assisted,
-            summary: `[${comp.code}] ${comp.title} — Assessment "${assessment.title}" scored ${pct}% (${result.passed ? 'Passed' : 'Needs remediation'}).`,
+            summary: `[${comp.code}] ${comp.title} — Assessment "${assessment.title}" scored ${pct}% (${compPassed ? 'Passed' : 'Needs remediation'}).`,
             score: pct,
             dimension: compProvenance.dimension,
-            passed: result.passed,
+            passed: compPassed,
             resultingStatus: decision.newStatus,
             decisionReason: decision.decisionReason,
             evidenceScope: compProvenance.evidenceScope,
@@ -1288,6 +1731,7 @@ export class FileLearningRepository implements LearningRepository {
     files: LabFile[];
     executionResult: LabExecutionResult;
     aiAdvisoryReview?: string;
+    assisted?: boolean;
     sessionId?: string;
   }): Promise<{
     submission: LabSubmission;
@@ -1323,6 +1767,7 @@ export class FileLearningRepository implements LearningRepository {
         isCuratedExercise: Boolean(findExerciseById(input.exerciseId)),
         competencyId: targetComp?.id,
         executionResult: input.executionResult,
+        assisted: input.assisted,
       });
 
       if (targetComp && labProv.shouldRecordEvidence) {
@@ -1340,7 +1785,7 @@ export class FileLearningRepository implements LearningRepository {
           const decision = evaluateCompetencyTransition(targetComp, {
             sourceType: 'practical_lab',
             score: testScore,
-            assisted: false,
+            assisted: labProv.assisted,
             passed: input.executionResult.passed,
             evidenceScope: labProv.evidenceScope,
             dimensions: {
@@ -1368,8 +1813,8 @@ export class FileLearningRepository implements LearningRepository {
           sourceType: labProv.sourceType,
           sourceId: submission.id,
           verificationType: labProv.verificationType,
-          assisted: false,
-          summary: `[${targetComp.code}] ${labProv.sourceType === 'practical_lab' ? 'Practical lab' : 'Custom lab self-check'} "${input.exerciseTitle}" (${input.language}): ${input.executionResult.passedTests}/${input.executionResult.totalTests} tests passed (${input.executionResult.status}).`,
+          assisted: labProv.assisted,
+          summary: `[${targetComp.code}] ${labProv.sourceType === 'practical_lab' ? 'Practical lab' : 'Custom lab self-check'} "${input.exerciseTitle}" (${input.language}${labProv.assisted ? ', assisted' : ''}): ${input.executionResult.passedTests}/${input.executionResult.totalTests} tests passed (${input.executionResult.status}).`,
           score: testScore,
           dimension: labProv.dimension,
           passed: labProv.allowLegacyCompetencyPromotion
@@ -1678,99 +2123,9 @@ export class FileLearningRepository implements LearningRepository {
     knowledgeNode: PersistedKnowledgeNode;
   }> {
     return this.mutate((db) => {
-      ensureAdaptiveStateCollections(db);
-      const comp = resolveCompetencyForEvidenceTarget(db.competencies, {
-        competencyId: input.competencyId,
-        objectiveId: input.objectiveId,
-        objectiveToCompetencyId: input.objectiveToCompetencyId,
-      });
-      if (!comp) {
-        throw new Error(
-          `Target competency not found for competencyId=${input.competencyId ?? 'none'}, objectiveId=${input.objectiveId ?? 'none'}.`
-        );
-      }
-
-      const now = input.createdAt || new Date().toISOString();
-      const provenance = normalizeExplicitEvidenceProvenance({
-        sourceType: input.sourceType,
-        verificationType: input.verificationType,
-        assisted: input.assisted,
-        evidenceScope: input.evidenceScope,
-        dimension: input.dimension,
-      });
-      const passed = input.passed ?? input.score >= 70;
-
-      let resultingStatus = comp.status;
-      let decisionReason = 'Self-check formative evidence recorded without status promotion.';
-
-      if (provenance.allowLegacyCompetencyPromotion) {
-        const legacySourceType =
-          provenance.sourceType === 'mentor_review'
-            ? 'exercise'
-            : provenance.sourceType;
-        const decision = evaluateCompetencyTransition(comp, {
-          sourceType: legacySourceType,
-          score: input.score,
-          assisted: provenance.assisted,
-          passed,
-          evidenceScope: provenance.evidenceScope,
-          dimensions: {
-            [provenance.dimension]: input.score,
-          },
-        });
-        comp.status = decision.newStatus;
-        comp.confidenceScore = decision.confidenceScore;
-        comp.dimensionScores = decision.dimensionScores;
-        comp.independentDemonstrationsCount =
-          decision.independentDemonstrationsCount;
-        comp.retentionFailureStreak = decision.retentionFailureStreak;
-        comp.lastTransitionReason = decision.decisionReason;
-        comp.lastEvaluatedAt = now;
-        resultingStatus = decision.newStatus;
-        decisionReason = decision.decisionReason;
-      }
-
-      const evidence: CompetencyEvidence = {
-        id:
-          input.id ||
-          `ev-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
-        userId: db.user.id,
-        competencyId: comp.id,
-        sourceType: provenance.sourceType,
-        sourceId: input.sourceId,
-        verificationType: provenance.verificationType,
-        assisted: provenance.assisted,
-        summary: input.summary,
-        score: input.score,
-        dimension: provenance.dimension,
-        passed,
-        resultingStatus,
-        decisionReason,
-        evidenceScope: provenance.evidenceScope,
-        ...(input.sessionId ? { sessionId: input.sessionId } : {}),
-        createdAt: now,
-      };
-      db.competencyEvidence.unshift(evidence);
-      ensureReviewSchedulesInState(db);
-
-      const knowledgeNode = recomputeKnowledgeNodeInState(db, comp.id, {
-        nowIso: now,
-      });
-      db.teachingInteractions = appendBoundedTeachingInteractionInList(
-        db.teachingInteractions!,
-        buildBoundedTeachingInteractionLog({
-          userId: db.user.id,
-          competencyId: comp.id,
-          learningPathId: comp.learningPathId,
-          sessionId: input.sessionId,
-          eventType: 'evidence_recorded',
-          evidenceId: evidence.id,
-          reasonSummary: evidence.summary,
-          occurredAt: now,
-        })
-      );
-
-      return { evidence, competency: comp, knowledgeNode };
+      const { evidence, competency, knowledgeNode } =
+        recordCompetencyEvidenceInState(db, input);
+      return { evidence, competency, knowledgeNode };
     });
   }
 
@@ -2123,9 +2478,467 @@ export class FileLearningRepository implements LearningRepository {
     });
   }
 
+  async ensureReviewForAssessmentSession(input: {
+    session: AdaptiveAssessmentSession;
+    reviewReason?: string;
+    learnerEmail?: string;
+    learnerDisplayName?: string;
+    nowIso?: string;
+  }): Promise<{ review: HumanReviewRecord; created: boolean }> {
+    const applyCreate = async (
+      reviews: HumanReviewRecord[],
+      events: HumanReviewAuditEvent[],
+      learnerDb: DatabaseState
+    ): Promise<{ review: HumanReviewRecord; created: boolean }> => {
+      ensureAdaptiveStateCollections(learnerDb);
+      const existing = reviews.find(
+        (r) => r.assessmentSessionId === input.session.id
+      );
+      if (existing) {
+        return { review: normalizeHumanReviewRecord(existing), created: false };
+      }
+      const { review, createdEvent } = buildHumanReviewFromAssessmentSession({
+        session: input.session,
+        learnerEmail: input.learnerEmail ?? learnerDb.user.email,
+        learnerDisplayName:
+          input.learnerDisplayName ?? learnerDb.user.displayName,
+        reviewReason: input.reviewReason,
+        nowIso: input.nowIso,
+      });
+      reviews.unshift(review);
+      events.push(createdEvent);
+
+      const sessIdx = (learnerDb.adaptiveAssessmentSessions ?? []).findIndex(
+        (s) => s.id === input.session.id
+      );
+      if (sessIdx >= 0) {
+        const cur = learnerDb.adaptiveAssessmentSessions![sessIdx];
+        learnerDb.adaptiveAssessmentSessions![sessIdx] =
+          normalizeBoundedAdaptiveAssessmentSession({
+            ...cur,
+            humanReviewId: review.id,
+            humanReviewStatus: review.status,
+          });
+      }
+      return { review, created: true };
+    };
+
+    if (!this.isMultiUserFileMode()) {
+      return this.mutate((db) => {
+        ensureAdaptiveStateCollections(db);
+        return applyCreate(db.humanReviews!, db.humanReviewAuditEvents!, db);
+      });
+    }
+
+    return enqueueFileMutation(this.sharedReviewStorePath(), async () => {
+      const store = this.readSharedReviewStore();
+      const learnerFile = this.learnerDbFilePath(input.session.userId);
+      const result = await this.mutateSpecificFile(learnerFile, (learnerDb) =>
+        applyCreate(store.humanReviews, store.humanReviewAuditEvents, learnerDb)
+      );
+      if (result.created) {
+        this.writeSharedReviewStore(store);
+      }
+      return result;
+    });
+  }
+
+  async getHumanReview(reviewId: string): Promise<HumanReviewRecord | null> {
+    if (this.isMultiUserFileMode()) {
+      const store = this.readSharedReviewStore();
+      const match = store.humanReviews.find((r) => r.id === reviewId);
+      return match ? normalizeHumanReviewRecord(match) : null;
+    }
+    const db = this.ensureFile();
+    const match = (db.humanReviews ?? []).find((r) => r.id === reviewId);
+    return match ? normalizeHumanReviewRecord(match) : null;
+  }
+
+  async getHumanReviewBySessionId(
+    sessionId: string
+  ): Promise<HumanReviewRecord | null> {
+    if (this.isMultiUserFileMode()) {
+      const store = this.readSharedReviewStore();
+      const match = store.humanReviews.find(
+        (r) => r.assessmentSessionId === sessionId
+      );
+      return match ? normalizeHumanReviewRecord(match) : null;
+    }
+    const db = this.ensureFile();
+    const match = (db.humanReviews ?? []).find(
+      (r) => r.assessmentSessionId === sessionId
+    );
+    return match ? normalizeHumanReviewRecord(match) : null;
+  }
+
+  async listHumanReviews(
+    filter?: HumanReviewFilter
+  ): Promise<HumanReviewRecord[]> {
+    if (this.isMultiUserFileMode()) {
+      const store = this.readSharedReviewStore();
+      return filterAndSortHumanReviews(store.humanReviews, filter);
+    }
+    const db = this.ensureFile();
+    return filterAndSortHumanReviews(db.humanReviews ?? [], filter);
+  }
+
+  async listHumanReviewAuditEvents(
+    reviewId: string
+  ): Promise<HumanReviewAuditEvent[]> {
+    const events = this.isMultiUserFileMode()
+      ? this.readSharedReviewStore().humanReviewAuditEvents
+      : this.ensureFile().humanReviewAuditEvents ?? [];
+    return events
+      .filter((e) => e.reviewId === reviewId)
+      .sort((a, b) => a.createdAt.localeCompare(b.createdAt));
+  }
+
+  async getAdaptiveAssessmentSessionForReview(reviewId: string): Promise<{
+    review: HumanReviewRecord;
+    session: AdaptiveAssessmentSession;
+  } | null> {
+    const review = await this.getHumanReview(reviewId);
+    if (!review) return null;
+    const learnerFile = this.learnerDbFilePath(review.learnerUserId);
+    const learnerDb = this.readStateFromFile(learnerFile);
+    const session = (learnerDb.adaptiveAssessmentSessions ?? []).find(
+      (s) =>
+        s.id === review.assessmentSessionId &&
+        s.userId === review.learnerUserId
+    );
+    if (!session) return null;
+    return { review, session };
+  }
+
+  async applyHumanReviewTransition(input: {
+    reviewId: string;
+    actor: HumanReviewActor;
+    action: HumanReviewTransitionAction;
+    decision?: HumanReviewDecision;
+    rationale?: string;
+    itemAdjustments?: HumanReviewItemAdjustment[];
+    resubmissionInstructions?: string;
+    expectedVersion?: number;
+    clientRequestId?: string;
+    nowIso?: string;
+  }): Promise<HumanReviewActionResult> {
+    const applyOnStates = (
+      reviews: HumanReviewRecord[],
+      events: HumanReviewAuditEvent[],
+      learnerDb: DatabaseState
+    ): HumanReviewActionResult => {
+      ensureAdaptiveStateCollections(learnerDb);
+      const revIdx = reviews.findIndex((r) => r.id === input.reviewId);
+      if (revIdx === -1) {
+        throw new HumanReviewError(
+          `Human review ${input.reviewId} not found.`,
+          404,
+          'REVIEW_NOT_FOUND'
+        );
+      }
+      const review = normalizeHumanReviewRecord(reviews[revIdx]);
+      const sessIdx = learnerDb.adaptiveAssessmentSessions!.findIndex(
+        (s) =>
+          s.id === review.assessmentSessionId &&
+          s.userId === review.learnerUserId
+      );
+      if (sessIdx === -1) {
+        throw new HumanReviewError(
+          `Assessment session ${review.assessmentSessionId} not found for review ${review.id}.`,
+          404,
+          'ASSESSMENT_SESSION_NOT_FOUND'
+        );
+      }
+      const session = learnerDb.adaptiveAssessmentSessions![sessIdx];
+      const existingEvidenceForSession = learnerDb.competencyEvidence.filter(
+        (ev) => ev.sourceId === session.id || ev.sessionId === session.id
+      );
+
+      const prepared = prepareHumanReviewTransition({
+        review,
+        session,
+        existingEvidenceForSession,
+        actor: input.actor,
+        action: input.action,
+        decision: input.decision,
+        rationale: input.rationale,
+        itemAdjustments: input.itemAdjustments,
+        resubmissionInstructions: input.resubmissionInstructions,
+        expectedVersion: input.expectedVersion,
+        clientRequestId: input.clientRequestId,
+        nowIso: input.nowIso,
+      });
+
+      if (prepared.idempotentReplay) {
+        const auditEvents = events
+          .filter((e) => e.reviewId === review.id)
+          .sort((a, b) => a.createdAt.localeCompare(b.createdAt));
+        return {
+          review,
+          auditEvents,
+          session,
+          evidenceRecorded: [],
+          updatedKnowledgeNodes: [],
+          idempotentReplay: true,
+        };
+      }
+
+      const evidenceRecorded: CompetencyEvidence[] = [];
+      const updatedKnowledgeNodes: PersistedKnowledgeNode[] = [];
+      const evidenceIdsApplied: string[] = [];
+      const nowIso = prepared.nextReview.updatedAt;
+
+      for (const spec of prepared.evidenceSpecsToRecord) {
+        if (!spec.shouldRecord) continue;
+        const recorded = recordCompetencyEvidenceInState(learnerDb, {
+          competencyId: spec.competencyId,
+          sourceType: spec.sourceType,
+          sourceId: session.id,
+          verificationType: spec.verificationType,
+          assisted: spec.assisted,
+          evidenceScope: spec.evidenceScope,
+          dimension: spec.dimension,
+          score: spec.score,
+          passed: spec.passed,
+          summary: `${spec.summary} [Human reviewed: ${prepared.nextReview.decision}]`,
+          sessionId: session.id,
+          createdAt: nowIso,
+        });
+        evidenceRecorded.push(recorded.evidence);
+        updatedKnowledgeNodes.push(recorded.knowledgeNode);
+        evidenceIdsApplied.push(recorded.evidence.id);
+      }
+
+      const finalReview = normalizeHumanReviewRecord({
+        ...prepared.nextReview,
+        evidenceIdsApplied: Array.from(
+          new Set([
+            ...prepared.nextReview.evidenceIdsApplied,
+            ...evidenceIdsApplied,
+          ])
+        ),
+      });
+
+      const finalSession = normalizeBoundedAdaptiveAssessmentSession(
+        {
+          ...prepared.nextSession,
+          evidenceIdsRecorded: Array.from(
+            new Set([
+              ...prepared.nextSession.evidenceIdsRecorded,
+              ...evidenceIdsApplied,
+            ])
+          ),
+          version: session.version + 1,
+        },
+        learnerDb.user.id
+      );
+
+      reviews[revIdx] = finalReview;
+      learnerDb.adaptiveAssessmentSessions![sessIdx] = finalSession;
+
+      const auditEvent: HumanReviewAuditEvent = {
+        ...prepared.auditEvent!,
+        evidenceIdsApplied,
+      };
+      events.push(auditEvent);
+
+      if (prepared.teachingInteractionSummary) {
+        const primaryCompId =
+          finalSession.competencyId ??
+          finalSession.blueprint.competencies[0]?.competencyId ??
+          '';
+        if (primaryCompId) {
+          learnerDb.teachingInteractions =
+            appendBoundedTeachingInteractionInList(
+              learnerDb.teachingInteractions!,
+              buildBoundedTeachingInteractionLog({
+                userId: learnerDb.user.id,
+                competencyId: primaryCompId,
+                learningPathId: finalSession.learningPathId,
+                sessionId: finalSession.id,
+                eventType: 'human_review',
+                evidenceId: evidenceIdsApplied[0],
+                reasonSummary: prepared.teachingInteractionSummary,
+                occurredAt: nowIso,
+              })
+            );
+        }
+      }
+
+      const auditEvents = events
+        .filter((e) => e.reviewId === finalReview.id)
+        .sort((a, b) => a.createdAt.localeCompare(b.createdAt));
+
+      return {
+        review: finalReview,
+        auditEvents,
+        session: finalSession,
+        evidenceRecorded,
+        updatedKnowledgeNodes,
+        idempotentReplay: false,
+      };
+    };
+
+    if (!this.isMultiUserFileMode()) {
+      return this.mutate((db) => {
+        ensureAdaptiveStateCollections(db);
+        return applyOnStates(db.humanReviews!, db.humanReviewAuditEvents!, db);
+      });
+    }
+
+    return enqueueFileMutation(this.sharedReviewStorePath(), async () => {
+      const store = this.readSharedReviewStore();
+      const targetRev = store.humanReviews.find((r) => r.id === input.reviewId);
+      if (!targetRev) {
+        throw new HumanReviewError(
+          `Human review ${input.reviewId} not found.`,
+          404,
+          'REVIEW_NOT_FOUND'
+        );
+      }
+      const learnerFile = this.learnerDbFilePath(targetRev.learnerUserId);
+      const outcome = await this.mutateSpecificFile(learnerFile, (learnerDb) =>
+        applyOnStates(store.humanReviews, store.humanReviewAuditEvents, learnerDb)
+      );
+      if (!outcome.idempotentReplay) {
+        this.writeSharedReviewStore(store);
+      }
+      return outcome;
+    });
+  }
+
+  async createRetentionRevisionSession(
+    session: RetentionRevisionSession
+  ): Promise<RetentionRevisionSession> {
+    return this.mutate((db) => {
+      ensureAdaptiveStateCollections(db);
+      if (!db.learningPaths.some((p) => p.id === session.learningPathId)) {
+        throw new RetentionEngineError(
+          `Learning path ${session.learningPathId} not found`,
+          404,
+          'LEARNING_PATH_NOT_FOUND'
+        );
+      }
+      if (db.retentionRevisionSessions!.some((s) => s.id === session.id)) {
+        throw new ConcurrentSessionUpdateError(
+          `Retention revision session ${session.id} already exists.`
+        );
+      }
+      const normalized = normalizeBoundedRetentionRevisionSession(
+        { ...session, version: 1 },
+        db.user.id
+      );
+      db.retentionRevisionSessions = [
+        normalized,
+        ...db.retentionRevisionSessions!,
+      ].slice(0, MAX_RETENTION_SESSIONS_IN_STATE);
+      return normalized;
+    });
+  }
+
+  async getRetentionRevisionSession(
+    sessionId: string
+  ): Promise<RetentionRevisionSession | null> {
+    const db = this.ensureFile();
+    return (
+      (db.retentionRevisionSessions ?? []).find(
+        (s) => s.id === sessionId && s.userId === db.user.id
+      ) ?? null
+    );
+  }
+
+  async listRetentionRevisionSessions(filter?: {
+    learningPathId?: string;
+    workflowMode?: RetentionRevisionSessionMode;
+    status?: RetentionRevisionSessionStatus;
+    limit?: number;
+  }): Promise<RetentionRevisionSession[]> {
+    const db = this.ensureFile();
+    const filtered = (db.retentionRevisionSessions ?? [])
+      .filter(
+        (s) =>
+          s.userId === db.user.id &&
+          (!filter?.learningPathId || s.learningPathId === filter.learningPathId) &&
+          (!filter?.workflowMode || s.workflowMode === filter.workflowMode) &&
+          (!filter?.status || s.status === filter.status)
+      )
+      .sort((a, b) => b.updatedAt.localeCompare(a.updatedAt));
+    return typeof filter?.limit === 'number'
+      ? filtered.slice(0, Math.max(0, filter.limit))
+      : filtered;
+  }
+
+  async updateRetentionRevisionSession(
+    session: RetentionRevisionSession,
+    options?: { expectedVersion?: number }
+  ): Promise<RetentionRevisionSession> {
+    return this.mutate((db) => {
+      ensureAdaptiveStateCollections(db);
+      const idx = db.retentionRevisionSessions!.findIndex(
+        (s) => s.id === session.id && s.userId === db.user.id
+      );
+      if (idx === -1) {
+        throw new RetentionEngineError(
+          `Retention revision session ${session.id} not found.`,
+          404,
+          'RETENTION_SESSION_NOT_FOUND'
+        );
+      }
+      const existing = db.retentionRevisionSessions![idx];
+      const expected = options?.expectedVersion ?? existing.version;
+      if (existing.version !== expected) {
+        throw new ConcurrentSessionUpdateError(
+          `Retention revision session ${session.id} version mismatch: expected ${expected}, found ${existing.version}.`
+        );
+      }
+      const saved = normalizeBoundedRetentionRevisionSession(
+        {
+          ...session,
+          version: existing.version + 1,
+        },
+        db.user.id
+      );
+      db.retentionRevisionSessions![idx] = saved;
+      db.retentionRevisionSessions = [...db.retentionRevisionSessions!]
+        .sort((a, b) => b.updatedAt.localeCompare(a.updatedAt))
+        .slice(0, MAX_RETENTION_SESSIONS_IN_STATE);
+      return saved;
+    });
+  }
+
+  async recordRevisionItemAttempt(input: {
+    sessionId: string;
+    slotIndex: number;
+    submission: RetentionRevisionAttemptRecord['submission'];
+    evaluation: RetentionRevisionAttemptRecord['evaluation'];
+    assistanceLevel:
+      | 'independent'
+      | 'small_hint'
+      | 'substantial_assistance'
+      | 'worked_solution';
+    expectedVersion?: number;
+    clientRequestId?: string;
+    nowIso?: string;
+  }): Promise<{
+    session: RetentionRevisionSession;
+    attempt?: RetentionRevisionAttemptRecord;
+    schedule?: ReviewSchedule;
+    competency?: Competency;
+    evidence?: CompetencyEvidence;
+    knowledgeNode?: PersistedKnowledgeNode;
+    gapCreated?: KnowledgeGap;
+    idempotentReplay: boolean;
+  }> {
+    return this.mutate((db) =>
+      applyRevisionItemAttemptInState(db, input)
+    );
+  }
+
   async resetToSeed(): Promise<WorkspaceSnapshot> {
+    let callerUid = 'user-primary';
     await this.mutate((db) => {
-      const seed = createSeedState();
+      callerUid = db.user.id;
+      const seed = createSeedState(this.seedOverrideForFile(this.dbFile));
       Object.assign(db, seed);
       db.knowledgeNodes = [];
       db.misconceptions = [];
@@ -2134,9 +2947,285 @@ export class FileLearningRepository implements LearningRepository {
       db.practiceSessions = [];
       db.assessmentBlueprints = [];
       db.adaptiveAssessmentSessions = [];
+      db.humanReviews = [];
+      db.humanReviewAuditEvents = [];
+      db.retentionRevisionSessions = [];
     });
+    if (this.isMultiUserFileMode()) {
+      await enqueueFileMutation(this.sharedReviewStorePath(), async () => {
+        const store = this.readSharedReviewStore();
+        const nextReviews = store.humanReviews.filter(
+          (r) => r.learnerUserId !== callerUid
+        );
+        const nextEvents = store.humanReviewAuditEvents.filter(
+          (e) => e.learnerUserId !== callerUid
+        );
+        if (
+          nextReviews.length !== store.humanReviews.length ||
+          nextEvents.length !== store.humanReviewAuditEvents.length
+        ) {
+          this.writeSharedReviewStore({
+            humanReviews: nextReviews,
+            humanReviewAuditEvents: nextEvents,
+          });
+        }
+      });
+    }
     return this.getSnapshot();
   }
+}
+
+export function applyRevisionItemAttemptInState(
+  db: DatabaseState,
+  input: {
+    sessionId: string;
+    slotIndex: number;
+    submission: RetentionRevisionAttemptRecord['submission'];
+    evaluation: RetentionRevisionAttemptRecord['evaluation'];
+    assistanceLevel:
+      | 'independent'
+      | 'small_hint'
+      | 'substantial_assistance'
+      | 'worked_solution';
+    expectedVersion?: number;
+    clientRequestId?: string;
+    nowIso?: string;
+  }
+): {
+  session: RetentionRevisionSession;
+  attempt?: RetentionRevisionAttemptRecord;
+  schedule?: ReviewSchedule;
+  competency?: Competency;
+  evidence?: CompetencyEvidence;
+  knowledgeNode?: PersistedKnowledgeNode;
+  gapCreated?: KnowledgeGap;
+  idempotentReplay: boolean;
+} {
+  ensureAdaptiveStateCollections(db);
+  const idx = db.retentionRevisionSessions!.findIndex(
+    (s) => s.id === input.sessionId && s.userId === db.user.id
+  );
+  if (idx === -1) {
+    throw new RetentionEngineError(
+      `Retention revision session ${input.sessionId} not found.`,
+      404,
+      'RETENTION_SESSION_NOT_FOUND'
+    );
+  }
+
+  const existing = db.retentionRevisionSessions![idx];
+  const reqId = input.clientRequestId?.trim();
+  if (reqId && existing.processedRequestIds.includes(reqId)) {
+    const prevAttempt = [...existing.attempts]
+      .reverse()
+      .find((a) => a.slotIndex === input.slotIndex);
+    const comp = prevAttempt
+      ? db.competencies.find((c) => c.id === prevAttempt.competencyId)
+      : undefined;
+    const sched = prevAttempt?.scheduleId
+      ? db.reviewSchedules.find((s) => s.id === prevAttempt.scheduleId)
+      : undefined;
+    const node = comp
+      ? db.knowledgeNodes?.find((n) => n.competencyId === comp.id)
+      : undefined;
+    return {
+      session: existing,
+      attempt: prevAttempt,
+      schedule: sched,
+      competency: comp,
+      knowledgeNode: node,
+      idempotentReplay: true,
+    };
+  }
+
+  const expected = input.expectedVersion ?? existing.version;
+  if (existing.version !== expected) {
+    throw new ConcurrentSessionUpdateError(
+      `Retention revision session ${existing.id} version mismatch: expected ${expected}, found ${existing.version}.`
+    );
+  }
+
+  if (existing.status !== 'active') {
+    throw new RetentionEngineError(
+      `Cannot submit to revision session in status "${existing.status}".`,
+      409,
+      'RETENTION_SESSION_NOT_ACTIVE'
+    );
+  }
+
+  const slot = existing.slots[input.slotIndex];
+  if (!slot || !slot.exercise) {
+    throw new RetentionEngineError(
+      `Revision slot ${input.slotIndex} does not have an active exercise.`,
+      400,
+      'INVALID_RETENTION_SLOT'
+    );
+  }
+  if (slot.submitted) {
+    throw new RetentionEngineError(
+      `Revision slot ${input.slotIndex} has already been submitted.`,
+      409,
+      'RETENTION_SLOT_ALREADY_SUBMITTED'
+    );
+  }
+
+  const comp = db.competencies.find((c) => c.id === slot.competencyId);
+  if (!comp) {
+    throw new RetentionEngineError(
+      `Competency ${slot.competencyId} not found.`,
+      404,
+      'COMPETENCY_NOT_FOUND'
+    );
+  }
+
+  const now = input.nowIso ?? new Date().toISOString();
+  const previousStatus = comp.status;
+  const attemptId = `retatt-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
+
+  const evidenceSpec = mapRevisionAttemptToEvidenceSpec({
+    slot,
+    exercise: slot.exercise,
+    evaluation: input.evaluation,
+    assistanceLevel: input.assistanceLevel,
+  });
+
+  let evidence: CompetencyEvidence | undefined;
+  let updatedComp = comp;
+  let knowledgeNode: PersistedKnowledgeNode | undefined = db.knowledgeNodes?.find(
+    (n) => n.competencyId === comp.id
+  );
+
+  if (evidenceSpec.shouldRecord) {
+    const evOutcome = recordCompetencyEvidenceInState(db, {
+      competencyId: slot.competencyId,
+      sourceType: 'exercise',
+      sourceId: attemptId,
+      verificationType: evidenceSpec.verificationType,
+      assisted: evidenceSpec.assisted,
+      evidenceScope: evidenceSpec.evidenceScope,
+      dimension: evidenceSpec.dimension,
+      score: evidenceSpec.score,
+      passed: evidenceSpec.passed,
+      summary: evidenceSpec.summary,
+      sessionId: existing.id,
+      createdAt: now,
+    });
+    evidence = evOutcome.evidence;
+    updatedComp = evOutcome.competency;
+    knowledgeNode = evOutcome.knowledgeNode;
+  } else {
+    knowledgeNode = recomputeKnowledgeNodeInState(db, comp.id, { nowIso: now });
+  }
+
+  let nextSchedule: ReviewSchedule | undefined;
+  if (evidenceSpec.shouldRecord) {
+    const schedIdx = slot.scheduleId
+      ? db.reviewSchedules.findIndex((s) => s.id === slot.scheduleId)
+      : db.reviewSchedules.findIndex((s) => s.competencyId === comp.id);
+    if (schedIdx >= 0) {
+      const { nextSchedule: computed } = computeNextReviewSchedule({
+        schedule: db.reviewSchedules[schedIdx],
+        competency: updatedComp,
+        scorePercent: input.evaluation.scorePercent,
+        passed: input.evaluation.passed,
+        assisted: evidenceSpec.assisted,
+        nowIso: now,
+      });
+      db.reviewSchedules[schedIdx] = computed;
+      nextSchedule = computed;
+    }
+  }
+
+  let gapCreated: KnowledgeGap | undefined;
+  if (evidenceSpec.shouldRecord && !input.evaluation.passed) {
+    const hasOpenGap = db.knowledgeGaps.some(
+      (g) => !g.resolved && g.competencyId === comp.id
+    );
+    if (!hasOpenGap) {
+      gapCreated = {
+        id: `gap-rev-${Date.now()}-${Math.random().toString(36).slice(2, 5)}`,
+        userId: db.user.id,
+        learningPathId: existing.learningPathId,
+        competencyId: comp.id,
+        topic: `${comp.title} Retrieval Gap`,
+        description:
+          input.evaluation.reasoningGaps[0] || input.evaluation.feedbackSummary,
+        severity:
+          (updatedComp.retentionFailureStreak ?? 0) >= 2 ? 'high' : 'medium',
+        recommendedAction: `Revisit ${comp.title} and complete a targeted retention reassessment once ready.`,
+        resolved: false,
+        createdAt: now,
+      };
+      db.knowledgeGaps.unshift(gapCreated);
+    }
+  }
+
+  const attemptRecord: RetentionRevisionAttemptRecord = {
+    id: attemptId,
+    slotIndex: slot.slotIndex,
+    competencyId: slot.competencyId,
+    competencyCode: slot.competencyCode,
+    competencyTitle: slot.competencyTitle,
+    ...(nextSchedule?.id ?? slot.scheduleId
+      ? { scheduleId: nextSchedule?.id ?? slot.scheduleId }
+      : {}),
+    format: slot.format,
+    difficulty: slot.difficulty,
+    retrievalFocus: slot.retrievalFocus,
+    title: slot.exercise.title,
+    prompt: slot.exercise.prompt,
+    assisted: evidenceSpec.assisted,
+    submission: input.submission,
+    evaluation: input.evaluation,
+    ...(evidence ? { evidenceId: evidence.id } : {}),
+    evidenceRecorded: Boolean(evidence),
+    evidenceNote: evidenceSpec.reason,
+    previousStatus,
+    newStatus: updatedComp.status,
+    scheduleUpdated: Boolean(nextSchedule),
+    ...(nextSchedule ? { nextIntervalDays: nextSchedule.intervalDays, nextDueAt: nextSchedule.nextDueAt } : {}),
+    ...(gapCreated ? { gapCreatedId: gapCreated.id } : {}),
+    submittedAt: now,
+  };
+
+  const nextSlots = existing.slots.map((s) =>
+    s.slotIndex === slot.slotIndex ? { ...s, submitted: true } : s
+  );
+  const nextPendingIdx = nextSlots.findIndex((s) => !s.submitted);
+  const allSubmitted = nextPendingIdx === -1;
+
+  const savedSession = normalizeBoundedRetentionRevisionSession(
+    {
+      ...existing,
+      status: allSubmitted ? 'completed' : 'active',
+      currentSlotIndex: allSubmitted ? slot.slotIndex : nextPendingIdx,
+      slots: nextSlots,
+      attempts: [...existing.attempts, attemptRecord],
+      processedRequestIds: reqId
+        ? [...existing.processedRequestIds, reqId]
+        : existing.processedRequestIds,
+      version: existing.version + 1,
+      updatedAt: now,
+      ...(allSubmitted ? { completedAt: now } : {}),
+    },
+    db.user.id
+  );
+
+  db.retentionRevisionSessions![idx] = savedSession;
+  db.retentionRevisionSessions = [...db.retentionRevisionSessions!]
+    .sort((a, b) => b.updatedAt.localeCompare(a.updatedAt))
+    .slice(0, MAX_RETENTION_SESSIONS_IN_STATE);
+
+  return {
+    session: savedSession,
+    attempt: attemptRecord,
+    schedule: nextSchedule,
+    competency: updatedComp,
+    evidence,
+    knowledgeNode,
+    gapCreated,
+    idempotentReplay: false,
+  };
 }
 
 export const repository: LearningRepository = new FileLearningRepository();

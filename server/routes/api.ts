@@ -10,8 +10,15 @@ import type {
   CompetencyEvidence,
   DiagnosticTurnResponse,
   ExplanationRequestMode,
+  HumanReviewActionResponse,
+  HumanReviewActor,
+  HumanReviewDecision,
+  HumanReviewDetailResponse,
+  HumanReviewFilter,
+  HumanReviewStatus,
   LabFile,
   LabLanguage,
+  LearnerOrchestrationPlan,
   LearningPath,
   MentorMode,
   PersistedKnowledgeNode,
@@ -20,6 +27,11 @@ import type {
   PracticeSession,
   PracticeSessionActionResponse,
   PracticeSessionStatus,
+  PracticeSubmissionPayload,
+  RetentionRevisionActionResponse,
+  RetentionRevisionSession,
+  RetentionRevisionSessionMode,
+  RetentionRevisionSessionStatus,
   ReviewFormat,
   TeachingStrategyId,
   TutoringSession,
@@ -43,11 +55,18 @@ import {
   sanitizeAssessmentSessionForClient,
 } from '../adaptive/assessmentLifecycle';
 import {
+  buildAssessmentReviewReason,
+  buildHumanReviewAssessmentDetail,
+  HumanReviewError,
+  sanitizeHumanReviewForLearner,
+} from '../adaptive/humanReviewService';
+import {
   AdaptiveContextError,
   buildAdaptiveLearnerContext,
   encodeAdaptiveExplanationLogSummary,
   isValidTeachingStrategyId,
 } from '../adaptive/learnerContextBuilder';
+import { buildAdaptiveLearningOrchestrationPlan } from '../adaptive/learningOrchestrator';
 import { buildAdaptivePracticeContext } from '../adaptive/practiceContextBuilder';
 import {
   evaluatePracticeSubmission,
@@ -106,8 +125,15 @@ import { runDiagnosticTurn } from '../ai/services/diagnosticService';
 import { enrichLessonContent } from '../ai/services/lessonService';
 import { runMentorTurn, searchDocumentation } from '../ai/services/mentorService';
 import {
+  buildRetentionPlan,
+  buildRevisionSessionSlots,
+  RetentionEngineError,
+  sanitizeRetentionRevisionSessionForClient,
+} from '../adaptive/retentionEngine';
+import {
   evaluateRetentionAttempt,
   generateRetentionPrompt,
+  generateRetentionRevisionItems,
 } from '../ai/services/retentionService';
 import { ConcurrentSessionUpdateError } from '../data/repository';
 import { getRepositoryForRequest } from '../data/repositoryFactory';
@@ -139,6 +165,118 @@ function hasCrossTenantSpoof(req: Request): boolean {
   return Boolean(claimedUserId && req.learner && claimedUserId !== req.learner.uid);
 }
 
+const SPOOFED_REVIEWER_KEYS = new Set([
+  'reviewerId',
+  'assignedReviewerId',
+  'reviewerEmail',
+  'reviewerDisplayName',
+  'reviewerRole',
+  'isReviewer',
+  'isAdmin',
+  'role',
+  'actorUserId',
+  'actorRole',
+]);
+
+const SPOOFED_REVIEWER_HEADER_KEYS = [
+  'x-reviewer-id',
+  'x-reviewer-role',
+  'x-role',
+  'x-user-role',
+  'x-actor-id',
+  'x-admin',
+] as const;
+
+function hasSpoofedReviewerIdentity(req: Request): boolean {
+  for (const headerName of SPOOFED_REVIEWER_HEADER_KEYS) {
+    if (req.headers[headerName] !== undefined) {
+      return true;
+    }
+  }
+  if (req.body && typeof req.body === 'object') {
+    for (const key of Object.keys(req.body as Record<string, unknown>)) {
+      if (SPOOFED_REVIEWER_KEYS.has(key)) {
+        return true;
+      }
+    }
+  }
+  for (const key of Object.keys(req.query)) {
+    if (SPOOFED_REVIEWER_KEYS.has(key)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+function rejectSpoofedReviewerIdentity(req: Request, res: Response): boolean {
+  if (hasCrossTenantSpoof(req)) {
+    res.status(403).json({
+      error: 'Cross-tenant userId override is forbidden.',
+      code: 'CROSS_TENANT_FORBIDDEN',
+    });
+    return true;
+  }
+  if (hasSpoofedReviewerIdentity(req)) {
+    res.status(403).json({
+      error:
+        'Client-supplied reviewer identity or privilege claims are forbidden.',
+      code: 'SPOOFED_REVIEWER_IDENTITY_FORBIDDEN',
+    });
+    return true;
+  }
+  return false;
+}
+
+function requireReviewer(req: Request, res: Response): boolean {
+  if (!req.learner?.isReviewer && !req.learner?.isAdmin) {
+    res.status(403).json({
+      error: 'Reviewer privileges required.',
+      code: 'REVIEWER_REQUIRED',
+    });
+    return false;
+  }
+  return true;
+}
+
+function actorFromRequest(req: Request): HumanReviewActor {
+  if (!req.learner) {
+    throw new HumanReviewError(
+      'Authentication required.',
+      401,
+      'AUTH_REQUIRED'
+    );
+  }
+  return {
+    uid: req.learner.uid,
+    email: req.learner.email,
+    displayName: req.learner.displayName,
+    role: req.learner.isAdmin ? 'admin' : 'reviewer',
+  };
+}
+
+function sendHumanReviewActionResponse(
+  res: Response,
+  result: {
+    review: HumanReviewActionResponse['review'];
+    auditEvents: HumanReviewActionResponse['auditEvents'];
+    session: Parameters<typeof sanitizeAssessmentSessionForClient>[0];
+    evidenceRecorded: NonNullable<HumanReviewActionResponse['evidenceRecorded']>;
+    updatedKnowledgeNodes: NonNullable<
+      HumanReviewActionResponse['updatedKnowledgeNodes']
+    >;
+    idempotentReplay: boolean;
+  }
+): void {
+  res.json({
+    review: result.review,
+    auditEvents: result.auditEvents,
+    session: sanitizeAssessmentSessionForClient(result.session),
+    evidenceRecorded: result.evidenceRecorded,
+    updatedKnowledgeNodes: result.updatedKnowledgeNodes,
+    ...(result.idempotentReplay ? { idempotentReplay: true } : {}),
+  } satisfies HumanReviewActionResponse);
+}
+
 const asyncHandler =
   (fn: (req: Request, res: Response, next: NextFunction) => Promise<void>) =>
   (req: Request, res: Response, next: NextFunction) => {
@@ -152,6 +290,7 @@ export interface ApiRouterOptions extends AuthMiddlewareOptions {
   practiceSandboxRunner?: PracticeSandboxRunnerFn;
   adaptiveAssessmentAiClient?: PracticeGeminiClientLike;
   adaptiveAssessmentSandboxRunner?: PracticeSandboxRunnerFn;
+  retentionAiClient?: PracticeGeminiClientLike;
 }
 
 const PracticeModeSchema = z.enum([
@@ -266,6 +405,68 @@ const UpdateAdaptiveAssessmentLifecycleSchema = z.object({
   clientRequestId: z.string().trim().min(1).max(128).optional(),
 });
 
+const HumanReviewStatusSchema = z.enum([
+  'pending',
+  'claimed',
+  'in_review',
+  'resolved',
+  'dismissed',
+  'cancelled',
+]);
+
+const HumanReviewDecisionSchema = z.enum([
+  'accept_evaluation',
+  'adjust_evaluation',
+  'reject_evidence',
+  'request_resubmission',
+  'escalate',
+]);
+
+const HumanReviewItemAdjustmentSchema = z.object({
+  itemId: z.string().trim().min(1),
+  adjustedScorePercent: z.number().min(0).max(100),
+  adjustedPassed: z.boolean().optional(),
+  adjustmentNote: z.string().trim().max(500).optional(),
+});
+
+const ClaimHumanReviewSchema = z.object({
+  expectedVersion: z.number().int().min(1).optional(),
+  clientRequestId: z.string().trim().min(1).max(128).optional(),
+});
+
+const StartHumanReviewSchema = z.object({
+  expectedVersion: z.number().int().min(1).optional(),
+  clientRequestId: z.string().trim().min(1).max(128).optional(),
+});
+
+const ResolveHumanReviewSchema = z.object({
+  decision: HumanReviewDecisionSchema,
+  rationale: z.string().trim().min(3).max(2000),
+  itemAdjustments: z.array(HumanReviewItemAdjustmentSchema).max(20).optional(),
+  resubmissionInstructions: z.string().trim().max(2000).optional(),
+  expectedVersion: z.number().int().min(1).optional(),
+  clientRequestId: z.string().trim().min(1).max(128).optional(),
+});
+
+const RequestResubmissionSchema = z.object({
+  rationale: z.string().trim().min(3).max(2000),
+  resubmissionInstructions: z.string().trim().min(3).max(2000).optional(),
+  expectedVersion: z.number().int().min(1).optional(),
+  clientRequestId: z.string().trim().min(1).max(128).optional(),
+});
+
+const EscalateHumanReviewSchema = z.object({
+  rationale: z.string().trim().min(3).max(2000),
+  expectedVersion: z.number().int().min(1).optional(),
+  clientRequestId: z.string().trim().min(1).max(128).optional(),
+});
+
+const DismissOrCancelReviewSchema = z.object({
+  rationale: z.string().trim().min(3).max(2000),
+  expectedVersion: z.number().int().min(1).optional(),
+  clientRequestId: z.string().trim().min(1).max(128).optional(),
+});
+
 const PracticeHintSchema = z.object({
   requestWorkedSolution: z.boolean().optional(),
   expectedVersion: z.number().int().min(1).optional(),
@@ -301,6 +502,66 @@ const MutationTutoringSchema = z.object({
 
 const UpdateTutoringStatusSchema = z.object({
   action: z.enum(['abandon', 'resume']),
+  expectedVersion: z.number().int().min(1).optional(),
+  clientRequestId: z.string().trim().min(1).max(128).optional(),
+});
+
+const RetentionFormatSchema = z.enum([
+  'multiple_choice',
+  'multiple_select',
+  'short_written',
+  'extended_written',
+  'numerical',
+  'mathematical_derivation',
+  'scenario',
+  'error_identification',
+  'code_writing',
+  'debugging',
+  'architecture_decision',
+  'configuration_analysis',
+  'practical_task',
+]);
+
+const CreateRetentionRevisionSessionSchema = z.object({
+  learningPathId: z.string().trim().min(1),
+  workflowMode: z.enum([
+    'spaced_practice',
+    'interleaved_revision',
+    'overdue_review',
+  ]),
+  competencyIds: z.array(z.string().trim().min(1)).max(8).optional(),
+  scheduleIds: z.array(z.string().trim().min(1)).max(8).optional(),
+  targetItemCount: z.number().int().min(1).max(6).optional(),
+  preferredFormats: z.array(RetentionFormatSchema).max(6).optional(),
+  title: z.string().trim().min(3).max(200).optional(),
+  clientRequestId: z.string().trim().min(1).max(128).optional(),
+});
+
+const RetentionHintSchema = z.object({
+  slotIndex: z.number().int().min(0).max(7).optional(),
+  requestWorkedSolution: z.boolean().optional(),
+  expectedVersion: z.number().int().min(1).optional(),
+  clientRequestId: z.string().trim().min(1).max(128).optional(),
+});
+
+const SubmitRetentionRevisionSchema = z.object({
+  slotIndex: z.number().int().min(0).max(7).optional(),
+  submission: z.object({
+    textResponse: z.string().max(8000).optional(),
+    selectedOptionIds: z
+      .array(z.string().trim().min(1).max(16))
+      .max(10)
+      .optional(),
+    numericResponse: z.string().max(120).optional(),
+    codeResponse: z.string().max(12000).optional(),
+  }),
+  assisted: z.boolean().optional(),
+  expectedVersion: z.number().int().min(1).optional(),
+  clientRequestId: z.string().trim().min(1).max(128).optional(),
+});
+
+const RetentionSessionStatusSchema = z.object({
+  action: z.enum(['complete', 'abandon', 'resume']),
   expectedVersion: z.number().int().min(1).optional(),
   clientRequestId: z.string().trim().min(1).max(128).optional(),
 });
@@ -341,7 +602,98 @@ apiRouter.get(
   asyncHandler(async (req, res) => {
     const repo = getRepositoryForRequest(req);
     const snapshot = await repo.getSnapshot();
-    res.json(snapshot);
+    res.json({
+      ...snapshot,
+      capabilities: {
+        isReviewer: Boolean(req.learner?.isReviewer),
+        isAdmin: Boolean(req.learner?.isAdmin),
+        authMode: req.learner?.authMode ?? 'local_workspace',
+      },
+    });
+  })
+);
+
+const OrchestratorQuerySchema = z.object({
+  learningPathId: z.string().trim().min(1).max(128).optional(),
+  moduleId: z.string().trim().min(1).max(128).optional(),
+  lessonId: z.string().trim().min(1).max(128).optional(),
+  competencyId: z.string().trim().min(1).max(128).optional(),
+});
+
+apiRouter.get(
+  '/orchestrator/recommendation',
+  asyncHandler(async (req, res) => {
+    const parsed = OrchestratorQuerySchema.safeParse({
+      learningPathId:
+        typeof req.query.learningPathId === 'string' &&
+        req.query.learningPathId.trim()
+          ? req.query.learningPathId.trim()
+          : undefined,
+      moduleId:
+        typeof req.query.moduleId === 'string' && req.query.moduleId.trim()
+          ? req.query.moduleId.trim()
+          : undefined,
+      lessonId:
+        typeof req.query.lessonId === 'string' && req.query.lessonId.trim()
+          ? req.query.lessonId.trim()
+          : undefined,
+      competencyId:
+        typeof req.query.competencyId === 'string' &&
+        req.query.competencyId.trim()
+          ? req.query.competencyId.trim()
+          : undefined,
+    });
+
+    if (!parsed.success) {
+      res.status(400).json({
+        error: 'Invalid orchestrator query parameters.',
+        details: parsed.error.issues.map(
+          (i) => `${i.path.join('.')}: ${i.message}`
+        ),
+      });
+      return;
+    }
+
+    const repo = getRepositoryForRequest(req);
+    const snapshot = await repo.getSnapshot();
+    const { learningPathId, moduleId, lessonId, competencyId } = parsed.data;
+
+    if (
+      learningPathId &&
+      !snapshot.learningPaths.some((p) => p.id === learningPathId)
+    ) {
+      res.status(404).json({
+        error: 'Learning path not found for active learner.',
+      });
+      return;
+    }
+
+    let plan: LearnerOrchestrationPlan;
+    if (
+      !learningPathId &&
+      !moduleId &&
+      !lessonId &&
+      !competencyId &&
+      snapshot.orchestratorPlan
+    ) {
+      plan = snapshot.orchestratorPlan;
+    } else {
+      const hasReviewSessions = (snapshot.adaptiveAssessmentSessions ?? []).some(
+        (s) => s.status === 'awaiting_review' || Boolean(s.humanReviewId)
+      );
+      const humanReviews = hasReviewSessions
+        ? await repo.listHumanReviews({ learnerUserId: snapshot.user.id })
+        : [];
+      plan = buildAdaptiveLearningOrchestrationPlan(snapshot, {
+        learningPathId,
+        moduleId,
+        lessonId,
+        competencyId,
+        humanReviews,
+      });
+    }
+
+    res.json({ plan });
   })
 );
 
@@ -1170,7 +1522,7 @@ apiRouter.post(
     let updatedKnowledgeNode: PersistedKnowledgeNode | undefined;
 
     if (step.shouldRecordVerificationEvidence && updatedVerificationTask) {
-      const assistedDuringVerification = !step.verificationPassedUnaided;
+      const assistedDuringVerification = step.assistedDuringVerification;
       const evSpec = buildVerificationEvidenceInput({
         session,
         evaluation,
@@ -1876,12 +2228,28 @@ apiRouter.post(
       .slice(0, 3)
       .map((a) => a.prompt);
 
+    const knowledgeNode = (snapshot.knowledgeNodes ?? []).find(
+      (n) => n.competencyId === competency.id
+    );
+    const activeMisconceptions = (snapshot.misconceptions ?? []).filter(
+      (m) =>
+        m.competencyId === competency.id &&
+        m.status !== 'resolved'
+    );
+    const openGaps = snapshot.knowledgeGaps.filter(
+      (g) => !g.resolved && g.competencyId === competency.id
+    );
+
     const reviewPrompt = await generateRetentionPrompt({
       schedule,
       competency,
       learningPath,
       format: requestedFormat,
       recentPrompts,
+      knowledgeNode,
+      activeMisconceptions,
+      openGaps,
+      client: options?.retentionAiClient,
     });
 
     res.json(reviewPrompt);
@@ -1939,6 +2307,7 @@ apiRouter.post(
           ? rubric
           : 'Grade strictly on technical accuracy, invariants, and trade-offs.',
       learnerAnswer,
+      client: options?.retentionAiClient,
     });
 
     const normalizedSessionId =
@@ -1966,6 +2335,554 @@ apiRouter.post(
     });
 
     res.json(recorded);
+  })
+);
+
+// --- Phase 4.6: Long-Term Retention, Interleaved Revision & Targeted Reassessment Routes ---
+
+apiRouter.get(
+  '/retention/plan',
+  asyncHandler(async (req, res) => {
+    if (hasCrossTenantSpoof(req)) {
+      res.status(403).json({
+        error: 'Cross-tenant userId override is forbidden.',
+        code: 'CROSS_TENANT_FORBIDDEN',
+      });
+      return;
+    }
+
+    const repo = getRepositoryForRequest(req);
+    await repo.ensureReviewSchedules();
+    const snapshot = await repo.getSnapshot();
+    const learningPathId =
+      typeof req.query.learningPathId === 'string' &&
+      req.query.learningPathId.trim()
+        ? req.query.learningPathId.trim()
+        : undefined;
+
+    if (
+      learningPathId &&
+      !snapshot.learningPaths.some((p) => p.id === learningPathId)
+    ) {
+      res.status(404).json({
+        error: `Learning path ${learningPathId} was not found.`,
+        code: 'LEARNING_PATH_NOT_FOUND',
+      });
+      return;
+    }
+
+    const plan = buildRetentionPlan(snapshot, { learningPathId });
+    res.json(plan);
+  })
+);
+
+apiRouter.post(
+  '/retention/sessions',
+  asyncHandler(async (req, res) => {
+    if (hasCrossTenantSpoof(req)) {
+      res.status(403).json({
+        error: 'Cross-tenant userId override is forbidden.',
+        code: 'CROSS_TENANT_FORBIDDEN',
+      });
+      return;
+    }
+
+    const parsed = CreateRetentionRevisionSessionSchema.safeParse(req.body ?? {});
+    if (!parsed.success) {
+      res.status(400).json({
+        error: 'Invalid retention revision session request.',
+        details: parsed.error.issues.map(
+          (i) => `${i.path.join('.')}: ${i.message}`
+        ),
+      });
+      return;
+    }
+
+    const repo = getRepositoryForRequest(req);
+    const reqId = parsed.data.clientRequestId?.trim();
+    if (reqId) {
+      const existingList = await repo.listRetentionRevisionSessions({
+        learningPathId: parsed.data.learningPathId,
+        limit: 20,
+      });
+      const replay = existingList.find((s) =>
+        s.processedRequestIds.includes(reqId)
+      );
+      if (replay) {
+        res.json({
+          session: sanitizeRetentionRevisionSessionForClient(replay),
+          sessionCategory: 'ordinary_revision_exercise',
+          idempotentReplay: true,
+        } satisfies RetentionRevisionActionResponse);
+        return;
+      }
+    }
+
+    await repo.ensureReviewSchedules();
+    const snapshot = await repo.getSnapshot();
+
+    const planned = buildRevisionSessionSlots({
+      snapshot,
+      learningPathId: parsed.data.learningPathId,
+      workflowMode: parsed.data.workflowMode,
+      competencyIds: parsed.data.competencyIds,
+      scheduleIds: parsed.data.scheduleIds,
+      targetItemCount: parsed.data.targetItemCount,
+      preferredFormats: parsed.data.preferredFormats,
+    });
+
+    const recentSessions = await repo.listRetentionRevisionSessions({
+      learningPathId: parsed.data.learningPathId,
+      limit: 6,
+    });
+    const recentFingerprints = Array.from(
+      new Set(recentSessions.flatMap((s) => s.recentFingerprints ?? []))
+    ).slice(0, 20);
+
+    const pathCompetencies = snapshot.competencies.filter(
+      (c) => c.learningPathId === planned.learningPath.id
+    );
+
+    const generated = await generateRetentionRevisionItems({
+      learningPath: planned.learningPath,
+      workflowMode: parsed.data.workflowMode,
+      slots: planned.slots,
+      competencies: pathCompetencies,
+      recentFingerprints,
+      client: options?.retentionAiClient ?? options?.practiceAiClient,
+    });
+
+    const now = new Date().toISOString();
+    const session: RetentionRevisionSession = {
+      id: `ret-sess-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+      userId: snapshot.user.id,
+      learningPathId: planned.learningPath.id,
+      learningPathTitle: planned.learningPath.title,
+      subject: planned.learningPath.subject,
+      instructionalFormat: planned.adapter.format,
+      title: parsed.data.title?.trim() || planned.title,
+      workflowMode: parsed.data.workflowMode,
+      sessionCategory: 'ordinary_revision_exercise',
+      status: 'active',
+      currentSlotIndex: 0,
+      slots: generated.slots,
+      attempts: [],
+      recentFingerprints: generated.fingerprints,
+      version: 1,
+      processedRequestIds: reqId ? [reqId] : [],
+      createdAt: now,
+      updatedAt: now,
+    };
+
+    const saved = await repo.createRetentionRevisionSession(session);
+    res.status(201).json({
+      session: sanitizeRetentionRevisionSessionForClient(saved),
+      sessionCategory: 'ordinary_revision_exercise',
+      idempotentReplay: false,
+    } satisfies RetentionRevisionActionResponse);
+  })
+);
+
+apiRouter.get(
+  '/retention/sessions',
+  asyncHandler(async (req, res) => {
+    if (hasCrossTenantSpoof(req)) {
+      res.status(403).json({
+        error: 'Cross-tenant userId override is forbidden.',
+        code: 'CROSS_TENANT_FORBIDDEN',
+      });
+      return;
+    }
+
+    const repo = getRepositoryForRequest(req);
+    const workflowMode =
+      req.query.workflowMode === 'spaced_practice' ||
+      req.query.workflowMode === 'interleaved_revision' ||
+      req.query.workflowMode === 'overdue_review'
+        ? (req.query.workflowMode as RetentionRevisionSessionMode)
+        : undefined;
+    const status =
+      req.query.status === 'active' ||
+      req.query.status === 'completed' ||
+      req.query.status === 'abandoned'
+        ? (req.query.status as RetentionRevisionSessionStatus)
+        : undefined;
+    const limitRaw =
+      typeof req.query.limit === 'string' ? Number(req.query.limit) : undefined;
+
+    const sessions = await repo.listRetentionRevisionSessions({
+      learningPathId:
+        typeof req.query.learningPathId === 'string'
+          ? req.query.learningPathId
+          : undefined,
+      workflowMode,
+      status,
+      limit:
+        typeof limitRaw === 'number' && Number.isFinite(limitRaw)
+          ? Math.max(1, Math.min(50, Math.floor(limitRaw)))
+          : 25,
+    });
+
+    res.json({
+      sessions: sessions.map(sanitizeRetentionRevisionSessionForClient),
+    });
+  })
+);
+
+apiRouter.get(
+  '/retention/sessions/:sessionId',
+  asyncHandler(async (req, res) => {
+    if (hasCrossTenantSpoof(req)) {
+      res.status(403).json({
+        error: 'Cross-tenant userId override is forbidden.',
+        code: 'CROSS_TENANT_FORBIDDEN',
+      });
+      return;
+    }
+    const repo = getRepositoryForRequest(req);
+    const session = await repo.getRetentionRevisionSession(
+      String(req.params.sessionId)
+    );
+    if (!session) {
+      res.status(404).json({
+        error: 'Retention revision session not found.',
+        code: 'RETENTION_SESSION_NOT_FOUND',
+      });
+      return;
+    }
+    res.json({
+      session: sanitizeRetentionRevisionSessionForClient(session),
+      sessionCategory: 'ordinary_revision_exercise',
+    } satisfies RetentionRevisionActionResponse);
+  })
+);
+
+apiRouter.post(
+  '/retention/sessions/:sessionId/hint',
+  asyncHandler(async (req, res) => {
+    if (hasCrossTenantSpoof(req)) {
+      res.status(403).json({
+        error: 'Cross-tenant userId override is forbidden.',
+        code: 'CROSS_TENANT_FORBIDDEN',
+      });
+      return;
+    }
+
+    const parsed = RetentionHintSchema.safeParse(req.body ?? {});
+    if (!parsed.success) {
+      res.status(400).json({
+        error: 'Invalid retention hint request.',
+        details: parsed.error.issues.map(
+          (i) => `${i.path.join('.')}: ${i.message}`
+        ),
+      });
+      return;
+    }
+
+    const repo = getRepositoryForRequest(req);
+    const session = await repo.getRetentionRevisionSession(
+      String(req.params.sessionId)
+    );
+    if (!session) {
+      res.status(404).json({
+        error: 'Retention revision session not found.',
+        code: 'RETENTION_SESSION_NOT_FOUND',
+      });
+      return;
+    }
+
+    const reqId = parsed.data.clientRequestId?.trim();
+    if (reqId && session.processedRequestIds.includes(reqId)) {
+      res.json({
+        session: sanitizeRetentionRevisionSessionForClient(session),
+        sessionCategory: 'ordinary_revision_exercise',
+        idempotentReplay: true,
+      } satisfies RetentionRevisionActionResponse);
+      return;
+    }
+
+    if (
+      typeof parsed.data.expectedVersion === 'number' &&
+      parsed.data.expectedVersion !== session.version
+    ) {
+      res.status(409).json({
+        error: `Retention revision session version mismatch: expected ${parsed.data.expectedVersion}, found ${session.version}.`,
+        code: 'CONCURRENT_SESSION_UPDATE',
+      });
+      return;
+    }
+
+    if (session.status !== 'active') {
+      res.status(409).json({
+        error: `Cannot request hints when session is "${session.status}".`,
+        code: 'RETENTION_SESSION_NOT_ACTIVE',
+      });
+      return;
+    }
+
+    const targetSlotIndex = parsed.data.slotIndex ?? session.currentSlotIndex;
+    const slot = session.slots[targetSlotIndex];
+    if (!slot || !slot.exercise) {
+      res.status(400).json({
+        error: `Revision slot ${targetSlotIndex} is unavailable.`,
+        code: 'INVALID_RETENTION_SLOT',
+      });
+      return;
+    }
+
+    const nextHintCount = parsed.data.requestWorkedSolution
+      ? slot.hintsRevealedCount
+      : Math.min(slot.exercise.hints.length, slot.hintsRevealedCount + 1);
+    const nextWorked =
+      slot.workedSolutionRevealed || Boolean(parsed.data.requestWorkedSolution);
+
+    const updatedSlots = session.slots.map((s) =>
+      s.slotIndex === targetSlotIndex
+        ? {
+            ...s,
+            hintsRevealedCount: nextHintCount,
+            workedSolutionRevealed: nextWorked,
+          }
+        : s
+    );
+
+    const saved = await repo.updateRetentionRevisionSession(
+      {
+        ...session,
+        slots: updatedSlots,
+        processedRequestIds: reqId
+          ? [...session.processedRequestIds, reqId]
+          : session.processedRequestIds,
+        updatedAt: new Date().toISOString(),
+      },
+      { expectedVersion: parsed.data.expectedVersion ?? session.version }
+    );
+
+    res.json({
+      session: sanitizeRetentionRevisionSessionForClient(saved),
+      sessionCategory: 'ordinary_revision_exercise',
+      idempotentReplay: false,
+    } satisfies RetentionRevisionActionResponse);
+  })
+);
+
+apiRouter.post(
+  '/retention/sessions/:sessionId/submit',
+  asyncHandler(async (req, res) => {
+    if (hasCrossTenantSpoof(req)) {
+      res.status(403).json({
+        error: 'Cross-tenant userId override is forbidden.',
+        code: 'CROSS_TENANT_FORBIDDEN',
+      });
+      return;
+    }
+
+    const parsed = SubmitRetentionRevisionSchema.safeParse(req.body ?? {});
+    if (!parsed.success) {
+      res.status(400).json({
+        error: 'Invalid retention revision submission payload.',
+        details: parsed.error.issues.map(
+          (i) => `${i.path.join('.')}: ${i.message}`
+        ),
+      });
+      return;
+    }
+
+    const sub = parsed.data.submission as PracticeSubmissionPayload;
+    const hasAnswer =
+      Boolean(sub.textResponse?.trim()) ||
+      Boolean(sub.numericResponse?.trim()) ||
+      Boolean(sub.codeResponse?.trim()) ||
+      Boolean(sub.selectedOptionIds && sub.selectedOptionIds.length > 0);
+    if (!hasAnswer) {
+      res.status(400).json({
+        error:
+          'Provide a response (textResponse, selectedOptionIds, numericResponse, or codeResponse) before submitting.',
+      });
+      return;
+    }
+
+    const repo = getRepositoryForRequest(req);
+    const session = await repo.getRetentionRevisionSession(
+      String(req.params.sessionId)
+    );
+    if (!session) {
+      res.status(404).json({
+        error: 'Retention revision session not found.',
+        code: 'RETENTION_SESSION_NOT_FOUND',
+      });
+      return;
+    }
+
+    const targetSlotIndex = parsed.data.slotIndex ?? session.currentSlotIndex;
+    const reqId = parsed.data.clientRequestId?.trim();
+    if (reqId && session.processedRequestIds.includes(reqId)) {
+      const replayAttempt = [...session.attempts]
+        .reverse()
+        .find((a) => a.slotIndex === targetSlotIndex);
+      res.json({
+        session: sanitizeRetentionRevisionSessionForClient(session),
+        sessionCategory: 'ordinary_revision_exercise',
+        attempt: replayAttempt,
+        idempotentReplay: true,
+      } satisfies RetentionRevisionActionResponse);
+      return;
+    }
+
+    if (
+      typeof parsed.data.expectedVersion === 'number' &&
+      parsed.data.expectedVersion !== session.version
+    ) {
+      res.status(409).json({
+        error: `Retention revision session version mismatch: expected ${parsed.data.expectedVersion}, found ${session.version}.`,
+        code: 'CONCURRENT_SESSION_UPDATE',
+      });
+      return;
+    }
+
+    if (session.status !== 'active') {
+      res.status(409).json({
+        error: `Cannot submit to revision session in status "${session.status}".`,
+        code: 'RETENTION_SESSION_NOT_ACTIVE',
+      });
+      return;
+    }
+
+    const slot = session.slots[targetSlotIndex];
+    if (!slot || !slot.exercise) {
+      res.status(400).json({
+        error: `Revision slot ${targetSlotIndex} does not have an active exercise.`,
+        code: 'INVALID_RETENTION_SLOT',
+      });
+      return;
+    }
+    if (slot.submitted) {
+      res.status(409).json({
+        error: `Revision slot ${targetSlotIndex} has already been submitted.`,
+        code: 'RETENTION_SLOT_ALREADY_SUBMITTED',
+      });
+      return;
+    }
+
+    const assistanceLevel = slot.workedSolutionRevealed
+      ? 'worked_solution'
+      : slot.hintsRevealedCount >= 2
+        ? 'substantial_assistance'
+        : slot.hintsRevealedCount === 1 || Boolean(parsed.data.assisted)
+          ? 'small_hint'
+          : 'independent';
+
+    const evaluation = await evaluatePracticeSubmission({
+      exercise: slot.exercise,
+      submission: sub,
+      subject: session.subject,
+      attemptId: `ret-att-${Date.now()}-${targetSlotIndex}`,
+      client: options?.retentionAiClient ?? options?.practiceAiClient,
+      sandboxRunner: options?.practiceSandboxRunner,
+    });
+
+    const recorded = await repo.recordRevisionItemAttempt({
+      sessionId: session.id,
+      slotIndex: targetSlotIndex,
+      submission: sub,
+      evaluation,
+      assistanceLevel,
+      expectedVersion: parsed.data.expectedVersion ?? session.version,
+      clientRequestId: reqId,
+    });
+
+    const requiresFormalReassessment = Boolean(
+      recorded.knowledgeNode?.freshnessStatus === 'needs_reassessment' ||
+        (recorded.competency?.retentionFailureStreak ?? 0) >= 2
+    );
+
+    res.json({
+      session: sanitizeRetentionRevisionSessionForClient(recorded.session),
+      sessionCategory: 'ordinary_revision_exercise',
+      attempt: recorded.attempt,
+      schedule: recorded.schedule,
+      competency: recorded.competency,
+      evidence: recorded.evidence,
+      knowledgeNode: recorded.knowledgeNode,
+      gapCreated: recorded.gapCreated,
+      requiresFormalReassessment,
+      idempotentReplay: recorded.idempotentReplay,
+    } satisfies RetentionRevisionActionResponse);
+  })
+);
+
+apiRouter.post(
+  '/retention/sessions/:sessionId/status',
+  asyncHandler(async (req, res) => {
+    if (hasCrossTenantSpoof(req)) {
+      res.status(403).json({
+        error: 'Cross-tenant userId override is forbidden.',
+        code: 'CROSS_TENANT_FORBIDDEN',
+      });
+      return;
+    }
+
+    const parsed = RetentionSessionStatusSchema.safeParse(req.body ?? {});
+    if (!parsed.success) {
+      res.status(400).json({
+        error: 'Invalid retention session status update.',
+        details: parsed.error.issues.map(
+          (i) => `${i.path.join('.')}: ${i.message}`
+        ),
+      });
+      return;
+    }
+
+    const repo = getRepositoryForRequest(req);
+    const session = await repo.getRetentionRevisionSession(
+      String(req.params.sessionId)
+    );
+    if (!session) {
+      res.status(404).json({
+        error: 'Retention revision session not found.',
+        code: 'RETENTION_SESSION_NOT_FOUND',
+      });
+      return;
+    }
+
+    const reqId = parsed.data.clientRequestId?.trim();
+    if (reqId && session.processedRequestIds.includes(reqId)) {
+      res.json({
+        session: sanitizeRetentionRevisionSessionForClient(session),
+        sessionCategory: 'ordinary_revision_exercise',
+        idempotentReplay: true,
+      } satisfies RetentionRevisionActionResponse);
+      return;
+    }
+
+    const nextStatus: RetentionRevisionSessionStatus =
+      parsed.data.action === 'complete'
+        ? 'completed'
+        : parsed.data.action === 'abandon'
+          ? 'abandoned'
+          : 'active';
+
+    const now = new Date().toISOString();
+    const saved = await repo.updateRetentionRevisionSession(
+      {
+        ...session,
+        status: nextStatus,
+        processedRequestIds: reqId
+          ? [...session.processedRequestIds, reqId]
+          : session.processedRequestIds,
+        updatedAt: now,
+        ...(nextStatus === 'completed'
+          ? { completedAt: session.completedAt ?? now }
+          : {}),
+      },
+      { expectedVersion: parsed.data.expectedVersion ?? session.version }
+    );
+
+    res.json({
+      session: sanitizeRetentionRevisionSessionForClient(saved),
+      sessionCategory: 'ordinary_revision_exercise',
+      idempotentReplay: false,
+    } satisfies RetentionRevisionActionResponse);
   })
 );
 
@@ -2080,6 +2997,7 @@ apiRouter.post(
       files,
       learningPathId,
       competencyId,
+      assisted,
       sessionId,
     } = (req.body ?? {}) as {
       exerciseId?: string;
@@ -2088,6 +3006,7 @@ apiRouter.post(
       files?: LabFile[];
       learningPathId?: string;
       competencyId?: string;
+      assisted?: boolean;
       sessionId?: string;
     };
 
@@ -2224,6 +3143,7 @@ apiRouter.post(
       language,
       files,
       executionResult,
+      assisted: Boolean(assisted),
       ...(normalizedSessionId ? { sessionId: normalizedSessionId } : {}),
     });
 
@@ -3895,9 +4815,16 @@ apiRouter.post(
       clientRequestId &&
       rawSession.processedRequestIds.includes(clientRequestId)
     ) {
+      const existingReview =
+        rawSession.status === 'awaiting_review'
+          ? await repo.getHumanReviewBySessionId(rawSession.id)
+          : null;
       res.json({
         session: sanitizeAssessmentSessionForClient(rawSession),
         report: rawSession.report,
+        ...(existingReview
+          ? { humanReview: sanitizeHumanReviewForLearner(existingReview) }
+          : {}),
         idempotentReplay: true,
       } satisfies AdaptiveAssessmentActionResponse);
       return;
@@ -4112,11 +5039,31 @@ apiRouter.post(
         });
       }
 
+      let sessionForResponse = finalized;
+      let createdHumanReview: ReturnType<typeof sanitizeHumanReviewForLearner> | undefined;
+      if (finalized.status === 'awaiting_review') {
+        const ensuredReview = await repo.ensureReviewForAssessmentSession({
+          session: finalized,
+          reviewReason: buildAssessmentReviewReason(finalReport),
+          learnerEmail: req.learner?.email,
+          learnerDisplayName: req.learner?.displayName,
+          nowIso,
+        });
+        createdHumanReview = sanitizeHumanReviewForLearner(ensuredReview.review);
+        sessionForResponse =
+          (await repo.getAdaptiveAssessmentSession(finalized.id)) ?? {
+            ...finalized,
+            humanReviewId: ensuredReview.review.id,
+            humanReviewStatus: ensuredReview.review.status,
+          };
+      }
+
       res.json({
-        session: sanitizeAssessmentSessionForClient(finalized),
+        session: sanitizeAssessmentSessionForClient(sessionForResponse),
         report: finalReport,
         evidenceRecorded,
         updatedKnowledgeNodes,
+        ...(createdHumanReview ? { humanReview: createdHumanReview } : {}),
       } satisfies AdaptiveAssessmentActionResponse);
     } catch (evalErr) {
       // Revert evaluating lock back to in_progress on transient evaluation failure
@@ -4316,6 +5263,379 @@ apiRouter.post(
   })
 );
 
+// ============================================================================
+// Phase 4.5B — Human Review Backend Routes
+// ============================================================================
+
+apiRouter.get(
+  '/adaptive-assessments/sessions/:sessionId/review',
+  asyncHandler(async (req, res) => {
+    if (hasCrossTenantSpoof(req)) {
+      res.status(403).json({
+        error: 'Cross-tenant userId override is forbidden.',
+        code: 'CROSS_TENANT_FORBIDDEN',
+      });
+      return;
+    }
+
+    const repo = getRepositoryForRequest(req);
+    const session = await repo.getAdaptiveAssessmentSession(
+      String(req.params.sessionId)
+    );
+    if (!session) {
+      res.status(404).json({ error: 'Adaptive assessment session not found.' });
+      return;
+    }
+
+    const review = await repo.getHumanReviewBySessionId(session.id);
+    res.json({
+      sessionId: session.id,
+      status: session.status,
+      humanReview: review ? sanitizeHumanReviewForLearner(review) : null,
+    });
+  })
+);
+
+apiRouter.get(
+  '/adaptive-assessments/reviews',
+  asyncHandler(async (req, res) => {
+    if (rejectSpoofedReviewerIdentity(req, res)) return;
+    if (!requireReviewer(req, res)) return;
+
+    const filter: HumanReviewFilter = {};
+    if (typeof req.query.status === 'string' && req.query.status.trim()) {
+      const parsedStatus = HumanReviewStatusSchema.safeParse(
+        req.query.status.trim()
+      );
+      if (!parsedStatus.success) {
+        res.status(400).json({ error: 'Invalid human review status filter.' });
+        return;
+      }
+      filter.status = parsedStatus.data;
+    }
+    if (
+      typeof req.query.learnerUserId === 'string' &&
+      req.query.learnerUserId.trim()
+    ) {
+      const requestedLearnerId = req.query.learnerUserId.trim();
+      if (requestedLearnerId === req.learner?.uid) {
+        res.status(403).json({
+          error: 'Learners cannot review their own assessments.',
+          code: 'SELF_REVIEW_FORBIDDEN',
+        });
+        return;
+      }
+      filter.learnerUserId = requestedLearnerId;
+    }
+    if (
+      typeof req.query.learningPathId === 'string' &&
+      req.query.learningPathId.trim()
+    ) {
+      filter.learningPathId = req.query.learningPathId.trim();
+    }
+    if (
+      typeof req.query.competencyId === 'string' &&
+      req.query.competencyId.trim()
+    ) {
+      filter.competencyId = req.query.competencyId.trim();
+    }
+    if (
+      typeof req.query.assessmentSessionId === 'string' &&
+      req.query.assessmentSessionId.trim()
+    ) {
+      filter.assessmentSessionId = req.query.assessmentSessionId.trim();
+    }
+    if (req.query.escalated === 'true' || req.query.escalated === 'false') {
+      filter.escalated = req.query.escalated === 'true';
+    }
+    if (req.query.assignedToMe === 'true' && req.learner) {
+      filter.assignedReviewerId = req.learner.uid;
+    }
+    if (typeof req.query.limit === 'string') {
+      const n = Number(req.query.limit);
+      if (Number.isFinite(n) && n > 0) {
+        filter.limit = Math.min(100, Math.floor(n));
+      }
+    }
+
+    const repo = getRepositoryForRequest(req);
+    const rawReviews = await repo.listHumanReviews(filter);
+    // Defense-in-depth: never surface a reviewer's own learner assessments in queue
+    const reviews = rawReviews.filter(
+      (r) => r.learnerUserId !== req.learner?.uid
+    );
+    res.json({ reviews });
+  })
+);
+
+apiRouter.get(
+  '/adaptive-assessments/reviews/:reviewId',
+  asyncHandler(async (req, res) => {
+    if (rejectSpoofedReviewerIdentity(req, res)) return;
+    if (!requireReviewer(req, res)) return;
+
+    const repo = getRepositoryForRequest(req);
+    const reviewId = String(req.params.reviewId);
+    const existing = await repo.getHumanReview(reviewId);
+    if (!existing) {
+      res.status(404).json({
+        error: 'Human review not found.',
+        code: 'REVIEW_NOT_FOUND',
+      });
+      return;
+    }
+    if (existing.learnerUserId === req.learner?.uid) {
+      res.status(403).json({
+        error: 'Learners cannot review their own assessments.',
+        code: 'SELF_REVIEW_FORBIDDEN',
+      });
+      return;
+    }
+
+    const detail = await repo.getAdaptiveAssessmentSessionForReview(reviewId);
+    const auditEvents = await repo.listHumanReviewAuditEvents(reviewId);
+    res.json({
+      review: detail?.review ?? existing,
+      assessment: buildHumanReviewAssessmentDetail(detail?.session),
+      auditEvents,
+    } satisfies HumanReviewDetailResponse);
+  })
+);
+
+apiRouter.get(
+  '/adaptive-assessments/reviews/:reviewId/history',
+  asyncHandler(async (req, res) => {
+    if (rejectSpoofedReviewerIdentity(req, res)) return;
+    if (!requireReviewer(req, res)) return;
+
+    const repo = getRepositoryForRequest(req);
+    const reviewId = String(req.params.reviewId);
+    const review = await repo.getHumanReview(reviewId);
+    if (!review) {
+      res.status(404).json({
+        error: 'Human review not found.',
+        code: 'REVIEW_NOT_FOUND',
+      });
+      return;
+    }
+    if (review.learnerUserId === req.learner?.uid) {
+      res.status(403).json({
+        error: 'Learners cannot inspect reviewer audit history for their own assessments.',
+        code: 'SELF_REVIEW_FORBIDDEN',
+      });
+      return;
+    }
+
+    const auditEvents = await repo.listHumanReviewAuditEvents(review.id);
+    res.json({
+      reviewId: review.id,
+      status: review.status,
+      decision: review.decision,
+      auditEvents,
+    });
+  })
+);
+
+apiRouter.post(
+  '/adaptive-assessments/reviews/:reviewId/claim',
+  asyncHandler(async (req, res) => {
+    if (rejectSpoofedReviewerIdentity(req, res)) return;
+    if (!requireReviewer(req, res)) return;
+
+    const parsed = ClaimHumanReviewSchema.safeParse(req.body ?? {});
+    if (!parsed.success) {
+      res.status(400).json({
+        error: 'Invalid claim review request.',
+        details: parsed.error.issues.map((i) => `${i.path.join('.')}: ${i.message}`),
+      });
+      return;
+    }
+
+    const repo = getRepositoryForRequest(req);
+    const result = await repo.applyHumanReviewTransition({
+      reviewId: String(req.params.reviewId),
+      actor: actorFromRequest(req),
+      action: 'claim',
+      expectedVersion: parsed.data.expectedVersion,
+      clientRequestId: parsed.data.clientRequestId,
+    });
+    sendHumanReviewActionResponse(res, result);
+  })
+);
+
+apiRouter.post(
+  '/adaptive-assessments/reviews/:reviewId/start-review',
+  asyncHandler(async (req, res) => {
+    if (rejectSpoofedReviewerIdentity(req, res)) return;
+    if (!requireReviewer(req, res)) return;
+
+    const parsed = StartHumanReviewSchema.safeParse(req.body ?? {});
+    if (!parsed.success) {
+      res.status(400).json({
+        error: 'Invalid start-review request.',
+        details: parsed.error.issues.map((i) => `${i.path.join('.')}: ${i.message}`),
+      });
+      return;
+    }
+
+    const repo = getRepositoryForRequest(req);
+    const result = await repo.applyHumanReviewTransition({
+      reviewId: String(req.params.reviewId),
+      actor: actorFromRequest(req),
+      action: 'start_review',
+      expectedVersion: parsed.data.expectedVersion,
+      clientRequestId: parsed.data.clientRequestId,
+    });
+    sendHumanReviewActionResponse(res, result);
+  })
+);
+
+apiRouter.post(
+  '/adaptive-assessments/reviews/:reviewId/resolve',
+  asyncHandler(async (req, res) => {
+    if (rejectSpoofedReviewerIdentity(req, res)) return;
+    if (!requireReviewer(req, res)) return;
+
+    const parsed = ResolveHumanReviewSchema.safeParse(req.body ?? {});
+    if (!parsed.success) {
+      res.status(400).json({
+        error: 'Invalid resolve review request.',
+        details: parsed.error.issues.map((i) => `${i.path.join('.')}: ${i.message}`),
+      });
+      return;
+    }
+
+    const repo = getRepositoryForRequest(req);
+    const result = await repo.applyHumanReviewTransition({
+      reviewId: String(req.params.reviewId),
+      actor: actorFromRequest(req),
+      action: 'resolve',
+      decision: parsed.data.decision,
+      rationale: parsed.data.rationale,
+      itemAdjustments: parsed.data.itemAdjustments,
+      resubmissionInstructions: parsed.data.resubmissionInstructions,
+      expectedVersion: parsed.data.expectedVersion,
+      clientRequestId: parsed.data.clientRequestId,
+    });
+    sendHumanReviewActionResponse(res, result);
+  })
+);
+
+apiRouter.post(
+  '/adaptive-assessments/reviews/:reviewId/request-resubmission',
+  asyncHandler(async (req, res) => {
+    if (rejectSpoofedReviewerIdentity(req, res)) return;
+    if (!requireReviewer(req, res)) return;
+
+    const parsed = RequestResubmissionSchema.safeParse(req.body ?? {});
+    if (!parsed.success) {
+      res.status(400).json({
+        error: 'Invalid request-resubmission payload.',
+        details: parsed.error.issues.map((i) => `${i.path.join('.')}: ${i.message}`),
+      });
+      return;
+    }
+
+    const repo = getRepositoryForRequest(req);
+    const result = await repo.applyHumanReviewTransition({
+      reviewId: String(req.params.reviewId),
+      actor: actorFromRequest(req),
+      action: 'request_resubmission',
+      decision: 'request_resubmission',
+      rationale: parsed.data.rationale,
+      resubmissionInstructions: parsed.data.resubmissionInstructions,
+      expectedVersion: parsed.data.expectedVersion,
+      clientRequestId: parsed.data.clientRequestId,
+    });
+    sendHumanReviewActionResponse(res, result);
+  })
+);
+
+apiRouter.post(
+  '/adaptive-assessments/reviews/:reviewId/escalate',
+  asyncHandler(async (req, res) => {
+    if (rejectSpoofedReviewerIdentity(req, res)) return;
+    if (!requireReviewer(req, res)) return;
+
+    const parsed = EscalateHumanReviewSchema.safeParse(req.body ?? {});
+    if (!parsed.success) {
+      res.status(400).json({
+        error: 'Invalid escalate review payload.',
+        details: parsed.error.issues.map((i) => `${i.path.join('.')}: ${i.message}`),
+      });
+      return;
+    }
+
+    const repo = getRepositoryForRequest(req);
+    const result = await repo.applyHumanReviewTransition({
+      reviewId: String(req.params.reviewId),
+      actor: actorFromRequest(req),
+      action: 'escalate',
+      decision: 'escalate',
+      rationale: parsed.data.rationale,
+      expectedVersion: parsed.data.expectedVersion,
+      clientRequestId: parsed.data.clientRequestId,
+    });
+    sendHumanReviewActionResponse(res, result);
+  })
+);
+
+apiRouter.post(
+  '/adaptive-assessments/reviews/:reviewId/dismiss',
+  asyncHandler(async (req, res) => {
+    if (rejectSpoofedReviewerIdentity(req, res)) return;
+    if (!requireReviewer(req, res)) return;
+
+    const parsed = DismissOrCancelReviewSchema.safeParse(req.body ?? {});
+    if (!parsed.success) {
+      res.status(400).json({
+        error: 'Invalid dismiss review payload.',
+        details: parsed.error.issues.map((i) => `${i.path.join('.')}: ${i.message}`),
+      });
+      return;
+    }
+
+    const repo = getRepositoryForRequest(req);
+    const result = await repo.applyHumanReviewTransition({
+      reviewId: String(req.params.reviewId),
+      actor: actorFromRequest(req),
+      action: 'dismiss',
+      rationale: parsed.data.rationale,
+      expectedVersion: parsed.data.expectedVersion,
+      clientRequestId: parsed.data.clientRequestId,
+    });
+    sendHumanReviewActionResponse(res, result);
+  })
+);
+
+apiRouter.post(
+  '/adaptive-assessments/reviews/:reviewId/cancel',
+  asyncHandler(async (req, res) => {
+    if (rejectSpoofedReviewerIdentity(req, res)) return;
+    if (!requireReviewer(req, res)) return;
+
+    const parsed = DismissOrCancelReviewSchema.safeParse(req.body ?? {});
+    if (!parsed.success) {
+      res.status(400).json({
+        error: 'Invalid cancel review payload.',
+        details: parsed.error.issues.map((i) => `${i.path.join('.')}: ${i.message}`),
+      });
+      return;
+    }
+
+    const repo = getRepositoryForRequest(req);
+    const result = await repo.applyHumanReviewTransition({
+      reviewId: String(req.params.reviewId),
+      actor: actorFromRequest(req),
+      action: 'cancel',
+      rationale: parsed.data.rationale,
+      expectedVersion: parsed.data.expectedVersion,
+      clientRequestId: parsed.data.clientRequestId,
+    });
+    sendHumanReviewActionResponse(res, result);
+  })
+);
+
 apiRouter.use(
   (err: unknown, _req: Request, res: Response, _next: NextFunction) => {
     if (err instanceof GeminiServiceError) {
@@ -4329,7 +5649,9 @@ apiRouter.use(
       err instanceof ConcurrentSessionUpdateError ||
       err instanceof InvalidTutoringTransitionError ||
       err instanceof AssessmentBlueprintError ||
-      err instanceof AssessmentLifecycleError
+      err instanceof AssessmentLifecycleError ||
+      err instanceof HumanReviewError ||
+      err instanceof RetentionEngineError
     ) {
       res.status(err.statusCode).json({
         error: err.message,

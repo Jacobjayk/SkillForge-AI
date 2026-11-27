@@ -27,6 +27,9 @@ function isValidId(id: string): boolean {
  */
 function evaluateRule(req: EvalRequest): 'ALLOW' | 'PERMISSION_DENIED' {
   const parts = req.path.replace(/^\/+/, '').split('/');
+  if (parts.length === 2 && (parts[0] === 'humanReviews' || parts[0] === 'humanReviewAuditEvents')) {
+    return 'PERMISSION_DENIED';
+  }
   if (parts.length !== 4 || parts[0] !== 'users') {
     return 'PERMISSION_DENIED';
   }
@@ -413,6 +416,66 @@ test('Dirty Dozen adversarial payloads and Phase 4.0B cross-tenant isolation rul
         auth: { uid: 'userA', token: { email_verified: true } },
         path: '/users/userA/adaptiveAssessmentSessions/asess-1',
         op: 'get',
+      },
+    ],
+    [
+      '25. Direct client read on humanReviews denied (server-only reviewer authorization)',
+      {
+        auth: { uid: 'userA', token: { email_verified: true } },
+        path: '/humanReviews/hrev-1',
+        op: 'get',
+      },
+    ],
+    [
+      '26. Direct client list on humanReviews denied',
+      {
+        auth: { uid: 'userB', token: { email_verified: true } },
+        path: '/humanReviews/hrev-1',
+        op: 'list',
+        existing: { learnerUserId: 'userA' },
+      },
+    ],
+    [
+      '27. Direct client write/update to humanReviews denied (anti-tamper)',
+      {
+        auth: { uid: 'userB', token: { email_verified: true } },
+        path: '/humanReviews/hrev-1',
+        op: 'update',
+        incoming: { status: 'resolved', decision: 'accept_evaluation' },
+      },
+    ],
+    [
+      '28. Direct client read on humanReviewAuditEvents denied (server-only audit trail)',
+      {
+        auth: { uid: 'userA', token: { email_verified: true } },
+        path: '/humanReviewAuditEvents/hrev-evt-1',
+        op: 'get',
+      },
+    ],
+    [
+      '29. Direct client create on humanReviewAuditEvents denied',
+      {
+        auth: { uid: 'userB', token: { email_verified: true } },
+        path: '/humanReviewAuditEvents/hrev-evt-1',
+        op: 'create',
+        incoming: { reviewId: 'hrev-1', eventType: 'decision_recorded' },
+      },
+    ],
+    [
+      '30. Direct client read on retentionSessions denied (protects unsubmitted answer keys)',
+      {
+        auth: { uid: 'userA', token: { email_verified: true } },
+        path: '/users/userA/retentionSessions/retsess-1',
+        op: 'get',
+      },
+    ],
+    [
+      '31. Direct client write on retentionSessions denied (anti-tamper)',
+      {
+        auth: { uid: 'userA', token: { email_verified: true } },
+        path: '/users/userA/retentionSessions/retsess-1',
+        op: 'create',
+        incoming: { userId: 'userA', status: 'completed' },
       },
     ],
   ];

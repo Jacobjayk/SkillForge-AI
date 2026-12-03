@@ -4,7 +4,13 @@ dist/
 coverage/
 .DS_Store
 *.log
+*.tmp
+*.tsbuildinfo
 .env*
 !.env.example
 .skillforge-data/
-
+.playwright-cli/
+playwright-report/
+test-results/
+Python/
+.keyring

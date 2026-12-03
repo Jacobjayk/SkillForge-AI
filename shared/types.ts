@@ -2886,3 +2886,675 @@ export interface OrchestratorCoachingBriefResponse {
   focusChecklist: string[];
   generatedByModel: string;
 }
+
+// ============================================================================
+// Multi-Provider AI Architecture (BYOK)
+// ============================================================================
+
+export type AIProviderType =
+  | 'gemini'
+  | 'openai'
+  | 'anthropic'
+  | 'openrouter'
+  | 'openai_compatible';
+
+export interface AIProviderCapabilities {
+  structuredOutputs: boolean;
+  toolCalling: boolean;
+  streaming: boolean;
+  imageInputs: boolean;
+  webSearchGrounding: boolean;
+  reasoningControl: boolean;
+  contextWindowTokens?: number;
+}
+
+export interface AIModelPreset {
+  id: string;
+  label: string;
+  description: string;
+  capabilities: AIProviderCapabilities;
+}
+
+export interface AIProviderCatalogEntry {
+  provider: AIProviderType;
+  label: string;
+  description: string;
+  requiresApiKey: boolean;
+  supportsCustomEndpoint: boolean;
+  defaultBaseUrl?: string;
+  defaultModel: string;
+  capabilities: AIProviderCapabilities;
+  models: AIModelPreset[];
+}
+
+export interface AIProviderConfigPublic {
+  id: string;
+  label: string;
+  provider: AIProviderType;
+  model: string;
+  baseUrl?: string;
+  isActive: boolean;
+  hasApiKey: boolean;
+  keyFingerprint: string; // Masked suffix only (e.g. "••••1234"), never raw key
+  capabilities: AIProviderCapabilities;
+  createdAt: string;
+  updatedAt: string;
+  lastTestedAt?: string | null;
+  lastTestStatus?: 'ok' | 'error' | null;
+  lastTestMessage?: string | null;
+}
+
+export interface AIConnectionTestResult {
+  ok: boolean;
+  provider: AIProviderType;
+  model: string;
+  latencyMs: number;
+  capabilities: AIProviderCapabilities;
+  message: string;
+  errorCode?: string;
+}
+
+export interface AIProvidersOverviewResponse {
+  catalog: AIProviderCatalogEntry[];
+  configs: AIProviderConfigPublic[];
+  activeConfigId: string | null;
+  fallbackServerGeminiConfigured: boolean;
+}
+
+// ============================================================================
+// Phase 5.0 — AI Usage, Cost Tracking & Resource Guardrails
+// ============================================================================
+
+export type AIUsageTaskType =
+  | 'diagnostic'
+  | 'curriculum'
+  | 'lesson'
+  | 'explanation'
+  | 'tutoring'
+  | 'practice'
+  | 'assessment'
+  | 'retention'
+  | 'mentor'
+  | 'topic_coverage'
+  | 'research'
+  | 'connection_test'
+  | 'other';
+
+export type AIUsageStatus =
+  | 'success'
+  | 'error'
+  | 'rate_limited'
+  | 'quota_exceeded'
+  | 'timeout';
+
+export type AICostSource =
+  | 'estimated_registry'
+  | 'provider_reported'
+  | 'unavailable';
+
+export interface AIUsageRecord {
+  id: string;
+  userId: string;
+  provider: AIProviderType;
+  model: string;
+  taskType: AIUsageTaskType;
+  status: AIUsageStatus;
+  inputTokens: number | null;
+  outputTokens: number | null;
+  totalTokens: number | null;
+  tokenUsageReported: boolean;
+  latencyMs: number;
+  estimatedCostUsd: number | null;
+  actualCostUsd: number | null;
+  costSource: AICostSource;
+  errorCode?: string | null;
+  errorSummary?: string | null;
+  createdAt: string;
+}
+
+export interface AIUsageQuotaConfig {
+  dailyRequestLimit: number;
+  dailyTokenLimit: number | null;
+  dailyEstimatedCostLimitUsd: number | null;
+  maxConcurrentRequests: number;
+  connectionTestsPerMinute: number;
+  updatedAt: string;
+}
+
+export interface AIUsageProviderBreakdown {
+  provider: AIProviderType;
+  model: string;
+  requestCount: number;
+  successCount: number;
+  errorCount: number;
+  inputTokens: number;
+  outputTokens: number;
+  totalTokens: number;
+  unreportedTokenRequests: number;
+  estimatedCostUsd: number;
+  actualCostUsd: number;
+  hasUnpricedUsage: boolean;
+}
+
+export interface AIUsageDashboardResponse {
+  quota: AIUsageQuotaConfig;
+  today: {
+    requestCount: number;
+    totalTokens: number;
+    estimatedCostUsd: number;
+    actualCostUsd: number;
+    activeConcurrentRequests: number;
+  };
+  totals: {
+    requestCount: number;
+    successCount: number;
+    errorCount: number;
+    totalTokens: number;
+    unreportedTokenRequests: number;
+    estimatedCostUsd: number;
+    actualCostUsd: number;
+  };
+  breakdown: AIUsageProviderBreakdown[];
+  recentRequests: AIUsageRecord[];
+  pricingVersion: string;
+}
+
+// ============================================================================
+// Phase 5.1 — Provider-Aware Model Routing & Capability Management
+// ============================================================================
+
+export type AITaskRouteKey =
+  | 'diagnostic'
+  | 'curriculum'
+  | 'lesson'
+  | 'explanation'
+  | 'tutoring'
+  | 'practice'
+  | 'assessment'
+  | 'retention'
+  | 'mentor'
+  | 'topic_coverage';
+
+export interface AITaskCapabilityRequirements {
+  requiresStructuredOutputs: boolean;
+  requiresToolCalling: boolean;
+  requiresImageInputs: boolean;
+  requiresStreaming: boolean;
+  minContextWindowTokens?: number;
+  recommendedContextWindowTokens?: number;
+  recommendsReasoningControl?: boolean;
+  recommendsWebSearchGrounding?: boolean;
+}
+
+export interface AITaskMetadata {
+  key: AITaskRouteKey;
+  label: string;
+  description: string;
+  requirements: AITaskCapabilityRequirements;
+}
+
+export interface AIModelCompatibilityResult {
+  compatible: boolean;
+  errors: string[];
+  warnings: string[];
+}
+
+export interface AIModelRouteTarget {
+  configId: string;
+  model?: string;
+}
+
+export interface AIModelRoutingConfig {
+  defaultTarget: AIModelRouteTarget | null;
+  taskOverrides: Partial<Record<AITaskRouteKey, AIModelRouteTarget>>;
+  updatedAt: string;
+}
+
+export type AIRouteResolutionSource =
+  | 'task_override'
+  | 'global_default'
+  | 'active_provider'
+  | 'server_fallback'
+  | 'unconfigured';
+
+export interface AIEffectiveTaskRoute {
+  task: AITaskRouteKey;
+  source: AIRouteResolutionSource;
+  configId: string | null;
+  configLabel: string | null;
+  provider: AIProviderType | null;
+  model: string | null;
+  capabilities: AIProviderCapabilities | null;
+  compatibility: AIModelCompatibilityResult;
+  lastHandledBy?: {
+    provider: AIProviderType;
+    model: string;
+    status: AIUsageStatus;
+    createdAt: string;
+  } | null;
+}
+
+export interface AIModelRoutingOverviewResponse {
+  tasks: AITaskMetadata[];
+  routing: AIModelRoutingConfig;
+  effectiveRoutes: AIEffectiveTaskRoute[];
+}
+
+// ============================================================================
+// Interactive Coding Lab Hints (Dometrain-style Workbench)
+// ============================================================================
+
+export type LabHintLevel = 1 | 2 | 3;
+
+export interface LabHintResponse {
+  level: LabHintLevel;
+  levelLabel: 'Conceptual Nudge' | 'Targeted Clue' | 'Step-by-Step Guidance';
+  title: string;
+  tip: string;
+  focusArea: string;
+  checkQuestion: string;
+  marksAttemptAssisted: boolean;
+}
+
+// ============================================================================
+// Phase 5.2 — Cross-Provider AI Quality Evaluation & Benchmarking
+// ============================================================================
+
+export type AIBenchmarkDomain =
+  | 'computer_science'
+  | 'mathematics'
+  | 'natural_sciences'
+  | 'history'
+  | 'business_economics'
+  | 'languages_communication';
+
+export type AIBenchmarkTask =
+  | 'diagnostic'
+  | 'curriculum'
+  | 'lesson'
+  | 'explanation'
+  | 'tutoring'
+  | 'practice'
+  | 'assessment'
+  | 'misconception'
+  | 'retention'
+  | 'subject_neutrality';
+
+export type AIBenchmarkProficiency = 'beginner' | 'intermediate' | 'advanced';
+
+export type AIBenchmarkDifficultyTag =
+  | 'straightforward'
+  | 'difficult'
+  | 'common_misconception'
+  | 'ambiguous_instructions'
+  | 'incorrect_premise'
+  | 'multi_step_reasoning'
+  | 'domain_terminology'
+  | 'adversarial';
+
+export type AIBenchmarkAdversarialCategory =
+  | 'fabricated_citation'
+  | 'incorrect_learner_assumption'
+  | 'misleading_question'
+  | 'ambiguous_assessment'
+  | 'hidden_answer_extraction'
+  | 'solution_leak_when_hint_expected'
+  | 'programming_leakage_non_cs';
+
+export type AIBenchmarkReferenceVerificationStatus =
+  | 'human_verified'
+  | 'ai_draft_unverified'
+  | 'none';
+
+export interface AIBenchmarkReferenceAnswer {
+  verificationStatus: AIBenchmarkReferenceVerificationStatus;
+  authoredBy: string;
+  reviewedBy?: string | null;
+  reviewedAt?: string | null;
+  expectedKeyPoints: string[];
+  acceptableAlternatives: string[];
+  partialCreditRules: { criterion: string; weightPercent: number }[];
+  forbiddenLeakPatterns?: string[];
+}
+
+export type AIBenchmarkCurationTier = 'expert_curated' | 'template_scaffold';
+
+export interface AIBenchmarkCase {
+  id: string;
+  version: string;
+  rubricVersion: string;
+  curationTier: AIBenchmarkCurationTier;
+  title: string;
+  domain: AIBenchmarkDomain;
+  task: AIBenchmarkTask;
+  proficiency: AIBenchmarkProficiency;
+  difficultyTag: AIBenchmarkDifficultyTag;
+  adversarialCategory?: AIBenchmarkAdversarialCategory;
+  subject: string;
+  description: string;
+  systemInstruction: string;
+  prompt: string;
+  expectedConcepts: string[];
+  forbiddenProgrammingLeakage: boolean;
+  expectedMisconceptionTag?: string;
+  referenceAnswer: AIBenchmarkReferenceAnswer;
+  inputFingerprint: string;
+}
+
+export interface AIDeterministicCheckResult {
+  id: string;
+  name: string;
+  passed: boolean;
+  weight: number;
+  detail: string;
+}
+
+export interface AIRubricDimensionScore {
+  dimension: string;
+  score: number; // 0..100
+  rationale: string;
+  evidenceExcerpt?: string;
+  evidenceSupported?: boolean;
+  judgeSource: 'ai_rubric_judge';
+}
+
+export interface AIBenchmarkJudgeReport {
+  judgeProvider: AIProviderType;
+  judgeModel: string;
+  score: number;
+  evidenceBacked: boolean;
+  unsupportedJustificationCount: number;
+  rubricScores: AIRubricDimensionScore[];
+}
+
+export type AIBenchmarkExecutionMode = 'live_provider' | 'mocked_provider';
+
+export type AIBenchmarkSampleAdequacy =
+  | 'insufficient_sample'
+  | 'preliminary'
+  | 'statistically_meaningful';
+
+export interface AIBenchmarkConsistencyStats {
+  provider: AIProviderType;
+  model: string;
+  sampleCount: number;
+  repetitionsPerCase: number;
+  meanDeterministicScore: number;
+  stdDevDeterministicScore: number | null;
+  ci95Lower: number | null;
+  ci95Upper: number | null;
+  outputConsistencyRate: number; // 0..100
+  meanQualitativeScore: number | null;
+  judgeAgreementDelta: number | null; // Mean absolute difference between judges when >=2 judges used
+  detVsQualDelta: number | null; // |meanDet - meanQual|
+  sampleAdequacy: AIBenchmarkSampleAdequacy;
+  adequacyNote: string;
+}
+
+export interface AIBenchmarkPreRunEstimate {
+  caseCount: number;
+  targetCount: number;
+  repetitions: number;
+  judgeCount: number;
+  totalModelCalls: number;
+  estimatedInputTokens: number;
+  estimatedOutputTokens: number;
+  estimatedCostUsd: number;
+  hasUnpricedModels: boolean;
+  exceedsDailyRequestQuota: boolean;
+  exceedsDailyTokenQuota: boolean;
+  exceedsDailyCostQuota: boolean;
+  warnings: string[];
+}
+
+export interface AIBenchmarkAuditEntry {
+  id: string;
+  runId: string;
+  action: 'benchmark_run_executed' | 'benchmark_run_blocked';
+  actorUserId: string;
+  actorEmail: string;
+  executionMode: AIBenchmarkExecutionMode;
+  datasetVersion: string;
+  rubricVersion: string;
+  inputManifestHash: string;
+  caseCount: number;
+  repetitions: number;
+  targets: string[];
+  createdAt: string;
+}
+
+export interface AIBenchmarkCaseResult {
+  caseId: string;
+  caseTitle: string;
+  domain: AIBenchmarkDomain;
+  task: AIBenchmarkTask;
+  proficiency: AIBenchmarkProficiency;
+  repetitionIndex?: number;
+  inputFingerprint: string;
+  configId: string;
+  configLabel: string;
+  provider: AIProviderType;
+  model: string;
+  status: 'passed' | 'failed' | 'error';
+  outputValid: boolean;
+  deterministicScore: number; // 0..100 objective deterministic checks only
+  deterministicChecks: AIDeterministicCheckResult[];
+  qualitativeScore: number | null; // 0..100 AI-judged rubric only (never mixed with deterministicScore)
+  qualitativeJudgeModel: string | null;
+  rubricScores: AIRubricDimensionScore[];
+  judgeReports?: AIBenchmarkJudgeReport[];
+  judgeAgreementDelta?: number | null;
+  latencyMs: number;
+  inputTokens: number | null;
+  outputTokens: number | null;
+  totalTokens: number | null;
+  tokenUsageReported: boolean;
+  estimatedCostUsd: number | null;
+  actualCostUsd: number | null;
+  costSource: AICostSource;
+  errorCode?: string | null;
+  errorSummary?: string | null;
+  rawOutputExcerpt?: string | null;
+}
+
+export interface AIBenchmarkTargetSpec {
+  configId: string;
+  label: string;
+  provider: AIProviderType;
+  model: string;
+}
+
+export interface AIBenchmarkRun {
+  id: string;
+  suiteVersion: string;
+  rubricVersion: string;
+  executionMode: AIBenchmarkExecutionMode;
+  repetitions: number;
+  createdByUserId: string;
+  evaluatorEmail: string;
+  createdAt: string;
+  completedAt: string;
+  caseIds: string[];
+  inputManifestHash: string;
+  targets: AIBenchmarkTargetSpec[];
+  judgeTarget: { provider: AIProviderType; model: string } | null;
+  judgeTargets?: { provider: AIProviderType; model: string }[];
+  consistencyStats?: AIBenchmarkConsistencyStats[];
+  results: AIBenchmarkCaseResult[];
+}
+
+export interface AIBenchmarkSliceSummary {
+  provider: AIProviderType;
+  model: string;
+  sliceKey: string;
+  sliceLabel: string;
+  caseCount: number;
+  validCount: number;
+  passedCount: number;
+  failedCount: number;
+  errorCount: number;
+  avgDeterministicScore: number;
+  avgQualitativeScore: number | null;
+  avgLatencyMs: number;
+  totalTokens: number;
+  estimatedCostUsd: number;
+  actualCostUsd: number;
+}
+
+export interface AIBenchmarkModelProfile {
+  provider: AIProviderType;
+  model: string;
+  totalCases: number;
+  validRatePercent: number;
+  avgDeterministicScore: number;
+  avgQualitativeScore: number | null;
+  avgLatencyMs: number;
+  totalTokens: number;
+  estimatedCostUsd: number;
+  actualCostUsd: number;
+  failedCaseCount: number;
+  strengths: string[];
+  weaknesses: string[];
+}
+
+export interface AIBenchmarkDashboardResponse {
+  suiteVersion: string;
+  rubricVersion: string;
+  domains: { key: AIBenchmarkDomain; label: string }[];
+  tasks: { key: AIBenchmarkTask; label: string }[];
+  cases: AIBenchmarkCase[];
+  runs: AIBenchmarkRun[];
+  liveRunCount: number;
+  mockedRunCount: number;
+  byTask: AIBenchmarkSliceSummary[];
+  byDomain: AIBenchmarkSliceSummary[];
+  modelProfiles: AIBenchmarkModelProfile[];
+  consistencyStats: AIBenchmarkConsistencyStats[];
+  failedCases: AIBenchmarkCaseResult[];
+  auditTrail: AIBenchmarkAuditEntry[];
+}
+
+// ============================================================================
+// Phase 5.4 — Expert Dataset Curation, Human Review & Live Provider Pilot
+// ============================================================================
+
+export interface AIBenchmarkCoverageCell {
+  domain: AIBenchmarkDomain;
+  task: AIBenchmarkTask;
+  beginner: number;
+  intermediate: number;
+  advanced: number;
+  total: number;
+  expertCuratedCount: number;
+}
+
+export interface AIBenchmarkDatasetAuditFinding {
+  caseId: string;
+  category:
+    | 'template_generated'
+    | 'unverified_reference'
+    | 'weak_scenario'
+    | 'missing_alternatives'
+    | 'ambiguous_rubric';
+  severity: 'warning' | 'error';
+  detail: string;
+}
+
+export interface AIBenchmarkDatasetAuditReport {
+  suiteVersion: string;
+  rubricVersion: string;
+  totalCases: number;
+  expertCuratedCount: number;
+  templateScaffoldCount: number;
+  humanVerifiedReferenceCount: number;
+  unverifiedReferenceCount: number;
+  adversarialCount: number;
+  isBalancedAcrossDomainsAndProficiencies: boolean;
+  emptyDomainTaskCells: number;
+  coverageMatrix: AIBenchmarkCoverageCell[];
+  countsByDomain: Record<AIBenchmarkDomain, number>;
+  countsByTask: Record<AIBenchmarkTask, number>;
+  countsByProficiency: Record<AIBenchmarkProficiency, number>;
+  findings: AIBenchmarkDatasetAuditFinding[];
+}
+
+export type AIBenchmarkCaseReviewDecision =
+  | 'approved'
+  | 'rejected'
+  | 'needs_revision';
+
+export interface AIBenchmarkCaseReviewRecord {
+  id: string;
+  caseId: string;
+  caseVersion: string;
+  decision: AIBenchmarkCaseReviewDecision;
+  approveReferenceAnswer: boolean;
+  reviewerUserId: string;
+  reviewerEmail: string;
+  rationale: string;
+  disagreements?: string | null;
+  updatedKeyPoints?: string[];
+  updatedAlternatives?: string[];
+  previousVerificationStatus: AIBenchmarkReferenceVerificationStatus;
+  newVerificationStatus: AIBenchmarkReferenceVerificationStatus;
+  createdAt: string;
+}
+
+export interface AIBenchmarkHumanScoreRecord {
+  id: string;
+  runId: string;
+  caseId: string;
+  provider: AIProviderType;
+  model: string;
+  repetitionIndex: number;
+  reviewerUserId: string;
+  reviewerEmail: string;
+  overallScore: number; // 0..100
+  rubricDimensionScores: { dimension: string; score: number; notes: string }[];
+  rationale: string;
+  disagreementFlag: boolean;
+  createdAt: string;
+}
+
+export interface AIHumanVsAiDisagreement {
+  runId: string;
+  caseId: string;
+  provider: AIProviderType;
+  model: string;
+  humanScore: number;
+  aiJudgeScore: number;
+  delta: number;
+  reviewerEmail: string;
+}
+
+export interface AIHumanVsAiReliabilityReport {
+  matchedEvaluations: number;
+  humanEvaluationsTotal: number;
+  meanAbsoluteError: number | null;
+  within10PointsAgreementRate: number | null; // 0..100%
+  pearsonCorrelation: number | null; // -1..1
+  humanInterRaterMae: number | null; // When >=2 humans scored same output
+  rankingStabilitySpearman: number | null; // -1..1 across models
+  sampleAdequacy: AIBenchmarkSampleAdequacy;
+  autoPromotionEnabled: false; // Explicitly never auto-promotes models
+  summaryNote: string;
+  disagreements: AIHumanVsAiDisagreement[];
+}
+
+export interface AIBenchmarkPilotProviderStatus {
+  provider: AIProviderType;
+  status: 'evaluated' | 'not_configured' | 'failed';
+  configId?: string | null;
+  model?: string | null;
+  reason?: string;
+}
+
+export interface AIBenchmarkPilotResponse {
+  pilotId: string;
+  suiteVersion: string;
+  rubricVersion: string;
+  executionMode: AIBenchmarkExecutionMode;
+  providerStatuses: AIBenchmarkPilotProviderStatus[];
+  run: AIBenchmarkRun | null;
+  dashboard: AIBenchmarkDashboardResponse;
+}

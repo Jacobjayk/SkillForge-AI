@@ -181,7 +181,9 @@ export function gradeDeterministicQuestion(
 /**
  * Legacy-compatible single-step status helper.
  * Lesson completion alone only reaches `introduced` — never `mastered`.
- * Objective-only assessments cap at `demonstrated_independently`.
+ * Single-step helpers never declare `mastered`: Phase 4.0 `projectKnowledgeNode`
+ * is the sole authority for mastery (requiring >= 18h spaced independent sessions,
+ * established transfer, high confidence, and zero active misconceptions).
  */
 export function computeNextCompetencyStatus(
   currentStatus: CompetencyStatus,
@@ -208,17 +210,12 @@ export function computeNextCompetencyStatus(
       candidate = 'practising';
     } else if (evidence.assisted) {
       candidate = 'demonstrated_with_assistance';
-    } else if (
-      evidence.score >= 90 &&
-      evidence.evidenceScope !== 'objective_only'
-    ) {
-      candidate = 'mastered';
     } else {
       candidate = 'demonstrated_independently';
     }
   } else if (evidence.sourceType === 'project') {
     if (evidence.passed && !evidence.assisted) {
-      candidate = 'mastered';
+      candidate = 'demonstrated_independently';
     } else if (evidence.passed) {
       candidate = 'demonstrated_with_assistance';
     } else {
@@ -409,20 +406,12 @@ export function evaluateCompetencyTransition(
             ? 'demonstrated_independently'
             : previousStatus;
         decisionReason = `Objective-only retention review passed (${clampedScore}%): capped at ${COMPETENCY_LABELS[newStatus]} (applied/open-ended retention required for Repeated/Mastery promotion).`;
-      } else if (
-        indepCount >= 2 &&
-        clampedScore >= 85 &&
-        nextScores.practical_implementation >= 70 &&
-        nextScores.conceptual_understanding >= 75
-      ) {
-        newStatus = 'mastered';
-        decisionReason = `Verified independent retention (${clampedScore}%) across ${indepCount} independent demonstrations with practical & conceptual alignment -> Mastered.`;
       } else if (indepCount >= 2 && clampedScore >= 75) {
         newStatus =
           STATUS_RANK.demonstrated_repeatedly > STATUS_RANK[previousStatus]
             ? 'demonstrated_repeatedly'
             : previousStatus;
-        decisionReason = `Independent retention verified (${clampedScore}%, demonstration #${indepCount}) -> ${COMPETENCY_LABELS[newStatus]}.`;
+        decisionReason = `Independent retention verified (${clampedScore}%, demonstration #${indepCount}) -> ${COMPETENCY_LABELS[newStatus]} (mastery gated by Phase 4.0 spacing, transfer, and zero active misconceptions).`;
       } else {
         newStatus =
           STATUS_RANK.demonstrated_independently > STATUS_RANK[previousStatus]
@@ -463,18 +452,12 @@ export function evaluateCompetencyTransition(
             ? 'demonstrated_independently'
             : previousStatus;
         decisionReason = `Objective-only assessment passed (${clampedScore}%): capped at ${COMPETENCY_LABELS[newStatus]} (practical/open-ended verification required for Mastery).`;
-      } else if (
-        clampedScore >= 90 &&
-        (indepCount >= 2 || evidence.sourceType === 'project')
-      ) {
-        newStatus = 'mastered';
-        decisionReason = `High-scoring independent ${evidence.sourceType} (${clampedScore}%, ${indepCount} independent demonstrations) -> Mastered.`;
       } else if (indepCount >= 2 && clampedScore >= 75) {
         newStatus =
           STATUS_RANK.demonstrated_repeatedly > STATUS_RANK[previousStatus]
             ? 'demonstrated_repeatedly'
             : previousStatus;
-        decisionReason = `Repeated independent ${evidence.sourceType} verification (${clampedScore}%, #${indepCount}) -> ${COMPETENCY_LABELS[newStatus]}.`;
+        decisionReason = `Repeated independent ${evidence.sourceType} verification (${clampedScore}%, #${indepCount}) -> ${COMPETENCY_LABELS[newStatus]} (mastery gated by Phase 4.0 spacing, transfer, and zero active misconceptions).`;
       } else {
         newStatus =
           STATUS_RANK.demonstrated_independently > STATUS_RANK[previousStatus]
@@ -842,6 +825,20 @@ export function deriveLegacyCompetencyStatus(params: {
   }
 
   return 'demonstrated_independently';
+}
+
+export function resolveAuthoritativeCompetencyStatus(
+  comp: Pick<Competency, 'id' | 'status'>,
+  knowledgeNodes?: readonly Pick<
+    KnowledgeNode,
+    'competencyId' | 'proficiency' | 'legacyStatusProjection'
+  >[]
+): CompetencyStatus {
+  const node = knowledgeNodes?.find((n) => n.competencyId === comp.id);
+  if (!node) {
+    return comp.status;
+  }
+  return node.legacyStatusProjection;
 }
 
 export function mapCompetencyToInitialKnowledgeNode(

@@ -219,5 +219,18 @@ service cloud.firestore {
       allow get, list: if false;
       allow create, update, delete: if false;
     }
+
+    // Server-managed AI Usage Records (owner-isolated read; Admin SDK writes only)
+    match /users/{userId}/aiUsageRecords/{recordId} {
+      allow get: if isSignedIn() &&
+        isValidId(userId) &&
+        isValidId(recordId) &&
+        request.auth.uid == userId;
+
+      allow list: if isSignedIn() &&
+        existing().userId == request.auth.uid;
+
+      allow create, update, delete: if false;
+    }
   }
 }

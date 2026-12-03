@@ -1,4 +1,5 @@
 import { ThinkingLevel, Type } from '@google/genai';
+import { z } from 'zod';
 import type {
   Assessment,
   Competency,
@@ -6,8 +7,14 @@ import type {
   LearningPath,
   TopicCoverageReport,
 } from '../../../shared/types';
-import { getGeminiClient, safeJsonParse, withGeminiRetry } from '../client';
+import { getGeminiClient, withGeminiRetry } from '../client';
 import { getModelForRole } from '../modelConfig';
+import { executeWithZodValidation, type GeminiClientLike } from '../validation';
+
+const ExpectedTopicsSchema = z.object({
+  essentialTopics: z.array(z.string().trim().min(1).max(160)).min(1).max(20),
+  enrichmentTopics: z.array(z.string().trim().min(1).max(160)).max(12),
+});
 
 export interface DomainCoverageDescriptor {
   matchPatterns: string[];
@@ -413,6 +420,7 @@ export async function synthesizeExpectedTopics(params: {
   subject: string;
   rawGoalPrompt: string;
   diagnosticProfile: DiagnosticTurnResponse['collectedProfile'];
+  client?: GeminiClientLike;
 }): Promise<{
   essentialTopics: string[];
   enrichmentTopics: string[];
@@ -425,7 +433,7 @@ export async function synthesizeExpectedTopics(params: {
   // Use known domain baseline if matched, and augment/verify with Gemini when available;
   // for novel subjects, Gemini synthesizes the complete essential vs enrichment split.
   try {
-    const ai = getGeminiClient();
+    const ai = params.client ?? getGeminiClient();
     const model = getModelForRole('research');
 
     const prompt = `Determine the expected technical topic checklist for a complete curriculum on:
@@ -438,35 +446,35 @@ export async function synthesizeExpectedTopics(params: {
 
 Return 8-12 ESSENTIAL topics (non-negotiable core concepts required for real practical competence) and 3-5 ENRICHMENT topics (optional deep-dives).`;
 
-    const response = await withGeminiRetry(
-      'SynthesizeExpectedTopics',
-      () =>
-        ai.models.generateContent({
-          model,
-          contents: prompt,
-          config: {
-            systemInstruction:
-              'You are a Principal Curriculum Architect. Identify essential vs enrichment topics concisely (2-5 words each).',
-            thinkingConfig: { thinkingLevel: ThinkingLevel.LOW },
-            responseMimeType: 'application/json',
-            responseSchema: {
-              type: Type.OBJECT,
-              properties: {
-                essentialTopics: { type: Type.ARRAY, items: { type: Type.STRING } },
-                enrichmentTopics: { type: Type.ARRAY, items: { type: Type.STRING } },
+    const parsed = await executeWithZodValidation({
+      operationName: 'SynthesizeExpectedTopics',
+      schema: ExpectedTopicsSchema,
+      generate: (correctionHint) =>
+        withGeminiRetry(
+          'SynthesizeExpectedTopics',
+          () =>
+            ai.models.generateContent({
+              model,
+              contents: `${correctionHint ? `CORRECTION REQUIRED: ${correctionHint}\n\n` : ''}${prompt}`,
+              config: {
+                systemInstruction:
+                  'You are a Principal Curriculum Architect. Identify essential vs enrichment topics concisely (2-5 words each).',
+                thinkingConfig: { thinkingLevel: ThinkingLevel.LOW },
+                responseMimeType: 'application/json',
+                responseSchema: {
+                  type: Type.OBJECT,
+                  properties: {
+                    essentialTopics: { type: Type.ARRAY, items: { type: Type.STRING } },
+                    enrichmentTopics: { type: Type.ARRAY, items: { type: Type.STRING } },
+                  },
+                  required: ['essentialTopics', 'enrichmentTopics'],
+                },
               },
-              required: ['essentialTopics', 'enrichmentTopics'],
-            },
-          },
-        }),
-      2,
-      30_000
-    );
-
-    const parsed = safeJsonParse<{
-      essentialTopics: string[];
-      enrichmentTopics: string[];
-    }>(response.text, 'synthesizeExpectedTopics');
+            }),
+          2,
+          30_000
+        ),
+    });
 
     const synthEssential = (parsed.essentialTopics ?? [])
       .map((s) => s.trim())

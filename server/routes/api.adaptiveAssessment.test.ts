@@ -13,6 +13,7 @@ import type {
 } from '../../shared/types';
 import type { PracticeGeminiClientLike } from '../ai/services/adaptivePracticeService';
 import { createApiRouter } from './api';
+import { createIsolatedTestDataDir } from './testDataDir';
 
 const SECRET_ANSWER_MARKER = 'SECRET_ASSESSMENT_ANSWER_KEY_44102';
 const SECRET_SANDBOX_MARKER = 'SECRET_SANDBOX_ASSERTION_44981';
@@ -253,6 +254,7 @@ async function startAssessmentTestServer(aiClient: PracticeGeminiClientLike) {
   const bobUid = `assess-bob-${runTag}`;
   const prevFallback = process.env.USE_LOCAL_UID_FALLBACK;
   process.env.USE_LOCAL_UID_FALLBACK = 'true';
+  const isolatedData = createIsolatedTestDataDir('skillforge-assess-test');
 
   const app = express();
   app.use(express.json());
@@ -319,16 +321,12 @@ async function startAssessmentTestServer(aiClient: PracticeGeminiClientLike) {
     aliceUid,
     bobUid,
     userDataFile: (uid: string) =>
-      path.resolve(process.cwd(), '.skillforge-data', 'users', `${uid}.json`),
+      path.join(isolatedData.dataDir, 'users', `${uid}.json`),
     close: async () => {
       if (prevFallback === undefined) delete process.env.USE_LOCAL_UID_FALLBACK;
       else process.env.USE_LOCAL_UID_FALLBACK = prevFallback;
       await new Promise<void>((res) => server.close(() => res()));
-      const usersDir = path.resolve(process.cwd(), '.skillforge-data', 'users');
-      for (const uid of [aliceUid, bobUid]) {
-        const f = path.join(usersDir, `${uid}.json`);
-        if (fs.existsSync(f)) fs.rmSync(f, { force: true });
-      }
+      isolatedData.cleanup();
     },
   };
 }

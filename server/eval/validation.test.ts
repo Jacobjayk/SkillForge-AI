@@ -439,7 +439,7 @@ test('assessment evaluation handles incorrect, incomplete/blank, and misleading/
   });
   assert.equal(afterObjectiveOnly, 'demonstrated_independently');
 
-  // 6. Mixed/practical high score without assistance CAN grant `mastered`
+  // 6. Mixed/practical high score without assistance reaches demonstrated_independently (single assessment never grants mastery directly)
   const afterMixedPractical = computeNextCompetencyStatus(afterObjectiveOnly, {
     sourceType: 'assessment',
     score: 94,
@@ -447,7 +447,7 @@ test('assessment evaluation handles incorrect, incomplete/blank, and misleading/
     passed: true,
     evidenceScope: 'mixed_or_practical',
   });
-  assert.equal(afterMixedPractical, 'mastered');
+  assert.equal(afterMixedPractical, 'demonstrated_independently');
 });
 
 test('evaluateObjectiveQuality accepts multi-discipline observable objectives including Enforce, Containerize, and Systematize', () => {

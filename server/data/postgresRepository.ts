@@ -1,4 +1,4 @@
-import { and, desc, eq, inArray, or } from 'drizzle-orm';
+import { and, desc, eq, gte, inArray, or } from 'drizzle-orm';
 import type {
   ActiveMisconceptionSummary,
   AdaptiveAssessmentSession,
@@ -6,6 +6,12 @@ import type {
   AdaptiveAssessmentType,
   AIConversation,
   AIConversationMessage,
+  AICostSource,
+  AIProviderType,
+  AIUsageQuotaConfig,
+  AIUsageRecord,
+  AIUsageStatus,
+  AIUsageTaskType,
   Assessment,
   AssessmentBlueprint,
   AssessmentEvaluationReport,
@@ -80,13 +86,8 @@ import type {
   TutoringVerificationTask,
   TutoringWorkedSolution,
 } from '../../shared/types';
-import {
-  formatVectorLiteral,
-  getPgDb,
-  getPgPool,
-  schema,
-  VECTOR_DIMENSIONS,
-} from '../../src/db/index.ts';
+import { getPgDb, getPgPool, schema, VECTOR_DIMENSIONS, formatVectorLiteral } from '../../src/db/index.ts';
+import { normalizeAIUsageQuota } from '../ai/usageGuardrails';
 import {
   buildBoundedTeachingInteractionLog,
   buildPersistedKnowledgeNodeProjection,
@@ -2747,6 +2748,29 @@ export class PostgresLearningRepository implements LearningRepository {
       existingNode,
     });
 
+    if (
+      evidence.length > 0 ||
+      misRows.length > 0 ||
+      competency.status === 'mastered'
+    ) {
+      await tx
+        .update(schema.competencies)
+        .set({
+          status: projected.legacyStatusProjection,
+          confidenceScore: projected.confidenceScore,
+          retentionFailureStreak: projected.retentionFailureStreak,
+          ...(projected.lastEvaluatedAt
+            ? { lastEvaluatedAt: projected.lastEvaluatedAt }
+            : {}),
+        })
+        .where(
+          and(
+            eq(schema.competencies.id, competency.id),
+            eq(schema.competencies.userId, targetUserId)
+          )
+        );
+    }
+
     return this.upsertKnowledgeNodeInTx(tx, projected, options);
   }
 
@@ -5081,6 +5105,154 @@ export class PostgresLearningRepository implements LearningRepository {
         idempotentReplay: false,
       };
     });
+  }
+
+  async recordAIUsage(
+    record: Omit<AIUsageRecord, 'id' | 'userId' | 'createdAt'> & {
+      id?: string;
+      createdAt?: string;
+    }
+  ): Promise<AIUsageRecord> {
+    await this.ensureSeededForUser();
+    const db = this.dbClient();
+    const saved: AIUsageRecord = {
+      ...record,
+      id:
+        record.id ||
+        `ai-usage-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`,
+      userId: this.userId,
+      createdAt: record.createdAt || new Date().toISOString(),
+    };
+    await db.insert(schema.aiUsageRecords).values({
+      id: saved.id,
+      userId: saved.userId,
+      provider: saved.provider,
+      model: saved.model,
+      taskType: saved.taskType,
+      status: saved.status,
+      inputTokens: saved.inputTokens,
+      outputTokens: saved.outputTokens,
+      totalTokens: saved.totalTokens,
+      tokenUsageReported: saved.tokenUsageReported,
+      latencyMs: saved.latencyMs,
+      estimatedCostUsd: saved.estimatedCostUsd,
+      actualCostUsd: saved.actualCostUsd,
+      costSource: saved.costSource,
+      errorCode: saved.errorCode ?? null,
+      errorSummary: saved.errorSummary ?? null,
+      createdAt: saved.createdAt,
+    });
+    return saved;
+  }
+
+  async listAIUsageRecords(filter?: {
+    sinceIso?: string;
+    limit?: number;
+  }): Promise<AIUsageRecord[]> {
+    await this.ensureSeededForUser();
+    const db = this.dbClient();
+    const whereClause = filter?.sinceIso
+      ? and(
+          eq(schema.aiUsageRecords.userId, this.userId),
+          gte(schema.aiUsageRecords.createdAt, filter.sinceIso)
+        )
+      : eq(schema.aiUsageRecords.userId, this.userId);
+
+    const limit = Math.max(1, Math.min(500, Math.floor(filter?.limit ?? 200)));
+    const rows = await db
+      .select()
+      .from(schema.aiUsageRecords)
+      .where(whereClause)
+      .orderBy(desc(schema.aiUsageRecords.createdAt))
+      .limit(limit);
+
+    return rows.map((row) => ({
+      id: row.id,
+      userId: row.userId,
+      provider: row.provider as AIProviderType,
+      model: row.model,
+      taskType: row.taskType as AIUsageTaskType,
+      status: row.status as AIUsageStatus,
+      inputTokens: row.inputTokens ?? null,
+      outputTokens: row.outputTokens ?? null,
+      totalTokens: row.totalTokens ?? null,
+      tokenUsageReported: Boolean(row.tokenUsageReported),
+      latencyMs: Number(row.latencyMs ?? 0),
+      estimatedCostUsd:
+        row.estimatedCostUsd !== null && row.estimatedCostUsd !== undefined
+          ? Number(row.estimatedCostUsd)
+          : null,
+      actualCostUsd:
+        row.actualCostUsd !== null && row.actualCostUsd !== undefined
+          ? Number(row.actualCostUsd)
+          : null,
+      costSource: (row.costSource || 'unavailable') as AICostSource,
+      errorCode: row.errorCode ?? null,
+      errorSummary: row.errorSummary ?? null,
+      createdAt: row.createdAt,
+    }));
+  }
+
+  async getAIUsageQuota(): Promise<AIUsageQuotaConfig> {
+    await this.ensureSeededForUser();
+    const db = this.dbClient();
+    const rows = await db
+      .select()
+      .from(schema.aiUsageQuotas)
+      .where(eq(schema.aiUsageQuotas.userId, this.userId))
+      .limit(1);
+    const row = rows[0];
+    if (!row) {
+      return normalizeAIUsageQuota(undefined);
+    }
+    return normalizeAIUsageQuota({
+      dailyRequestLimit: row.dailyRequestLimit,
+      dailyTokenLimit: row.dailyTokenLimit ?? null,
+      dailyEstimatedCostLimitUsd:
+        row.dailyEstimatedCostLimitUsd !== null &&
+        row.dailyEstimatedCostLimitUsd !== undefined
+          ? Number(row.dailyEstimatedCostLimitUsd)
+          : null,
+      maxConcurrentRequests: row.maxConcurrentRequests,
+      connectionTestsPerMinute: row.connectionTestsPerMinute,
+      updatedAt: row.updatedAt,
+    });
+  }
+
+  async updateAIUsageQuota(
+    patch: Partial<Omit<AIUsageQuotaConfig, 'updatedAt'>>
+  ): Promise<AIUsageQuotaConfig> {
+    await this.ensureSeededForUser();
+    const current = await this.getAIUsageQuota();
+    const next = normalizeAIUsageQuota({
+      ...current,
+      ...patch,
+      updatedAt: new Date().toISOString(),
+    });
+    const db = this.dbClient();
+    await db
+      .insert(schema.aiUsageQuotas)
+      .values({
+        userId: this.userId,
+        dailyRequestLimit: next.dailyRequestLimit,
+        dailyTokenLimit: next.dailyTokenLimit,
+        dailyEstimatedCostLimitUsd: next.dailyEstimatedCostLimitUsd,
+        maxConcurrentRequests: next.maxConcurrentRequests,
+        connectionTestsPerMinute: next.connectionTestsPerMinute,
+        updatedAt: next.updatedAt,
+      })
+      .onConflictDoUpdate({
+        target: schema.aiUsageQuotas.userId,
+        set: {
+          dailyRequestLimit: next.dailyRequestLimit,
+          dailyTokenLimit: next.dailyTokenLimit,
+          dailyEstimatedCostLimitUsd: next.dailyEstimatedCostLimitUsd,
+          maxConcurrentRequests: next.maxConcurrentRequests,
+          connectionTestsPerMinute: next.connectionTestsPerMinute,
+          updatedAt: next.updatedAt,
+        },
+      });
+    return next;
   }
 
   async resetToSeed(): Promise<WorkspaceSnapshot> {

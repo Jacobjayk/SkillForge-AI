@@ -4,6 +4,29 @@ import type {
   AdaptiveAssessmentStatus,
   AdaptiveAssessmentType,
   AIConversation,
+  AIConnectionTestResult,
+  AIProviderConfigPublic,
+  AIProvidersOverviewResponse,
+  AIProviderType,
+  AIModelCompatibilityResult,
+  AIModelRoutingOverviewResponse,
+  AIModelRouteTarget,
+  AIBenchmarkCase,
+  AIBenchmarkCaseReviewDecision,
+  AIBenchmarkCaseReviewRecord,
+  AIBenchmarkDashboardResponse,
+  AIBenchmarkDatasetAuditReport,
+  AIBenchmarkDomain,
+  AIBenchmarkExecutionMode,
+  AIBenchmarkHumanScoreRecord,
+  AIBenchmarkPilotResponse,
+  AIBenchmarkPreRunEstimate,
+  AIBenchmarkRun,
+  AIBenchmarkTask,
+  AIHumanVsAiReliabilityReport,
+  AITaskRouteKey,
+  AIUsageDashboardResponse,
+  AIUsageQuotaConfig,
   AdaptiveExplanationRequest,
   AdaptiveExplanationResponse,
   Assessment,
@@ -30,6 +53,8 @@ import type {
   KnowledgeGap,
   LabExercise,
   LabFile,
+  LabHintLevel,
+  LabHintResponse,
   LabLanguage,
   LabSubmission,
   LearnerOrchestrationPlan,
@@ -965,6 +990,22 @@ export const apiClient = {
     );
   },
 
+  requestLabHint(payload: {
+    exerciseId: string;
+    language: LabLanguage;
+    files: LabFile[];
+    hintLevel: LabHintLevel;
+    previousHints?: string[];
+    failedTestNames?: string[];
+    latestErrorOutput?: string;
+    learnerQuestion?: string;
+  }): Promise<{ hint: LabHintResponse }> {
+    return request<{ hint: LabHintResponse }>('/api/labs/hint', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    });
+  },
+
   sendMentorMessage(payload: {
     conversationId?: string;
     contextType?: AIConversation['contextType'];
@@ -1022,5 +1063,253 @@ export const apiClient = {
     return request<{ plan: LearnerOrchestrationPlan }>(
       `/api/orchestrator/recommendation${query ? `?${query}` : ''}`
     );
+  },
+
+  getAIProviders(): Promise<AIProvidersOverviewResponse> {
+    return request<AIProvidersOverviewResponse>('/api/ai/providers');
+  },
+
+  createAIProvider(payload: {
+    provider: AIProviderType;
+    label: string;
+    model: string;
+    apiKey?: string;
+    baseUrl?: string;
+    isActive?: boolean;
+  }): Promise<{ config: AIProviderConfigPublic }> {
+    return request<{ config: AIProviderConfigPublic }>('/api/ai/providers', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    });
+  },
+
+  updateAIProvider(
+    configId: string,
+    payload: {
+      label?: string;
+      model?: string;
+      apiKey?: string;
+      baseUrl?: string | null;
+      isActive?: boolean;
+    }
+  ): Promise<{ config: AIProviderConfigPublic }> {
+    return request<{ config: AIProviderConfigPublic }>(
+      `/api/ai/providers/${encodeURIComponent(configId)}`,
+      {
+        method: 'PATCH',
+        body: JSON.stringify(payload),
+      }
+    );
+  },
+
+  activateAIProvider(
+    configId: string
+  ): Promise<{ config: AIProviderConfigPublic }> {
+    return request<{ config: AIProviderConfigPublic }>(
+      `/api/ai/providers/${encodeURIComponent(configId)}/activate`,
+      {
+        method: 'POST',
+      }
+    );
+  },
+
+  deleteAIProvider(configId: string): Promise<{ deleted: boolean }> {
+    return request<{ deleted: boolean }>(
+      `/api/ai/providers/${encodeURIComponent(configId)}`,
+      {
+        method: 'DELETE',
+      }
+    );
+  },
+
+  testAIProviderConnection(payload: {
+    configId?: string;
+    provider?: AIProviderType;
+    model?: string;
+    apiKey?: string;
+    baseUrl?: string;
+  }): Promise<{ result: AIConnectionTestResult }> {
+    return request<{ result: AIConnectionTestResult }>('/api/ai/providers/test', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    });
+  },
+
+  // --- Phase 5.0: AI Usage, Cost Tracking & Resource Guardrails ---
+
+  getAIUsage(): Promise<AIUsageDashboardResponse> {
+    return request<AIUsageDashboardResponse>('/api/ai/usage');
+  },
+
+  updateAIUsageQuota(
+    patch: Partial<Omit<AIUsageQuotaConfig, 'updatedAt'>>
+  ): Promise<{ quota: AIUsageQuotaConfig }> {
+    return request<{ quota: AIUsageQuotaConfig }>('/api/ai/usage/quota', {
+      method: 'PATCH',
+      body: JSON.stringify(patch),
+    });
+  },
+
+  // --- Phase 5.1: Provider-Aware Model Routing & Capability Management ---
+
+  getAIModelRouting(): Promise<AIModelRoutingOverviewResponse> {
+    return request<AIModelRoutingOverviewResponse>('/api/ai/routing');
+  },
+
+  updateAIModelRouting(payload: {
+    defaultTarget?: AIModelRouteTarget | null;
+    taskOverrides?: Partial<Record<AITaskRouteKey, AIModelRouteTarget | null>>;
+  }): Promise<AIModelRoutingOverviewResponse> {
+    return request<AIModelRoutingOverviewResponse>('/api/ai/routing', {
+      method: 'PUT',
+      body: JSON.stringify(payload),
+    });
+  },
+
+  resetAIModelTaskOverride(
+    task: AITaskRouteKey
+  ): Promise<AIModelRoutingOverviewResponse> {
+    return request<AIModelRoutingOverviewResponse>(
+      `/api/ai/routing/overrides/${encodeURIComponent(task)}`,
+      { method: 'DELETE' }
+    );
+  },
+
+  testAIModelRoute(payload: {
+    task: AITaskRouteKey;
+    configId?: string;
+    model?: string;
+  }): Promise<{
+    result: AIConnectionTestResult;
+    compatibility: AIModelCompatibilityResult;
+  }> {
+    return request('/api/ai/routing/test', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    });
+  },
+
+  // --- Phase 5.2: Cross-Provider AI Quality Evaluation & Benchmarking ---
+
+  getAIBenchmarks(
+    mode?: AIBenchmarkExecutionMode
+  ): Promise<AIBenchmarkDashboardResponse> {
+    const q = mode ? `?mode=${encodeURIComponent(mode)}` : '';
+    return request<AIBenchmarkDashboardResponse>(`/api/ai/benchmarks${q}`);
+  },
+
+  estimateAIBenchmark(payload: {
+    targets: { configId: string; model?: string }[];
+    caseIds?: string[];
+    domains?: AIBenchmarkDomain[];
+    tasks?: AIBenchmarkTask[];
+    adversarialOnly?: boolean;
+    limit?: number;
+    repetitions?: number;
+    judgeTarget?: { configId: string; model?: string } | null;
+    judgeTargets?: { configId: string; model?: string }[];
+  }): Promise<{ estimate: AIBenchmarkPreRunEstimate }> {
+    return request('/api/ai/benchmarks/estimate', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    });
+  },
+
+  runAIBenchmark(payload: {
+    targets: { configId: string; model?: string }[];
+    caseIds?: string[];
+    domains?: AIBenchmarkDomain[];
+    tasks?: AIBenchmarkTask[];
+    adversarialOnly?: boolean;
+    limit?: number;
+    repetitions?: number;
+    executionMode?: AIBenchmarkExecutionMode;
+    confirmLiveExecution?: boolean;
+    judgeTarget?: { configId: string; model?: string } | null;
+    judgeTargets?: { configId: string; model?: string }[];
+  }): Promise<{
+    run: AIBenchmarkRun;
+    dashboard: AIBenchmarkDashboardResponse;
+  }> {
+    return request('/api/ai/benchmarks/run', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    });
+  },
+
+  // --- Phase 5.4: Dataset Audit, Expert Review, Human Scoring & Live Pilot ---
+
+  getAIBenchmarkAudit(): Promise<{ audit: AIBenchmarkDatasetAuditReport }> {
+    return request('/api/ai/benchmarks/audit');
+  },
+
+  getAIBenchmarkReviews(): Promise<{
+    caseReviews: AIBenchmarkCaseReviewRecord[];
+    humanScores: AIBenchmarkHumanScoreRecord[];
+    reliability: AIHumanVsAiReliabilityReport;
+  }> {
+    return request('/api/ai/benchmarks/reviews');
+  },
+
+  reviewAIBenchmarkCase(
+    caseId: string,
+    payload: {
+      decision: AIBenchmarkCaseReviewDecision;
+      approveReferenceAnswer: boolean;
+      rationale: string;
+      disagreements?: string | null;
+      updatedKeyPoints?: string[];
+      updatedAlternatives?: string[];
+    }
+  ): Promise<{
+    review: AIBenchmarkCaseReviewRecord;
+    updatedCase: AIBenchmarkCase;
+    audit: AIBenchmarkDatasetAuditReport;
+  }> {
+    return request(`/api/ai/benchmarks/cases/${encodeURIComponent(caseId)}/review`, {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    });
+  },
+
+  submitAIBenchmarkHumanScore(
+    runId: string,
+    payload: {
+      caseId: string;
+      provider: AIProviderType;
+      model: string;
+      repetitionIndex?: number;
+      overallScore: number;
+      rubricDimensionScores?: { dimension: string; score: number; notes: string }[];
+      rationale: string;
+      disagreementFlag?: boolean;
+    }
+  ): Promise<{
+    humanScore: AIBenchmarkHumanScoreRecord;
+    reliability: AIHumanVsAiReliabilityReport;
+  }> {
+    return request(
+      `/api/ai/benchmarks/runs/${encodeURIComponent(runId)}/human-score`,
+      {
+        method: 'POST',
+        body: JSON.stringify(payload),
+      }
+    );
+  },
+
+  runAIBenchmarkPilot(payload: {
+    caseIds?: string[];
+    domains?: AIBenchmarkDomain[];
+    limit?: number;
+    repetitions?: number;
+    curatedOnly?: boolean;
+    executionMode?: AIBenchmarkExecutionMode;
+    confirmLiveExecution?: boolean;
+    judgeTarget?: { configId: string; model?: string } | null;
+  }): Promise<AIBenchmarkPilotResponse> {
+    return request('/api/ai/benchmarks/pilot', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    });
   },
 };

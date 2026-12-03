@@ -1,8 +1,8 @@
 import { ThinkingLevel, Type } from '@google/genai';
+import { z } from 'zod';
 import type {
   Assessment,
   AssessmentQuestion,
-  AssessmentQuestionType,
   AssessmentResult,
   Competency,
   KnowledgeGap,
@@ -15,32 +15,96 @@ import {
   reconcileAssessmentSubscores,
   reconcileQuestionEvaluation,
 } from '../../../src/utils/progression';
-import { getGeminiClient, safeJsonParse, withGeminiRetry } from '../client';
+import { getGeminiClient, withGeminiRetry } from '../client';
 import { getModelForRole } from '../modelConfig';
+import { executeWithZodValidation, type GeminiClientLike } from '../validation';
 
-interface RawGeneratedAssessment {
-  title: string;
-  passThresholdPercent: number;
-  questions: {
-    type: AssessmentQuestionType;
-    difficulty: 'foundational' | 'applied' | 'production';
-    prompt: string;
-    codeSnippet: string;
-    language: string;
-    options: { id: string; text: string }[];
-    correctOptionIds: string[];
-    expectedCriteria: string[];
-    rubric: string;
-    maxPoints: number;
-  }[];
-}
+const AssessmentQuestionTypeSchema = z.enum([
+  'multiple_choice',
+  'multiple_select',
+  'short_answer',
+  'conceptual_explanation',
+  'code_completion',
+  'debugging',
+  'practical_task',
+  'architecture_design',
+]);
+
+export const GeneratedModuleAssessmentSchema = z.object({
+  title: z.string().trim().min(3).max(200),
+  passThresholdPercent: z.number().finite().min(40).max(95),
+  questions: z
+    .array(
+      z.object({
+        type: AssessmentQuestionTypeSchema,
+        difficulty: z.enum(['foundational', 'applied', 'production']),
+        prompt: z.string().trim().min(8).max(3000),
+        codeSnippet: z.string().max(4000).optional().default(''),
+        language: z.string().trim().max(60).optional().default(''),
+        options: z
+          .array(
+            z.object({
+              id: z.string().trim().min(1).max(24),
+              text: z.string().trim().min(1).max(600),
+            })
+          )
+          .max(8)
+          .optional()
+          .default([]),
+        correctOptionIds: z
+          .array(z.string().trim().min(1).max(24))
+          .max(8)
+          .optional()
+          .default([]),
+        expectedCriteria: z
+          .array(z.string().trim().min(3).max(400))
+          .min(1)
+          .max(8),
+        rubric: z.string().trim().min(5).max(1500),
+        maxPoints: z.number().finite().min(5).max(100),
+      })
+    )
+    .min(1)
+    .max(8),
+});
+
+export const RubricEvaluationSchema = z.object({
+  evaluations: z
+    .array(
+      z.object({
+        questionId: z.string().trim().min(1).max(128),
+        earnedPoints: z.number().finite().min(0).max(100),
+        isCorrect: z.boolean(),
+        feedback: z.string().trim().min(3).max(2000),
+        remediationTopic: z.string().trim().max(300).optional().default(''),
+      })
+    )
+    .min(1),
+  conceptualUnderstandingScore: z.number().finite().min(0).max(100),
+  practicalImplementationScore: z.number().finite().min(0).max(100),
+  explanationClarityScore: z.number().finite().min(0).max(100),
+  remediationRecommendations: z
+    .array(z.string().trim().min(3).max(500))
+    .max(8),
+  knowledgeGapsIdentified: z
+    .array(
+      z.object({
+        topic: z.string().trim().min(2).max(200),
+        description: z.string().trim().min(5).max(800),
+        severity: z.enum(['low', 'medium', 'high']),
+        recommendedAction: z.string().trim().min(5).max(600),
+      })
+    )
+    .max(6),
+});
 
 export async function generateModuleAssessment(params: {
   learningPath: LearningPath;
   module: Module;
   competencies: Competency[];
+  client?: GeminiClientLike;
 }): Promise<Assessment> {
-  const ai = getGeminiClient();
+  const ai = params.client ?? getGeminiClient();
   const model = getModelForRole('assessment');
   const nonCodeFormat = params.module.format !== 'coding_and_debugging';
 
@@ -63,76 +127,103 @@ Total maxPoints across all 4 questions must sum to 100.`;
 - Lesson Topics: ${params.module.lessons.map((l) => l.title).join('; ')}
 - Practical Assignment: ${params.module.practicalAssignment.title} (${params.module.practicalAssignment.scenario})`;
 
-  const response = await withGeminiRetry('GenerateAssessment', () =>
-    ai.models.generateContent({
-      model,
-      contents: prompt,
-      config: {
-        systemInstruction,
-        thinkingConfig: { thinkingLevel: ThinkingLevel.MEDIUM },
-        responseMimeType: 'application/json',
-        responseSchema: {
-          type: Type.OBJECT,
-          properties: {
-            title: { type: Type.STRING },
-            passThresholdPercent: { type: Type.INTEGER },
-            questions: {
-              type: Type.ARRAY,
-              items: {
-                type: Type.OBJECT,
-                properties: {
-                  type: { type: Type.STRING },
-                  difficulty: { type: Type.STRING },
-                  prompt: { type: Type.STRING },
-                  codeSnippet: { type: Type.STRING },
-                  language: { type: Type.STRING },
-                  options: {
-                    type: Type.ARRAY,
-                    items: {
-                      type: Type.OBJECT,
-                      properties: {
-                        id: { type: Type.STRING },
-                        text: { type: Type.STRING },
+  const raw = await executeWithZodValidation({
+    operationName: 'GenerateAssessment',
+    schema: GeneratedModuleAssessmentSchema,
+    generate: (correctionHint) =>
+      withGeminiRetry('GenerateAssessment', () =>
+        ai.models.generateContent({
+          model,
+          contents: `${correctionHint ? `CORRECTION REQUIRED: ${correctionHint}\n\n` : ''}${prompt}`,
+          config: {
+            systemInstruction,
+            thinkingConfig: { thinkingLevel: ThinkingLevel.MEDIUM },
+            responseMimeType: 'application/json',
+            responseSchema: {
+              type: Type.OBJECT,
+              properties: {
+                title: { type: Type.STRING },
+                passThresholdPercent: { type: Type.INTEGER },
+                questions: {
+                  type: Type.ARRAY,
+                  items: {
+                    type: Type.OBJECT,
+                    properties: {
+                      type: { type: Type.STRING },
+                      difficulty: { type: Type.STRING },
+                      prompt: { type: Type.STRING },
+                      codeSnippet: { type: Type.STRING },
+                      language: { type: Type.STRING },
+                      options: {
+                        type: Type.ARRAY,
+                        items: {
+                          type: Type.OBJECT,
+                          properties: {
+                            id: { type: Type.STRING },
+                            text: { type: Type.STRING },
+                          },
+                          required: ['id', 'text'],
+                        },
                       },
-                      required: ['id', 'text'],
+                      correctOptionIds: {
+                        type: Type.ARRAY,
+                        items: { type: Type.STRING },
+                      },
+                      expectedCriteria: {
+                        type: Type.ARRAY,
+                        items: { type: Type.STRING },
+                      },
+                      rubric: { type: Type.STRING },
+                      maxPoints: { type: Type.INTEGER },
                     },
+                    required: [
+                      'type',
+                      'difficulty',
+                      'prompt',
+                      'codeSnippet',
+                      'language',
+                      'options',
+                      'correctOptionIds',
+                      'expectedCriteria',
+                      'rubric',
+                      'maxPoints',
+                    ],
                   },
-                  correctOptionIds: {
-                    type: Type.ARRAY,
-                    items: { type: Type.STRING },
-                  },
-                  expectedCriteria: {
-                    type: Type.ARRAY,
-                    items: { type: Type.STRING },
-                  },
-                  rubric: { type: Type.STRING },
-                  maxPoints: { type: Type.INTEGER },
                 },
-                required: [
-                  'type',
-                  'difficulty',
-                  'prompt',
-                  'codeSnippet',
-                  'language',
-                  'options',
-                  'correctOptionIds',
-                  'expectedCriteria',
-                  'rubric',
-                  'maxPoints',
-                ],
               },
+              required: ['title', 'passThresholdPercent', 'questions'],
             },
           },
-          required: ['title', 'passThresholdPercent', 'questions'],
-        },
-      },
-    })
-  );
-
-  const raw = safeJsonParse<RawGeneratedAssessment>(
-    response.text,
-    'generateModuleAssessment'
-  );
+        })
+      ),
+    semanticValidate: (data) => {
+      for (let i = 0; i < data.questions.length; i++) {
+        const q = data.questions[i];
+        if (
+          params.module.format === 'conceptual_and_mathematical' &&
+          (q.type === 'code_completion' || q.type === 'debugging')
+        ) {
+          return `questions[${i}].type "${q.type}" is not valid for conceptual_and_mathematical modules.`;
+        }
+        if (q.type === 'multiple_choice' || q.type === 'multiple_select') {
+          if (q.options.length < 2) {
+            return `questions[${i}] (${q.type}) must provide at least 2 options.`;
+          }
+          const optionIds = new Set(q.options.map((o) => o.id));
+          const validCorrect = q.correctOptionIds.filter((id) =>
+            optionIds.has(id)
+          );
+          if (q.type === 'multiple_choice' && validCorrect.length !== 1) {
+            return `questions[${i}] (multiple_choice) must provide exactly 1 valid correctOptionIds entry matching options.`;
+          }
+          if (q.type === 'multiple_select' && validCorrect.length === 0) {
+            return `questions[${i}] (multiple_select) must provide at least 1 valid correctOptionIds entry matching options.`;
+          }
+        }
+      }
+      return null;
+    },
+  });
 
   const stamp = Date.now();
   const assessmentId = `assess-${params.module.id}-${stamp}`;
@@ -140,71 +231,34 @@ Total maxPoints across all 4 questions must sum to 100.`;
     params.module.competencyIds[0] ?? params.competencies[0]?.id ?? 'comp-0';
 
   const questions: AssessmentQuestion[] = raw.questions.map((q, idx) => {
-    let validType: AssessmentQuestionType =
-      q.type === 'multiple_choice' ||
-      q.type === 'multiple_select' ||
-      q.type === 'short_answer' ||
-      q.type === 'conceptual_explanation' ||
-      q.type === 'code_completion' ||
-      q.type === 'debugging' ||
-      q.type === 'practical_task' ||
-      q.type === 'architecture_design'
-        ? q.type
-        : 'conceptual_explanation';
-
-    const cleanOptions = (q.options ?? [])
-      .filter((o) => o?.id?.trim() && o?.text?.trim())
-      .map((o) => ({ id: o.id.trim(), text: o.text.trim() }));
+    const cleanOptions = q.options.map((o) => ({
+      id: o.id.trim(),
+      text: o.text.trim(),
+    }));
     const optionIdSet = new Set(cleanOptions.map((o) => o.id));
-    let cleanCorrect = (q.correctOptionIds ?? []).filter((id) =>
-      optionIdSet.has(id)
-    );
-
-    if (
-      (validType === 'multiple_choice' || validType === 'multiple_select') &&
-      cleanOptions.length < 2
-    ) {
-      validType = 'conceptual_explanation';
-      cleanCorrect = [];
-    } else if (validType === 'multiple_choice') {
-      if (cleanCorrect.length === 0) cleanCorrect = [cleanOptions[0].id];
-      if (cleanCorrect.length > 1) cleanCorrect = [cleanCorrect[0]];
-    } else if (validType === 'multiple_select') {
-      if (cleanCorrect.length === 0) {
-        cleanCorrect = cleanOptions.slice(0, 2).map((o) => o.id);
-      }
-    } else {
-      cleanCorrect = [];
-    }
+    const cleanCorrect =
+      q.type === 'multiple_choice' || q.type === 'multiple_select'
+        ? q.correctOptionIds.filter((id) => optionIdSet.has(id))
+        : [];
 
     return {
       id: `q-${stamp}-${idx}`,
       assessmentId,
       orderIndex: idx,
-      type: validType,
+      type: q.type,
       competencyId:
         params.module.competencyIds[
           idx % Math.max(1, params.module.competencyIds.length)
         ] ?? defaultCompId,
-      difficulty:
-        q.difficulty === 'foundational' ||
-        q.difficulty === 'applied' ||
-        q.difficulty === 'production'
-          ? q.difficulty
-          : 'applied',
+      difficulty: q.difficulty,
       prompt: q.prompt,
       codeSnippet: q.codeSnippet || undefined,
       language: q.language || undefined,
       options: cleanOptions.length > 0 ? cleanOptions : undefined,
       correctOptionIds: cleanCorrect.length > 0 ? cleanCorrect : undefined,
-      expectedCriteria:
-        q.expectedCriteria?.length > 0
-          ? q.expectedCriteria
-          : [`Demonstrate practical competence in ${params.module.title}`],
-      rubric:
-        q.rubric?.trim() ||
-        'Grade against explicit criteria, technical accuracy, and trade-off justification.',
-      maxPoints: Math.max(10, q.maxPoints || 25),
+      expectedCriteria: q.expectedCriteria,
+      rubric: q.rubric,
+      maxPoints: Math.max(10, Math.round(q.maxPoints)),
     };
   });
 
@@ -265,6 +319,7 @@ export async function evaluateAssessmentSubmission(params: {
   assessment: Assessment;
   answers: Record<string, string | string[]>;
   assisted: boolean;
+  client?: GeminiClientLike;
 }): Promise<{
   result: AssessmentResult;
   newGaps: KnowledgeGap[];
@@ -308,7 +363,7 @@ export async function evaluateAssessmentSubmission(params: {
   const now = new Date().toISOString();
 
   if (openEndedQuestions.length > 0) {
-    const ai = getGeminiClient();
+    const ai = params.client ?? getGeminiClient();
     const model = getModelForRole('assessment');
 
     const qaPayload = openEndedQuestions.map(({ question, answerText }) => ({
@@ -329,12 +384,17 @@ export async function evaluateAssessmentSubmission(params: {
       maxPoints: d.maxPoints,
     }));
 
-    const response = await withGeminiRetry('EvaluateAssessment', () =>
-      ai.models.generateContent({
-        model,
-        contents: `Evaluate these learner assessment responses strictly against the rubric.\n\nOpen-ended responses:\n${JSON.stringify(qaPayload, null, 2)}\n\nDeterministic objective scores already computed:\n${JSON.stringify(detSummary, null, 2)}`,
-        config: {
-          systemInstruction: `You are the SkillForge Assessment Evaluation Service.
+    const expectedIds = new Set(openEndedQuestions.map((o) => o.question.id));
+    const parsed = await executeWithZodValidation({
+      operationName: 'EvaluateAssessment',
+      schema: RubricEvaluationSchema,
+      generate: (correctionHint) =>
+        withGeminiRetry('EvaluateAssessment', () =>
+          ai.models.generateContent({
+            model,
+            contents: `${correctionHint ? `CORRECTION REQUIRED: ${correctionHint}\n\n` : ''}Evaluate these learner assessment responses strictly against the rubric.\n\nOpen-ended responses:\n${JSON.stringify(qaPayload, null, 2)}\n\nDeterministic objective scores already computed:\n${JSON.stringify(detSummary, null, 2)}`,
+            config: {
+              systemInstruction: `You are the SkillForge Assessment Evaluation Service.
 Grade fairly, rigorously, and honestly based ONLY on what the learner actually wrote.
 Strict Anti-Inflation Rules:
 1. INCORRECT answers (factually wrong mechanisms, dangerous/broken implementations, or reversed cause/effect): award 0–20% points, mark isCorrect=false, and explain the exact error.
@@ -342,74 +402,79 @@ Strict Anti-Inflation Rules:
 3. MISLEADING / BUZZWORD-STUFFED answers (confident-sounding jargon, vague platitudes, or hand-wavy claims like "just scale horizontally with microservices and AI caching" without concrete mechanisms or criteria): award <= 25% points, mark isCorrect=false, explicitly call out the unsupported claims, and log a high-severity KnowledgeGap.
 4. NEVER award >= 70% points unless the response satisfies the core expectedCriteria accurately.
 5. Return scores strictly bounded by each question's maxPoints.`,
-          thinkingConfig: { thinkingLevel: ThinkingLevel.MEDIUM },
-          responseMimeType: 'application/json',
-          responseSchema: {
-            type: Type.OBJECT,
-            properties: {
-              evaluations: {
-                type: Type.ARRAY,
-                items: {
-                  type: Type.OBJECT,
-                  properties: {
-                    questionId: { type: Type.STRING },
-                    earnedPoints: { type: Type.INTEGER },
-                    isCorrect: { type: Type.BOOLEAN },
-                    feedback: { type: Type.STRING },
-                    remediationTopic: { type: Type.STRING },
+              thinkingConfig: { thinkingLevel: ThinkingLevel.MEDIUM },
+              responseMimeType: 'application/json',
+              responseSchema: {
+                type: Type.OBJECT,
+                properties: {
+                  evaluations: {
+                    type: Type.ARRAY,
+                    items: {
+                      type: Type.OBJECT,
+                      properties: {
+                        questionId: { type: Type.STRING },
+                        earnedPoints: { type: Type.INTEGER },
+                        isCorrect: { type: Type.BOOLEAN },
+                        feedback: { type: Type.STRING },
+                        remediationTopic: { type: Type.STRING },
+                      },
+                      required: [
+                        'questionId',
+                        'earnedPoints',
+                        'isCorrect',
+                        'feedback',
+                        'remediationTopic',
+                      ],
+                    },
                   },
-                  required: [
-                    'questionId',
-                    'earnedPoints',
-                    'isCorrect',
-                    'feedback',
-                    'remediationTopic',
-                  ],
-                },
-              },
-              conceptualUnderstandingScore: { type: Type.INTEGER },
-              practicalImplementationScore: { type: Type.INTEGER },
-              explanationClarityScore: { type: Type.INTEGER },
-              remediationRecommendations: {
-                type: Type.ARRAY,
-                items: { type: Type.STRING },
-              },
-              knowledgeGapsIdentified: {
-                type: Type.ARRAY,
-                items: {
-                  type: Type.OBJECT,
-                  properties: {
-                    topic: { type: Type.STRING },
-                    description: { type: Type.STRING },
-                    severity: { type: Type.STRING },
-                    recommendedAction: { type: Type.STRING },
+                  conceptualUnderstandingScore: { type: Type.INTEGER },
+                  practicalImplementationScore: { type: Type.INTEGER },
+                  explanationClarityScore: { type: Type.INTEGER },
+                  remediationRecommendations: {
+                    type: Type.ARRAY,
+                    items: { type: Type.STRING },
                   },
-                  required: [
-                    'topic',
-                    'description',
-                    'severity',
-                    'recommendedAction',
-                  ],
+                  knowledgeGapsIdentified: {
+                    type: Type.ARRAY,
+                    items: {
+                      type: Type.OBJECT,
+                      properties: {
+                        topic: { type: Type.STRING },
+                        description: { type: Type.STRING },
+                        severity: { type: Type.STRING },
+                        recommendedAction: { type: Type.STRING },
+                      },
+                      required: [
+                        'topic',
+                        'description',
+                        'severity',
+                        'recommendedAction',
+                      ],
+                    },
+                  },
                 },
+                required: [
+                  'evaluations',
+                  'conceptualUnderstandingScore',
+                  'practicalImplementationScore',
+                  'explanationClarityScore',
+                  'remediationRecommendations',
+                  'knowledgeGapsIdentified',
+                ],
               },
             },
-            required: [
-              'evaluations',
-              'conceptualUnderstandingScore',
-              'practicalImplementationScore',
-              'explanationClarityScore',
-              'remediationRecommendations',
-              'knowledgeGapsIdentified',
-            ],
-          },
-        },
-      })
-    );
-
-    const parsed = safeJsonParse<RubricEvaluationResponse>(
-      response.text,
-      'evaluateAssessmentSubmission'
-    );
+          })
+        ),
+      semanticValidate: (data) => {
+        const returnedIds = new Set(data.evaluations.map((e) => e.questionId));
+        for (const reqId of expectedIds) {
+          if (!returnedIds.has(reqId)) {
+            return `evaluations is missing required questionId "${reqId}".`;
+          }
+        }
+        return null;
+      },
+    });
 
     aiEvaluations = openEndedQuestions.map(({ question, answerText }) => {
       const match = parsed.evaluations.find((e) => e.questionId === question.id);

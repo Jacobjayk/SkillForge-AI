@@ -29,7 +29,28 @@ import {
   withGeminiRetry,
 } from '../client';
 import { getModelForRole } from '../modelConfig';
+import { executeWithZodValidation } from '../validation';
 import type { PracticeGeminiClientLike } from './adaptivePracticeService';
+
+const LegacyReviewPromptSchema = z.object({
+  prompt: z.string().trim().min(10).max(2000),
+  scenarioContext: z.string().trim().max(1500).optional().default(''),
+  expectedCriteria: z.array(z.string().trim().min(3).max(400)).min(1).max(6),
+  rubric: z.string().trim().min(5).max(1200),
+  antiParrotNote: z.string().trim().min(5).max(600),
+});
+
+const LegacyReviewGradeSchema = z.object({
+  scorePercent: z.number().finite().min(0).max(100),
+  passed: z.boolean(),
+  feedback: z.string().trim().min(5).max(2000),
+  criteriaMet: z.array(z.string().trim().min(1).max(400)).max(8),
+  criteriaMissed: z.array(z.string().trim().min(1).max(400)).max(8),
+  conceptualScore: z.number().finite().min(0).max(100),
+  retentionScore: z.number().finite().min(0).max(100),
+  transferScore: z.number().finite().min(0).max(100),
+  reasoningScore: z.number().finite().min(0).max(100),
+});
 
 interface RawReviewPrompt {
   prompt: string;
@@ -233,42 +254,42 @@ ${
     : ''
 }`;
 
-  const response = await withGeminiRetry('GenerateRetentionPrompt', () =>
-    ai.models.generateContent({
-      model,
-      contents: prompt,
-      config: {
-        systemInstruction,
-        thinkingConfig: { thinkingLevel: ThinkingLevel.LOW },
-        responseMimeType: 'application/json',
-        responseSchema: {
-          type: Type.OBJECT,
-          properties: {
-            prompt: { type: Type.STRING },
-            scenarioContext: { type: Type.STRING },
-            expectedCriteria: {
-              type: Type.ARRAY,
-              items: { type: Type.STRING },
+  const raw = await executeWithZodValidation({
+    operationName: 'GenerateRetentionPrompt',
+    schema: LegacyReviewPromptSchema,
+    generate: (correctionHint) =>
+      withGeminiRetry('GenerateRetentionPrompt', () =>
+        ai.models.generateContent({
+          model,
+          contents: `${correctionHint ? `CORRECTION REQUIRED: ${correctionHint}\n\n` : ''}${prompt}`,
+          config: {
+            systemInstruction,
+            thinkingConfig: { thinkingLevel: ThinkingLevel.LOW },
+            responseMimeType: 'application/json',
+            responseSchema: {
+              type: Type.OBJECT,
+              properties: {
+                prompt: { type: Type.STRING },
+                scenarioContext: { type: Type.STRING },
+                expectedCriteria: {
+                  type: Type.ARRAY,
+                  items: { type: Type.STRING },
+                },
+                rubric: { type: Type.STRING },
+                antiParrotNote: { type: Type.STRING },
+              },
+              required: [
+                'prompt',
+                'scenarioContext',
+                'expectedCriteria',
+                'rubric',
+                'antiParrotNote',
+              ],
             },
-            rubric: { type: Type.STRING },
-            antiParrotNote: { type: Type.STRING },
           },
-          required: [
-            'prompt',
-            'scenarioContext',
-            'expectedCriteria',
-            'rubric',
-            'antiParrotNote',
-          ],
-        },
-      },
-    })
-  );
-
-  const raw = safeJsonParse<RawReviewPrompt>(
-    response.text,
-    'generateRetentionPrompt'
-  );
+        })
+      ),
+  });
 
   return {
     scheduleId: params.schedule.id,
@@ -276,18 +297,11 @@ ${
     competencyCode: params.competency.code,
     competencyTitle: params.competency.title,
     format: targetFormat,
-    prompt: raw.prompt.trim(),
-    scenarioContext: raw.scenarioContext?.trim() || undefined,
-    expectedCriteria:
-      raw.expectedCriteria?.length > 0
-        ? raw.expectedCriteria.slice(0, 5)
-        : [`Explain core invariant and failure mode for ${params.competency.title}`],
-    rubric:
-      raw.rubric?.trim() ||
-      'Verify concrete domain mechanism, reasoning, and boundary constraints.',
-    antiParrotNote:
-      raw.antiParrotNote?.trim() ||
-      'Evaluated on applied reasoning and mechanism rather than memorized definitions.',
+    prompt: raw.prompt,
+    scenarioContext: raw.scenarioContext || undefined,
+    expectedCriteria: raw.expectedCriteria.slice(0, 5),
+    rubric: raw.rubric,
+    antiParrotNote: raw.antiParrotNote,
   };
 }
 
@@ -345,47 +359,47 @@ Learner Answer:
 ${trimmed}
 """`;
 
-  const response = await withGeminiRetry('EvaluateRetentionAttempt', () =>
-    ai.models.generateContent({
-      model,
-      contents: prompt,
-      config: {
-        systemInstruction,
-        thinkingConfig: { thinkingLevel: ThinkingLevel.MEDIUM },
-        responseMimeType: 'application/json',
-        responseSchema: {
-          type: Type.OBJECT,
-          properties: {
-            scorePercent: { type: Type.INTEGER },
-            passed: { type: Type.BOOLEAN },
-            feedback: { type: Type.STRING },
-            criteriaMet: { type: Type.ARRAY, items: { type: Type.STRING } },
-            criteriaMissed: { type: Type.ARRAY, items: { type: Type.STRING } },
-            conceptualScore: { type: Type.INTEGER },
-            retentionScore: { type: Type.INTEGER },
-            transferScore: { type: Type.INTEGER },
-            reasoningScore: { type: Type.INTEGER },
+  const raw = await executeWithZodValidation({
+    operationName: 'EvaluateRetentionAttempt',
+    schema: LegacyReviewGradeSchema,
+    generate: (correctionHint) =>
+      withGeminiRetry('EvaluateRetentionAttempt', () =>
+        ai.models.generateContent({
+          model,
+          contents: `${correctionHint ? `CORRECTION REQUIRED: ${correctionHint}\n\n` : ''}${prompt}`,
+          config: {
+            systemInstruction,
+            thinkingConfig: { thinkingLevel: ThinkingLevel.MEDIUM },
+            responseMimeType: 'application/json',
+            responseSchema: {
+              type: Type.OBJECT,
+              properties: {
+                scorePercent: { type: Type.INTEGER },
+                passed: { type: Type.BOOLEAN },
+                feedback: { type: Type.STRING },
+                criteriaMet: { type: Type.ARRAY, items: { type: Type.STRING } },
+                criteriaMissed: { type: Type.ARRAY, items: { type: Type.STRING } },
+                conceptualScore: { type: Type.INTEGER },
+                retentionScore: { type: Type.INTEGER },
+                transferScore: { type: Type.INTEGER },
+                reasoningScore: { type: Type.INTEGER },
+              },
+              required: [
+                'scorePercent',
+                'passed',
+                'feedback',
+                'criteriaMet',
+                'criteriaMissed',
+                'conceptualScore',
+                'retentionScore',
+                'transferScore',
+                'reasoningScore',
+              ],
+            },
           },
-          required: [
-            'scorePercent',
-            'passed',
-            'feedback',
-            'criteriaMet',
-            'criteriaMissed',
-            'conceptualScore',
-            'retentionScore',
-            'transferScore',
-            'reasoningScore',
-          ],
-        },
-      },
-    })
-  );
-
-  const raw = safeJsonParse<RawReviewGrade>(
-    response.text,
-    'evaluateRetentionAttempt'
-  );
+        })
+      ),
+  });
 
   const clamp = (n: number) =>
     Math.max(0, Math.min(100, Math.round(Number.isFinite(n) ? n : 0)));

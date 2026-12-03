@@ -99,6 +99,74 @@ import {
   decideNextTeachingStep,
 } from '../adaptive/teachingOrchestrator';
 import { GeminiServiceError } from '../ai/client';
+import {
+  buildUserAIModelRoutingOverview,
+  createUserAIProviderConfig,
+  deleteUserAIProviderConfig,
+  listUserAIProviderConfigs,
+  recordUserAIProviderTestResult,
+  resetUserAIModelTaskOverride,
+  resolveProviderConfigForTask,
+  resolveSavedProviderConfigById,
+  updateUserAIModelRouting,
+  updateUserAIProviderConfig,
+} from '../ai/providerStore';
+import {
+  createProviderAdapter,
+  getCapabilitiesForProvider,
+  PROVIDER_CATALOG,
+} from '../ai/providers/registry';
+import {
+  inferTaskRouteFromPath,
+  isValidTaskRouteKey,
+  validateModelForTask,
+} from '../ai/modelRouting';
+import {
+  BENCHMARK_RUBRIC_VERSION,
+  BENCHMARK_SUITE_VERSION,
+  computeInputManifestHash,
+  filterBenchmarkCases,
+  getAllBenchmarkCases,
+} from '../eval/benchmark/datasets';
+import { auditBenchmarkDataset } from '../eval/benchmark/datasetAudit';
+import {
+  applyCaseReviewsToCases,
+  listCaseReviewsForUser,
+  listHumanScoresForUser,
+  recordCaseReviewDecision,
+  recordHumanResponseScore,
+} from '../eval/benchmark/expertReviewStore';
+import {
+  computeHumanVsAiReliability,
+  resolvePilotProviderTargets,
+} from '../eval/benchmark/pilotAndReliability';
+import {
+  executeBenchmarkRun,
+  type BenchmarkTargetInput,
+} from '../eval/benchmark/runner';
+import { estimateBenchmarkRunCostAndQuota } from '../eval/benchmark/statistics';
+import {
+  appendBenchmarkAuditEntryForUser,
+  buildBenchmarkDashboard,
+  listBenchmarkAuditTrailForUser,
+  listBenchmarkRunsForUser,
+  saveBenchmarkRunForUser,
+} from '../eval/benchmark/store';
+import { AIProviderError, redactSecretText } from '../ai/providers/errors';
+import {
+  runWithActiveAIError,
+  runWithActiveAIProvider,
+  runWithActiveUsageHooks,
+  type ActiveAIUsageHooks,
+} from '../ai/runtimeContext';
+import {
+  acquireUserAIConcurrencySlot,
+  assertConnectionTestRateLimit,
+  assertDailyQuotaAvailable,
+  buildAIUsageDashboard,
+  getUtcDayStartIso,
+  inferTaskTypeFromRoutePath,
+} from '../ai/usageGuardrails';
 import { generateAdaptiveAssessmentItems } from '../ai/services/adaptiveAssessmentService';
 import {
   generateAdaptiveExplanation,
@@ -122,6 +190,7 @@ import {
 } from '../ai/services/assessmentService';
 import { generateStructuredCurriculum } from '../ai/services/curriculumService';
 import { runDiagnosticTurn } from '../ai/services/diagnosticService';
+import { generateLabHint } from '../ai/services/labHintService';
 import { enrichLessonContent } from '../ai/services/lessonService';
 import { runMentorTurn, searchDocumentation } from '../ai/services/mentorService';
 import {
@@ -291,6 +360,7 @@ export interface ApiRouterOptions extends AuthMiddlewareOptions {
   adaptiveAssessmentAiClient?: PracticeGeminiClientLike;
   adaptiveAssessmentSandboxRunner?: PracticeSandboxRunnerFn;
   retentionAiClient?: PracticeGeminiClientLike;
+  aiProviderFetch?: typeof fetch;
 }
 
 const PracticeModeSchema = z.enum([
@@ -566,6 +636,91 @@ const RetentionSessionStatusSchema = z.object({
   clientRequestId: z.string().trim().min(1).max(128).optional(),
 });
 
+const UpdateProfileSchema = z.object({
+  experienceLevel: z.enum(['beginner', 'intermediate', 'advanced']).optional(),
+  primaryRole: z.string().trim().min(1).max(120).optional(),
+  weeklyHoursAvailable: z.number().finite().min(1).max(60).optional(),
+  preferredApproach: z
+    .enum(['hands_on_first', 'theory_then_practice', 'project_driven'])
+    .optional(),
+});
+
+const UpdatePathSchema = z.object({
+  title: z.string().trim().min(1).max(200).optional(),
+  overallObjective: z.string().trim().min(1).max(1000).optional(),
+  status: z.enum(['draft', 'active', 'completed', 'archived']).optional(),
+  approve: z.boolean().optional(),
+  milestones: z.array(z.any()).max(30).optional(),
+});
+
+const LessonProgressSchema = z.object({
+  learningPathId: z.string().trim().min(1).max(128),
+  lessonId: z.string().trim().min(1).max(128),
+  completed: z.boolean(),
+  timeSpentMinutes: z.number().finite().min(0).max(600).optional(),
+});
+
+const LegacyReviewSubmitSchema = z.object({
+  format: z.enum(['quick_recall', 'applied_scenario']).optional(),
+  prompt: z.string().trim().min(1).max(3000),
+  expectedCriteria: z.array(z.string().trim().min(1).max(300)).max(6).optional(),
+  learnerAnswer: z.string().max(12000),
+  assisted: z.boolean().optional(),
+  sessionId: z.string().trim().min(1).max(128).optional(),
+});
+
+const ReferenceChunkInputSchema = z.object({
+  id: z.string().trim().min(1).max(128),
+  technology: z.string().trim().min(1).max(120),
+  subject: z.string().trim().min(1).max(160).optional(),
+  title: z.string().trim().min(1).max(240),
+  section: z.string().trim().min(1).max(240),
+  sourceUrl: z.string().trim().min(1).max(500),
+  versionOrDate: z.string().trim().min(1).max(80),
+  content: z.string().trim().min(1).max(16000),
+  embeddingModel: z.string().trim().min(1).max(120).optional(),
+  embeddingDimensions: z.number().int().min(1).max(4096).optional(),
+  embeddingVector: z.array(z.number().finite()).max(4096).optional(),
+  createdAt: z.string().trim().min(1).max(80).optional(),
+});
+
+const UpsertReferenceChunksSchema = z.object({
+  chunks: z.array(ReferenceChunkInputSchema).min(1).max(100),
+});
+
+const AIProviderTypeSchema = z.enum([
+  'gemini',
+  'openai',
+  'anthropic',
+  'openrouter',
+  'openai_compatible',
+]);
+
+const CreateAIProviderSchema = z.object({
+  provider: AIProviderTypeSchema,
+  label: z.string().trim().min(1).max(120),
+  model: z.string().trim().min(1).max(160),
+  apiKey: z.string().max(512).optional(),
+  baseUrl: z.string().trim().max(500).optional(),
+  isActive: z.boolean().optional(),
+});
+
+const UpdateAIProviderSchema = z.object({
+  label: z.string().trim().min(1).max(120).optional(),
+  model: z.string().trim().min(1).max(160).optional(),
+  apiKey: z.string().max(512).optional(),
+  baseUrl: z.string().trim().max(500).nullable().optional(),
+  isActive: z.boolean().optional(),
+});
+
+const TestAIProviderSchema = z.object({
+  configId: z.string().trim().min(1).max(128).optional(),
+  provider: AIProviderTypeSchema.optional(),
+  model: z.string().trim().min(1).max(160).optional(),
+  apiKey: z.string().max(512).optional(),
+  baseUrl: z.string().trim().max(500).optional(),
+});
+
 export function createApiRouter(options?: ApiRouterOptions): Router {
   const apiRouter = Router();
 
@@ -596,6 +751,1135 @@ export function createApiRouter(options?: ApiRouterOptions): Router {
     }
     next();
   });
+
+  // Bind the authenticated user's task-routed BYOK AI provider (or server Gemini fallback)
+  // AND per-user usage tracking + quota/concurrency guardrails into AsyncLocalStorage.
+  // If the user's selected provider/model fails validation or initialization, bind that
+  // error explicitly so AI routes NEVER silently fall back to another provider or key.
+  apiRouter.use((req, res, next) => {
+    const uid = req.learner?.uid ?? 'user-primary';
+    const repo = getRepositoryForRequest(req);
+    const taskType = inferTaskTypeFromRoutePath(req.path);
+    const taskRoute = inferTaskRouteFromPath(req.path);
+
+    const usageHooks: ActiveAIUsageHooks = {
+      taskType,
+      acquireGuardrail: async () => {
+        const quota = await repo.getAIUsageQuota();
+        const todayRecords = await repo.listAIUsageRecords({
+          sinceIso: getUtcDayStartIso(),
+          limit: 500,
+        });
+        assertDailyQuotaAvailable({ quota, todayRecords });
+        return acquireUserAIConcurrencySlot(uid, quota.maxConcurrentRequests);
+      },
+      recordUsage: async (entry) => {
+        try {
+          await repo.recordAIUsage(entry);
+        } catch (recordErr) {
+          console.error(
+            '[AI Usage] Failed to persist usage record:',
+            recordErr instanceof Error ? recordErr.message : String(recordErr)
+          );
+        }
+      },
+    };
+
+    try {
+      const resolved = resolveProviderConfigForTask(req.learner?.uid, taskRoute);
+      if (resolved) {
+        const adapter = createProviderAdapter(resolved, {
+          fetchImpl: options?.aiProviderFetch,
+        });
+        res.setHeader('X-AI-Provider', resolved.provider);
+        res.setHeader('X-AI-Model', resolved.model);
+        runWithActiveAIProvider(adapter, () => next(), uid, usageHooks);
+        return;
+      }
+    } catch (err) {
+      const aiErr =
+        err instanceof AIProviderError
+          ? err
+          : new AIProviderError({
+              statusCode: 500,
+              code: 'PROVIDER_NOT_CONFIGURED',
+              message:
+                err instanceof Error
+                  ? `Active AI provider configuration failed: ${err.message}`
+                  : 'Active AI provider configuration failed.',
+            });
+      runWithActiveAIError(aiErr, () => next(), uid, usageHooks);
+      return;
+    }
+    runWithActiveUsageHooks(usageHooks, () => next(), uid);
+  });
+
+  // --- Multi-Provider AI (BYOK) Configuration Routes ---
+
+  apiRouter.get(
+    '/ai/providers',
+    asyncHandler(async (req, res) => {
+      const uid = req.learner?.uid ?? 'user-primary';
+      const configs = listUserAIProviderConfigs(uid);
+      const active = configs.find((c) => c.isActive) ?? null;
+      const fallbackServerGeminiConfigured = Boolean(
+        process.env.GEMINI_API_KEY &&
+          process.env.GEMINI_API_KEY !== 'MY_GEMINI_API_KEY'
+      );
+      res.json({
+        catalog: PROVIDER_CATALOG,
+        configs,
+        activeConfigId: active?.id ?? null,
+        fallbackServerGeminiConfigured,
+      });
+    })
+  );
+
+  apiRouter.post(
+    '/ai/providers',
+    asyncHandler(async (req, res) => {
+      const parsed = CreateAIProviderSchema.safeParse(req.body ?? {});
+      if (!parsed.success) {
+        res.status(400).json({
+          error: 'Invalid AI provider configuration payload.',
+          details: parsed.error.issues.map(
+            (i) => `${i.path.join('.')}: ${i.message}`
+          ),
+        });
+        return;
+      }
+      const uid = req.learner?.uid ?? 'user-primary';
+      const created = createUserAIProviderConfig({
+        userId: uid,
+        provider: parsed.data.provider,
+        label: parsed.data.label,
+        model: parsed.data.model,
+        apiKey: parsed.data.apiKey,
+        baseUrl: parsed.data.baseUrl,
+        isActive: parsed.data.isActive,
+      });
+      res.status(201).json({ config: created });
+    })
+  );
+
+  apiRouter.patch(
+    '/ai/providers/:configId',
+    asyncHandler(async (req, res) => {
+      const parsed = UpdateAIProviderSchema.safeParse(req.body ?? {});
+      if (!parsed.success) {
+        res.status(400).json({
+          error: 'Invalid AI provider update payload.',
+          details: parsed.error.issues.map(
+            (i) => `${i.path.join('.')}: ${i.message}`
+          ),
+        });
+        return;
+      }
+      const uid = req.learner?.uid ?? 'user-primary';
+      const updated = updateUserAIProviderConfig({
+        userId: uid,
+        configId: String(req.params.configId),
+        ...parsed.data,
+      });
+      if (!updated) {
+        res.status(404).json({ error: 'AI provider configuration not found.' });
+        return;
+      }
+      res.json({ config: updated });
+    })
+  );
+
+  apiRouter.post(
+    '/ai/providers/:configId/activate',
+    asyncHandler(async (req, res) => {
+      const uid = req.learner?.uid ?? 'user-primary';
+      const updated = updateUserAIProviderConfig({
+        userId: uid,
+        configId: String(req.params.configId),
+        isActive: true,
+      });
+      if (!updated) {
+        res.status(404).json({ error: 'AI provider configuration not found.' });
+        return;
+      }
+      res.json({ config: updated });
+    })
+  );
+
+  apiRouter.delete(
+    '/ai/providers/:configId',
+    asyncHandler(async (req, res) => {
+      const uid = req.learner?.uid ?? 'user-primary';
+      const deleted = deleteUserAIProviderConfig(
+        uid,
+        String(req.params.configId)
+      );
+      if (!deleted) {
+        res.status(404).json({ error: 'AI provider configuration not found.' });
+        return;
+      }
+      res.json({ deleted: true });
+    })
+  );
+
+  apiRouter.post(
+    '/ai/providers/test',
+    asyncHandler(async (req, res) => {
+      const parsed = TestAIProviderSchema.safeParse(req.body ?? {});
+      if (!parsed.success) {
+        res.status(400).json({
+          error: 'Invalid connection test payload.',
+          details: parsed.error.issues.map(
+            (i) => `${i.path.join('.')}: ${i.message}`
+          ),
+        });
+        return;
+      }
+
+      const uid = req.learner?.uid ?? 'user-primary';
+      const repo = getRepositoryForRequest(req);
+      const quota = await repo.getAIUsageQuota();
+      assertConnectionTestRateLimit(uid, quota.connectionTestsPerMinute);
+
+      let resolved = parsed.data.configId
+        ? resolveSavedProviderConfigById(uid, parsed.data.configId)
+        : null;
+
+      if (parsed.data.configId && !resolved) {
+        res.status(404).json({ error: 'AI provider configuration not found.' });
+        return;
+      }
+
+      if (!resolved) {
+        if (!parsed.data.provider || !parsed.data.model) {
+          res.status(400).json({
+            error:
+              'Provide either configId or provider + model to test a connection.',
+          });
+          return;
+        }
+        resolved = {
+          provider: parsed.data.provider,
+          model: parsed.data.model,
+          apiKey: parsed.data.apiKey,
+          baseUrl: parsed.data.baseUrl,
+        };
+      }
+
+      const adapter = createProviderAdapter(resolved, {
+        fetchImpl: options?.aiProviderFetch,
+      });
+      const result = await adapter.testConnection();
+
+      if (parsed.data.configId) {
+        recordUserAIProviderTestResult({
+          userId: uid,
+          configId: parsed.data.configId,
+          ok: result.ok,
+          message: result.message,
+        });
+      }
+
+      await repo.recordAIUsage({
+        provider: resolved.provider,
+        model: resolved.model,
+        taskType: 'connection_test',
+        status: result.ok ? 'success' : 'error',
+        inputTokens: null,
+        outputTokens: null,
+        totalTokens: null,
+        tokenUsageReported: false,
+        latencyMs: result.latencyMs,
+        estimatedCostUsd: null,
+        actualCostUsd: null,
+        costSource: 'unavailable',
+        errorCode: result.ok ? null : 'CONNECTION_TEST_FAILED',
+        errorSummary: result.ok
+          ? null
+          : redactSecretText(result.message).slice(0, 220),
+      });
+
+      res.json({ result });
+    })
+  );
+
+  // --- Phase 5.0: AI Usage, Cost Tracking & Resource Guardrails ---
+
+  const UpdateAIUsageQuotaSchema = z.object({
+    dailyRequestLimit: z.number().int().min(1).max(100_000).optional(),
+    dailyTokenLimit: z.number().int().min(100).max(500_000_000).nullable().optional(),
+    dailyEstimatedCostLimitUsd: z.number().min(0.01).max(10_000).nullable().optional(),
+    maxConcurrentRequests: z.number().int().min(1).max(32).optional(),
+    connectionTestsPerMinute: z.number().int().min(1).max(120).optional(),
+  });
+
+  apiRouter.get(
+    '/ai/usage',
+    asyncHandler(async (req, res) => {
+      const uid = req.learner?.uid ?? 'user-primary';
+      const repo = getRepositoryForRequest(req);
+      const [quota, records] = await Promise.all([
+        repo.getAIUsageQuota(),
+        repo.listAIUsageRecords({ limit: 500 }),
+      ]);
+      const dashboard = buildAIUsageDashboard({
+        userId: uid,
+        records,
+        quota,
+      });
+      res.json(dashboard);
+    })
+  );
+
+  apiRouter.patch(
+    '/ai/usage/quota',
+    asyncHandler(async (req, res) => {
+      const parsed = UpdateAIUsageQuotaSchema.safeParse(req.body ?? {});
+      if (!parsed.success) {
+        res.status(400).json({
+          error: 'Invalid AI usage quota configuration.',
+          details: parsed.error.issues.map(
+            (i) => `${i.path.join('.')}: ${i.message}`
+          ),
+        });
+        return;
+      }
+      const repo = getRepositoryForRequest(req);
+      const quota = await repo.updateAIUsageQuota(parsed.data);
+      res.json({ quota });
+    })
+  );
+
+  // --- Phase 5.1: Provider-Aware Model Routing & Capability Management ---
+
+  const ModelRouteTargetSchema = z.object({
+    configId: z.string().trim().min(1).max(128),
+    model: z.string().trim().min(1).max(160).optional(),
+  });
+
+  const UpdateModelRoutingSchema = z.object({
+    defaultTarget: ModelRouteTargetSchema.nullable().optional(),
+    taskOverrides: z
+      .record(z.string(), ModelRouteTargetSchema.nullable())
+      .optional(),
+  });
+
+  const TestModelRouteSchema = z.object({
+    task: z.string().trim().min(1).max(64),
+    configId: z.string().trim().min(1).max(128).optional(),
+    model: z.string().trim().min(1).max(160).optional(),
+  });
+
+  apiRouter.get(
+    '/ai/routing',
+    asyncHandler(async (req, res) => {
+      const uid = req.learner?.uid ?? 'user-primary';
+      const repo = getRepositoryForRequest(req);
+      const recentRecords = await repo.listAIUsageRecords({ limit: 200 });
+      const overview = buildUserAIModelRoutingOverview(uid, recentRecords);
+      res.json(overview);
+    })
+  );
+
+  apiRouter.put(
+    '/ai/routing',
+    asyncHandler(async (req, res) => {
+      const parsed = UpdateModelRoutingSchema.safeParse(req.body ?? {});
+      if (!parsed.success) {
+        res.status(400).json({
+          error: 'Invalid model routing configuration.',
+          details: parsed.error.issues.map(
+            (i) => `${i.path.join('.')}: ${i.message}`
+          ),
+        });
+        return;
+      }
+
+      const uid = req.learner?.uid ?? 'user-primary';
+      updateUserAIModelRouting({
+        userId: uid,
+        defaultTarget: parsed.data.defaultTarget,
+        taskOverrides: parsed.data.taskOverrides as Parameters<
+          typeof updateUserAIModelRouting
+        >[0]['taskOverrides'],
+      });
+      const repo = getRepositoryForRequest(req);
+      const recentRecords = await repo.listAIUsageRecords({ limit: 200 });
+      const overview = buildUserAIModelRoutingOverview(uid, recentRecords);
+      res.json(overview);
+    })
+  );
+
+  apiRouter.delete(
+    '/ai/routing/overrides/:task',
+    asyncHandler(async (req, res) => {
+      const task = String(req.params.task);
+      if (!isValidTaskRouteKey(task)) {
+        res.status(400).json({ error: `Unknown AI task "${task}".` });
+        return;
+      }
+      const uid = req.learner?.uid ?? 'user-primary';
+      resetUserAIModelTaskOverride(uid, task);
+      const repo = getRepositoryForRequest(req);
+      const recentRecords = await repo.listAIUsageRecords({ limit: 200 });
+      const overview = buildUserAIModelRoutingOverview(uid, recentRecords);
+      res.json(overview);
+    })
+  );
+
+  apiRouter.post(
+    '/ai/routing/test',
+    asyncHandler(async (req, res) => {
+      const parsed = TestModelRouteSchema.safeParse(req.body ?? {});
+      if (!parsed.success || !isValidTaskRouteKey(parsed.data.task)) {
+        res.status(400).json({
+          error: 'Invalid model route test payload.',
+        });
+        return;
+      }
+
+      const uid = req.learner?.uid ?? 'user-primary';
+      const repo = getRepositoryForRequest(req);
+      const quota = await repo.getAIUsageQuota();
+      assertConnectionTestRateLimit(uid, quota.connectionTestsPerMinute);
+
+      const task = parsed.data.task;
+      let resolved = parsed.data.configId
+        ? resolveSavedProviderConfigById(uid, parsed.data.configId)
+        : resolveProviderConfigForTask(uid, null);
+
+      if (!resolved) {
+        res.status(404).json({
+          error: 'No saved AI provider configuration found for this route.',
+        });
+        return;
+      }
+
+      const effectiveModel = parsed.data.model?.trim() || resolved.model;
+      const effectiveResolved = { ...resolved, model: effectiveModel };
+      const capabilities = getCapabilitiesForProvider(
+        effectiveResolved.provider,
+        effectiveResolved.model
+      );
+      const compatibility = validateModelForTask({
+        task,
+        provider: effectiveResolved.provider,
+        model: effectiveResolved.model,
+        capabilities,
+      });
+
+      if (!compatibility.compatible) {
+        res.status(400).json({
+          error: compatibility.errors.join(' '),
+          code: 'UNSUPPORTED_CAPABILITY',
+          compatibility,
+        });
+        return;
+      }
+
+      const adapter = createProviderAdapter(effectiveResolved, {
+        fetchImpl: options?.aiProviderFetch,
+      });
+      const result = await adapter.testConnection();
+
+      await repo.recordAIUsage({
+        provider: effectiveResolved.provider,
+        model: effectiveResolved.model,
+        taskType: 'connection_test',
+        status: result.ok ? 'success' : 'error',
+        inputTokens: null,
+        outputTokens: null,
+        totalTokens: null,
+        tokenUsageReported: false,
+        latencyMs: result.latencyMs,
+        estimatedCostUsd: null,
+        actualCostUsd: null,
+        costSource: 'unavailable',
+        errorCode: result.ok ? null : 'CONNECTION_TEST_FAILED',
+        errorSummary: result.ok
+          ? null
+          : redactSecretText(result.message).slice(0, 220),
+      });
+
+      res.json({ result, compatibility });
+    })
+  );
+
+  // --- Phase 5.2: Cross-Provider AI Quality Evaluation & Benchmarking ---
+
+  const BenchmarkDomainSchema = z.enum([
+    'computer_science',
+    'mathematics',
+    'natural_sciences',
+    'history',
+    'business_economics',
+    'languages_communication',
+  ]);
+
+  const BenchmarkTaskSchema = z.enum([
+    'diagnostic',
+    'curriculum',
+    'lesson',
+    'explanation',
+    'tutoring',
+    'practice',
+    'assessment',
+    'misconception',
+    'retention',
+    'subject_neutrality',
+  ]);
+
+  const RunBenchmarkSchema = z.object({
+    targets: z
+      .array(
+        z.object({
+          configId: z.string().trim().min(1).max(128),
+          model: z.string().trim().min(1).max(160).optional(),
+        })
+      )
+      .min(1)
+      .max(4),
+    caseIds: z.array(z.string().trim().min(1).max(128)).max(200).optional(),
+    domains: z.array(BenchmarkDomainSchema).max(6).optional(),
+    tasks: z.array(BenchmarkTaskSchema).max(10).optional(),
+    adversarialOnly: z.boolean().optional(),
+    limit: z.number().int().min(1).max(200).optional(),
+    repetitions: z.number().int().min(1).max(10).optional(),
+    executionMode: z.enum(['live_provider', 'mocked_provider']).optional(),
+    confirmLiveExecution: z.boolean().optional(),
+    judgeTarget: z
+      .object({
+        configId: z.string().trim().min(1).max(128),
+        model: z.string().trim().min(1).max(160).optional(),
+      })
+      .nullable()
+      .optional(),
+    judgeTargets: z
+      .array(
+        z.object({
+          configId: z.string().trim().min(1).max(128),
+          model: z.string().trim().min(1).max(160).optional(),
+        })
+      )
+      .max(3)
+      .optional(),
+  });
+
+  function isBenchmarkAuthorized(req: Request): boolean {
+    if (req.learner?.isAdmin || req.learner?.isReviewer) return true;
+    if (
+      !isProductionEnvironment() &&
+      req.learner?.authMode === 'local_workspace'
+    ) {
+      return true;
+    }
+    return false;
+  }
+
+  apiRouter.get(
+    '/ai/benchmarks',
+    asyncHandler(async (req, res) => {
+      if (!isBenchmarkAuthorized(req)) {
+        res.status(403).json({
+          error:
+            'Forbidden: administrator or authorized evaluator privileges are required to view AI quality benchmarks.',
+          code: 'FORBIDDEN',
+        });
+        return;
+      }
+      const uid = req.learner?.uid ?? 'user-primary';
+      const modeParam =
+        req.query.mode === 'live_provider' ||
+        req.query.mode === 'mocked_provider'
+          ? req.query.mode
+          : undefined;
+      const runs = listBenchmarkRunsForUser(uid);
+      const auditTrail = listBenchmarkAuditTrailForUser(uid);
+      res.json(
+        buildBenchmarkDashboard(runs, {
+          executionModeFilter: modeParam,
+          auditTrail,
+        })
+      );
+    })
+  );
+
+  apiRouter.post(
+    '/ai/benchmarks/estimate',
+    asyncHandler(async (req, res) => {
+      if (!isBenchmarkAuthorized(req)) {
+        res.status(403).json({
+          error:
+            'Forbidden: administrator or authorized evaluator privileges are required to estimate AI quality benchmarks.',
+          code: 'FORBIDDEN',
+        });
+        return;
+      }
+
+      const parsed = RunBenchmarkSchema.safeParse(req.body ?? {});
+      if (!parsed.success) {
+        res.status(400).json({
+          error: 'Invalid benchmark estimate payload.',
+          details: parsed.error.issues.map(
+            (i) => `${i.path.join('.')}: ${i.message}`
+          ),
+        });
+        return;
+      }
+
+      const uid = req.learner?.uid ?? 'user-primary';
+      const cases = filterBenchmarkCases({
+        caseIds: parsed.data.caseIds,
+        domains: parsed.data.domains,
+        tasks: parsed.data.tasks,
+        adversarialOnly: parsed.data.adversarialOnly,
+        limit: parsed.data.limit,
+      });
+
+      const resolvedTargets: { provider: import('../../shared/types').AIProviderType; model: string }[] = [];
+      for (const t of parsed.data.targets) {
+        const found = resolveSavedProviderConfigById(uid, t.configId);
+        if (!found) {
+          res.status(404).json({
+            error: `Saved AI provider configuration "${t.configId}" not found.`,
+          });
+          return;
+        }
+        resolvedTargets.push({
+          provider: found.provider,
+          model: t.model?.trim() || found.model,
+        });
+      }
+
+      const judgeListInput = [
+        ...(parsed.data.judgeTargets ?? []),
+        ...(parsed.data.judgeTarget ? [parsed.data.judgeTarget] : []),
+      ];
+      const resolvedJudges: { provider: import('../../shared/types').AIProviderType; model: string }[] = [];
+      for (const j of judgeListInput) {
+        const found = resolveSavedProviderConfigById(uid, j.configId);
+        if (found) {
+          resolvedJudges.push({
+            provider: found.provider,
+            model: j.model?.trim() || found.model,
+          });
+        }
+      }
+
+      const repo = getRepositoryForRequest(req);
+      const [quota, todayRecords] = await Promise.all([
+        repo.getAIUsageQuota(),
+        repo.listAIUsageRecords({ sinceIso: getUtcDayStartIso(), limit: 500 }),
+      ]);
+
+      const estimate = estimateBenchmarkRunCostAndQuota({
+        cases,
+        targets: resolvedTargets,
+        repetitions: parsed.data.repetitions ?? 1,
+        judgeTargets: resolvedJudges,
+        quota,
+        todayRecords,
+      });
+
+      res.json({ estimate });
+    })
+  );
+
+  apiRouter.post(
+    '/ai/benchmarks/run',
+    asyncHandler(async (req, res) => {
+      if (!isBenchmarkAuthorized(req)) {
+        res.status(403).json({
+          error:
+            'Forbidden: administrator or authorized evaluator privileges are required to run AI quality benchmarks.',
+          code: 'FORBIDDEN',
+        });
+        return;
+      }
+
+      const parsed = RunBenchmarkSchema.safeParse(req.body ?? {});
+      if (!parsed.success) {
+        res.status(400).json({
+          error: 'Invalid benchmark run payload.',
+          details: parsed.error.issues.map(
+            (i) => `${i.path.join('.')}: ${i.message}`
+          ),
+        });
+        return;
+      }
+
+      const uid = req.learner?.uid ?? 'user-primary';
+      const evaluatorEmail = req.learner?.email ?? `${uid}@local`;
+      const cases = filterBenchmarkCases({
+        caseIds: parsed.data.caseIds,
+        domains: parsed.data.domains,
+        tasks: parsed.data.tasks,
+        adversarialOnly: parsed.data.adversarialOnly,
+        limit: parsed.data.limit,
+      });
+
+      if (cases.length === 0) {
+        res.status(400).json({
+          error: 'No benchmark cases matched the selected filter.',
+        });
+        return;
+      }
+
+      const repetitions = parsed.data.repetitions ?? 1;
+      const effectiveMode =
+        parsed.data.executionMode ??
+        (options?.aiProviderFetch ? 'mocked_provider' : 'live_provider');
+
+      // Controlled live provider execution requires explicit confirmation
+      if (
+        effectiveMode === 'live_provider' &&
+        parsed.data.confirmLiveExecution !== true
+      ) {
+        appendBenchmarkAuditEntryForUser(uid, {
+          id: `bench-audit-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+          runId: 'blocked-unconfirmed-live',
+          action: 'benchmark_run_blocked',
+          actorUserId: uid,
+          actorEmail: evaluatorEmail,
+          executionMode: 'live_provider',
+          datasetVersion: BENCHMARK_SUITE_VERSION,
+          rubricVersion: BENCHMARK_RUBRIC_VERSION,
+          inputManifestHash: computeInputManifestHash(cases),
+          caseCount: cases.length,
+          repetitions,
+          targets: parsed.data.targets.map((t) => t.configId),
+          createdAt: new Date().toISOString(),
+        });
+        res.status(400).json({
+          error:
+            'Live provider benchmark execution requires explicit confirmation (`confirmLiveExecution: true`) after reviewing cost and quota estimates.',
+          code: 'LIVE_CONFIRMATION_REQUIRED',
+        });
+        return;
+      }
+
+      const targetInputs: BenchmarkTargetInput[] = [];
+      for (const t of parsed.data.targets) {
+        const resolved = resolveSavedProviderConfigById(uid, t.configId);
+        if (!resolved) {
+          res.status(404).json({
+            error: `Saved AI provider configuration "${t.configId}" not found for current evaluator.`,
+          });
+          return;
+        }
+        const effectiveModel = t.model?.trim() || resolved.model;
+        targetInputs.push({
+          spec: {
+            configId: t.configId,
+            label: resolved.label || resolved.provider,
+            provider: resolved.provider,
+            model: effectiveModel,
+          },
+          resolved: { ...resolved, model: effectiveModel },
+        });
+      }
+
+      const judgeInputs = [
+        ...(parsed.data.judgeTargets ?? []),
+        ...(parsed.data.judgeTarget ? [parsed.data.judgeTarget] : []),
+      ];
+      const judgeResolvedList = [];
+      for (const j of judgeInputs) {
+        const foundJudge = resolveSavedProviderConfigById(uid, j.configId);
+        if (!foundJudge) {
+          res.status(404).json({
+            error: `Judge provider configuration "${j.configId}" not found.`,
+          });
+          return;
+        }
+        judgeResolvedList.push({
+          ...foundJudge,
+          model: j.model?.trim() || foundJudge.model,
+        });
+      }
+
+      const repo = getRepositoryForRequest(req);
+      const run = await executeBenchmarkRun({
+        userId: uid,
+        evaluatorEmail,
+        executionMode: effectiveMode,
+        repetitions,
+        cases,
+        targets: targetInputs,
+        judgeResolvedList,
+        fetchImpl: options?.aiProviderFetch,
+        acquireGuardrail: async () => {
+          const quota = await repo.getAIUsageQuota();
+          const todayRecords = await repo.listAIUsageRecords({
+            sinceIso: getUtcDayStartIso(),
+            limit: 500,
+          });
+          assertDailyQuotaAvailable({ quota, todayRecords });
+          return acquireUserAIConcurrencySlot(uid, quota.maxConcurrentRequests);
+        },
+        recordUsage: (entry) => repo.recordAIUsage(entry),
+      });
+
+      saveBenchmarkRunForUser(uid, run);
+      appendBenchmarkAuditEntryForUser(uid, {
+        id: `bench-audit-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+        runId: run.id,
+        action: 'benchmark_run_executed',
+        actorUserId: uid,
+        actorEmail: evaluatorEmail,
+        executionMode: run.executionMode,
+        datasetVersion: run.suiteVersion,
+        rubricVersion: run.rubricVersion,
+        inputManifestHash: run.inputManifestHash,
+        caseCount: run.caseIds.length,
+        repetitions: run.repetitions,
+        targets: run.targets.map((t) => `${t.provider}/${t.model}`),
+        createdAt: run.completedAt,
+      });
+
+      const runs = listBenchmarkRunsForUser(uid);
+      const auditTrail = listBenchmarkAuditTrailForUser(uid);
+      res.status(201).json({
+        run,
+        dashboard: buildBenchmarkDashboard(runs, { auditTrail }),
+      });
+    })
+  );
+
+  // --- Phase 5.4: Dataset Audit, Expert Review Workflow, Human Scoring & Live Pilot ---
+
+  apiRouter.get(
+    '/ai/benchmarks/audit',
+    asyncHandler(async (req, res) => {
+      if (!isBenchmarkAuthorized(req)) {
+        res.status(403).json({
+          error:
+            'Forbidden: administrator or authorized evaluator privileges are required to audit benchmark datasets.',
+          code: 'FORBIDDEN',
+        });
+        return;
+      }
+      const uid = req.learner?.uid ?? 'user-primary';
+      const reviews = listCaseReviewsForUser(uid);
+      const effectiveCases = applyCaseReviewsToCases(
+        getAllBenchmarkCases(),
+        reviews
+      );
+      res.json({ audit: auditBenchmarkDataset(effectiveCases) });
+    })
+  );
+
+  const CaseReviewSchema = z.object({
+    decision: z.enum(['approved', 'rejected', 'needs_revision']),
+    approveReferenceAnswer: z.boolean().default(false),
+    rationale: z.string().trim().min(5).max(1200),
+    disagreements: z.string().trim().max(800).nullable().optional(),
+    updatedKeyPoints: z.array(z.string().trim().min(1).max(200)).max(12).optional(),
+    updatedAlternatives: z.array(z.string().trim().min(1).max(200)).max(12).optional(),
+  });
+
+  apiRouter.post(
+    '/ai/benchmarks/cases/:caseId/review',
+    asyncHandler(async (req, res) => {
+      if (!isBenchmarkAuthorized(req)) {
+        res.status(403).json({
+          error:
+            'Forbidden: administrator or authorized evaluator privileges are required to review benchmark cases.',
+          code: 'FORBIDDEN',
+        });
+        return;
+      }
+      const parsed = CaseReviewSchema.safeParse(req.body ?? {});
+      if (!parsed.success) {
+        res.status(400).json({
+          error: 'Invalid benchmark case review payload.',
+          details: parsed.error.issues.map(
+            (i) => `${i.path.join('.')}: ${i.message}`
+          ),
+        });
+        return;
+      }
+      const uid = req.learner?.uid ?? 'user-primary';
+      const email = req.learner?.email ?? `${uid}@local`;
+      const caseId = String(req.params.caseId);
+      const existingReviews = listCaseReviewsForUser(uid);
+      const effectiveCases = applyCaseReviewsToCases(
+        getAllBenchmarkCases(),
+        existingReviews
+      );
+      const targetCase = effectiveCases.find((c) => c.id === caseId);
+      if (!targetCase) {
+        res.status(404).json({ error: `Benchmark case "${caseId}" not found.` });
+        return;
+      }
+
+      const review = recordCaseReviewDecision({
+        ownerUserId: uid,
+        benchCase: targetCase,
+        decision: parsed.data.decision,
+        approveReferenceAnswer: parsed.data.approveReferenceAnswer,
+        reviewerUserId: uid,
+        reviewerEmail: email,
+        rationale: parsed.data.rationale,
+        disagreements: parsed.data.disagreements ?? null,
+        updatedKeyPoints: parsed.data.updatedKeyPoints,
+        updatedAlternatives: parsed.data.updatedAlternatives,
+      });
+
+      const updatedReviews = listCaseReviewsForUser(uid);
+      const updatedCases = applyCaseReviewsToCases(
+        getAllBenchmarkCases(),
+        updatedReviews
+      );
+      res.status(201).json({
+        review,
+        updatedCase: updatedCases.find((c) => c.id === caseId),
+        audit: auditBenchmarkDataset(updatedCases),
+      });
+    })
+  );
+
+  const HumanScoreSchema = z.object({
+    caseId: z.string().trim().min(1).max(128),
+    provider: AIProviderTypeSchema,
+    model: z.string().trim().min(1).max(160),
+    repetitionIndex: z.number().int().min(1).max(10).default(1),
+    overallScore: z.number().min(0).max(100),
+    rubricDimensionScores: z
+      .array(
+        z.object({
+          dimension: z.string().trim().min(2).max(80),
+          score: z.number().min(0).max(100),
+          notes: z.string().trim().max(400),
+        })
+      )
+      .max(6)
+      .default([]),
+    rationale: z.string().trim().min(5).max(1200),
+    disagreementFlag: z.boolean().default(false),
+  });
+
+  apiRouter.get(
+    '/ai/benchmarks/reviews',
+    asyncHandler(async (req, res) => {
+      if (!isBenchmarkAuthorized(req)) {
+        res.status(403).json({
+          error:
+            'Forbidden: administrator or authorized evaluator privileges are required to view expert benchmark reviews.',
+          code: 'FORBIDDEN',
+        });
+        return;
+      }
+      const uid = req.learner?.uid ?? 'user-primary';
+      const runs = listBenchmarkRunsForUser(uid);
+      const caseReviews = listCaseReviewsForUser(uid);
+      const humanScores = listHumanScoresForUser(uid);
+      const reliability = computeHumanVsAiReliability(runs, humanScores);
+      res.json({ caseReviews, humanScores, reliability });
+    })
+  );
+
+  apiRouter.post(
+    '/ai/benchmarks/runs/:runId/human-score',
+    asyncHandler(async (req, res) => {
+      if (!isBenchmarkAuthorized(req)) {
+        res.status(403).json({
+          error:
+            'Forbidden: administrator or authorized evaluator privileges are required to score benchmark responses.',
+          code: 'FORBIDDEN',
+        });
+        return;
+      }
+      const parsed = HumanScoreSchema.safeParse(req.body ?? {});
+      if (!parsed.success) {
+        res.status(400).json({
+          error: 'Invalid human score payload.',
+          details: parsed.error.issues.map(
+            (i) => `${i.path.join('.')}: ${i.message}`
+          ),
+        });
+        return;
+      }
+      const uid = req.learner?.uid ?? 'user-primary';
+      const email = req.learner?.email ?? `${uid}@local`;
+      const runId = String(req.params.runId);
+      const runs = listBenchmarkRunsForUser(uid);
+      const targetRun = runs.find((r) => r.id === runId);
+      if (!targetRun) {
+        res.status(404).json({ error: `Benchmark run "${runId}" not found.` });
+        return;
+      }
+
+      const humanScore = recordHumanResponseScore({
+        ownerUserId: uid,
+        entry: {
+          runId,
+          caseId: parsed.data.caseId,
+          provider: parsed.data.provider,
+          model: parsed.data.model,
+          repetitionIndex: parsed.data.repetitionIndex,
+          reviewerUserId: uid,
+          reviewerEmail: email,
+          overallScore: parsed.data.overallScore,
+          rubricDimensionScores: parsed.data.rubricDimensionScores,
+          rationale: parsed.data.rationale,
+          disagreementFlag: parsed.data.disagreementFlag,
+        },
+      });
+
+      const humanScores = listHumanScoresForUser(uid);
+      const reliability = computeHumanVsAiReliability(runs, humanScores);
+      res.status(201).json({ humanScore, reliability });
+    })
+  );
+
+  const PilotSchema = z.object({
+    caseIds: z.array(z.string().trim().min(1).max(128)).max(30).optional(),
+    domains: z.array(BenchmarkDomainSchema).max(6).optional(),
+    limit: z.number().int().min(1).max(30).default(6),
+    repetitions: z.number().int().min(1).max(5).default(1),
+    curatedOnly: z.boolean().default(true),
+    executionMode: z.enum(['live_provider', 'mocked_provider']).optional(),
+    confirmLiveExecution: z.boolean().optional(),
+    judgeTarget: z
+      .object({
+        configId: z.string().trim().min(1).max(128),
+        model: z.string().trim().min(1).max(160).optional(),
+      })
+      .nullable()
+      .optional(),
+  });
+
+  apiRouter.post(
+    '/ai/benchmarks/pilot',
+    asyncHandler(async (req, res) => {
+      if (!isBenchmarkAuthorized(req)) {
+        res.status(403).json({
+          error:
+            'Forbidden: administrator or authorized evaluator privileges are required to execute a provider pilot.',
+          code: 'FORBIDDEN',
+        });
+        return;
+      }
+      const parsed = PilotSchema.safeParse(req.body ?? {});
+      if (!parsed.success) {
+        res.status(400).json({
+          error: 'Invalid live provider pilot payload.',
+          details: parsed.error.issues.map(
+            (i) => `${i.path.join('.')}: ${i.message}`
+          ),
+        });
+        return;
+      }
+
+      const uid = req.learner?.uid ?? 'user-primary';
+      const evaluatorEmail = req.learner?.email ?? `${uid}@local`;
+      const effectiveMode =
+        parsed.data.executionMode ??
+        (options?.aiProviderFetch ? 'mocked_provider' : 'live_provider');
+
+      if (
+        effectiveMode === 'live_provider' &&
+        parsed.data.confirmLiveExecution !== true
+      ) {
+        res.status(400).json({
+          error:
+            'Live provider pilot requires explicit confirmation (`confirmLiveExecution: true`).',
+          code: 'LIVE_CONFIRMATION_REQUIRED',
+        });
+        return;
+      }
+
+      const { targets, providerStatuses } = resolvePilotProviderTargets(uid);
+      const existingRuns = listBenchmarkRunsForUser(uid);
+      const auditTrail = listBenchmarkAuditTrailForUser(uid);
+
+      if (targets.length === 0) {
+        res.json({
+          pilotId: `pilot-${Date.now()}`,
+          suiteVersion: BENCHMARK_SUITE_VERSION,
+          rubricVersion: BENCHMARK_RUBRIC_VERSION,
+          executionMode: effectiveMode,
+          providerStatuses,
+          run: null,
+          dashboard: buildBenchmarkDashboard(existingRuns, { auditTrail }),
+        });
+        return;
+      }
+
+      const cases = filterBenchmarkCases({
+        caseIds: parsed.data.caseIds,
+        domains: parsed.data.domains,
+        curatedOnly: parsed.data.curatedOnly,
+        limit: parsed.data.limit,
+      });
+
+      const judgeResolvedList = [];
+      if (parsed.data.judgeTarget) {
+        const foundJudge = resolveSavedProviderConfigById(
+          uid,
+          parsed.data.judgeTarget.configId
+        );
+        if (foundJudge) {
+          judgeResolvedList.push({
+            ...foundJudge,
+            model: parsed.data.judgeTarget.model?.trim() || foundJudge.model,
+          });
+        }
+      }
+
+      const repo = getRepositoryForRequest(req);
+      const run = await executeBenchmarkRun({
+        userId: uid,
+        evaluatorEmail,
+        executionMode: effectiveMode,
+        repetitions: parsed.data.repetitions,
+        cases,
+        targets,
+        judgeResolvedList,
+        fetchImpl: options?.aiProviderFetch,
+        acquireGuardrail: async () => {
+          const quota = await repo.getAIUsageQuota();
+          const todayRecords = await repo.listAIUsageRecords({
+            sinceIso: getUtcDayStartIso(),
+            limit: 500,
+          });
+          assertDailyQuotaAvailable({ quota, todayRecords });
+          return acquireUserAIConcurrencySlot(uid, quota.maxConcurrentRequests);
+        },
+        recordUsage: (entry) => repo.recordAIUsage(entry),
+      });
+
+      saveBenchmarkRunForUser(uid, run);
+      appendBenchmarkAuditEntryForUser(uid, {
+        id: `bench-audit-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+        runId: run.id,
+        action: 'benchmark_run_executed',
+        actorUserId: uid,
+        actorEmail: evaluatorEmail,
+        executionMode: run.executionMode,
+        datasetVersion: run.suiteVersion,
+        rubricVersion: run.rubricVersion,
+        inputManifestHash: run.inputManifestHash,
+        caseCount: run.caseIds.length,
+        repetitions: run.repetitions,
+        targets: run.targets.map((t) => `${t.provider}/${t.model}`),
+        createdAt: run.completedAt,
+      });
+
+      const nextRuns = listBenchmarkRunsForUser(uid);
+      const nextAudit = listBenchmarkAuditTrailForUser(uid);
+      res.status(201).json({
+        pilotId: `pilot-${run.id}`,
+        suiteVersion: run.suiteVersion,
+        rubricVersion: run.rubricVersion,
+        executionMode: run.executionMode,
+        providerStatuses,
+        run,
+        dashboard: buildBenchmarkDashboard(nextRuns, { auditTrail: nextAudit }),
+      });
+    })
+  );
 
 apiRouter.get(
   '/workspace',
@@ -700,14 +1984,22 @@ apiRouter.get(
 apiRouter.patch(
   '/profile',
   asyncHandler(async (req, res) => {
+    const parsed = UpdateProfileSchema.safeParse(req.body ?? {});
+    if (!parsed.success) {
+      res.status(400).json({
+        error: 'Invalid profile update payload.',
+        details: parsed.error.issues.map((i) => `${i.path.join('.')}: ${i.message}`),
+      });
+      return;
+    }
     const repo = getRepositoryForRequest(req);
     const { experienceLevel, primaryRole, weeklyHoursAvailable, preferredApproach } =
-      req.body ?? {};
+      parsed.data;
     const updated = await repo.updateProfile({
       ...(experienceLevel ? { experienceLevel } : {}),
       ...(primaryRole ? { primaryRole } : {}),
       ...(typeof weeklyHoursAvailable === 'number'
-        ? { weeklyHoursAvailable: Math.max(1, Math.min(60, weeklyHoursAvailable)) }
+        ? { weeklyHoursAvailable: Math.round(weeklyHoursAvailable) }
         : {}),
       ...(preferredApproach ? { preferredApproach } : {}),
     });
@@ -785,9 +2077,17 @@ apiRouter.post(
 apiRouter.put(
   '/paths/:pathId',
   asyncHandler(async (req, res) => {
+    const parsed = UpdatePathSchema.safeParse(req.body ?? {});
+    if (!parsed.success) {
+      res.status(400).json({
+        error: 'Invalid learning path update payload.',
+        details: parsed.error.issues.map((i) => `${i.path.join('.')}: ${i.message}`),
+      });
+      return;
+    }
     const repo = getRepositoryForRequest(req);
     const { pathId } = req.params;
-    const patch = req.body as Partial<LearningPath> & { approve?: boolean };
+    const patch = parsed.data;
     const snap = await repo.getSnapshot();
     if (!snap.learningPaths.some((p) => p.id === pathId)) {
       res.status(404).json({ error: 'Learning path not found for active learner.' });
@@ -799,7 +2099,7 @@ apiRouter.put(
         ...existing,
         ...(patch.title ? { title: patch.title } : {}),
         ...(patch.overallObjective ? { overallObjective: patch.overallObjective } : {}),
-        ...(patch.milestones ? { milestones: patch.milestones } : {}),
+        ...(patch.milestones ? { milestones: patch.milestones as LearningPath['milestones'] } : {}),
         ...(patch.status ? { status: patch.status } : {}),
       };
       if (patch.approve) {
@@ -2043,18 +3343,27 @@ apiRouter.post(
 apiRouter.post(
   '/lessons/progress',
   asyncHandler(async (req, res) => {
-    const repo = getRepositoryForRequest(req);
-    const { learningPathId, lessonId, completed, timeSpentMinutes } =
-      req.body ?? {};
-    if (!learningPathId || !lessonId || typeof completed !== 'boolean') {
-      res
-        .status(400)
-        .json({ error: 'learningPathId, lessonId, and completed boolean are required.' });
+    const parsed = LessonProgressSchema.safeParse(req.body ?? {});
+    if (!parsed.success) {
+      res.status(400).json({
+        error: 'Invalid lesson progress payload.',
+        details: parsed.error.issues.map((i) => `${i.path.join('.')}: ${i.message}`),
+      });
       return;
     }
+    const repo = getRepositoryForRequest(req);
+    const { learningPathId, lessonId, completed, timeSpentMinutes } = parsed.data;
     const snap = await repo.getSnapshot();
-    if (!snap.learningPaths.some((p) => p.id === learningPathId)) {
+    const targetPath = snap.learningPaths.find((p) => p.id === learningPathId);
+    if (!targetPath) {
       res.status(404).json({ error: 'Learning path not found for active learner.' });
+      return;
+    }
+    const lessonExistsInPath = targetPath.milestones.some((ms) =>
+      ms.modules.some((mod) => mod.lessons.some((l) => l.id === lessonId))
+    );
+    if (!lessonExistsInPath) {
+      res.status(404).json({ error: 'Lesson not found in the specified learning path.' });
       return;
     }
     const record = await repo.toggleLessonComplete(
@@ -2259,24 +3568,25 @@ apiRouter.post(
 apiRouter.post(
   '/reviews/:scheduleId/submit',
   asyncHandler(async (req, res) => {
+    const parsed = LegacyReviewSubmitSchema.safeParse(req.body ?? {});
+    if (!parsed.success) {
+      res.status(400).json({
+        error: 'Invalid review submission payload.',
+        details: parsed.error.issues.map((i) => `${i.path.join('.')}: ${i.message}`),
+      });
+      return;
+    }
+
     const repo = getRepositoryForRequest(req);
     const { scheduleId } = req.params;
     const {
       format,
       prompt,
       expectedCriteria,
-      rubric,
       learnerAnswer,
       assisted,
       sessionId,
-    } = req.body ?? {};
-
-    if (!prompt || typeof learnerAnswer !== 'string') {
-      res
-        .status(400)
-        .json({ error: 'prompt and learnerAnswer are required.' });
-      return;
-    }
+    } = parsed.data;
 
     const snapshot = await repo.getSnapshot();
     const schedule = snapshot.reviewSchedules.find((s) => s.id === scheduleId);
@@ -2295,29 +3605,27 @@ apiRouter.post(
     const validFormat: ReviewFormat =
       format === 'applied_scenario' ? 'applied_scenario' : 'quick_recall';
 
+    // Always enforce the server-side grading rubric rather than trusting client-supplied rubric text.
+    const serverRubric = `Grade strictly on conceptual accuracy, core invariants, reasoning depth, and trade-offs for "${competency.title}". Do not award passing credit for empty, vague, or keyword-stuffing answers.`;
+
     const grade = await evaluateRetentionAttempt({
       competency,
       format: validFormat,
-      prompt: String(prompt),
-      expectedCriteria: Array.isArray(expectedCriteria)
-        ? expectedCriteria.map(String)
-        : [`Explain core invariant for ${competency.title}`],
-      rubric:
-        typeof rubric === 'string' && rubric.trim()
-          ? rubric
-          : 'Grade strictly on technical accuracy, invariants, and trade-offs.',
+      prompt,
+      expectedCriteria:
+        expectedCriteria && expectedCriteria.length > 0
+          ? expectedCriteria
+          : [`Explain core invariant for ${competency.title}`],
+      rubric: serverRubric,
       learnerAnswer,
       client: options?.retentionAiClient,
     });
 
-    const normalizedSessionId =
-      typeof sessionId === 'string' && sessionId.trim()
-        ? sessionId.trim()
-        : undefined;
+    const normalizedSessionId = sessionId;
     const recorded = await repo.recordRetentionReview({
       scheduleId,
       format: validFormat,
-      prompt: String(prompt),
+      prompt,
       learnerAnswer,
       scorePercent: grade.scorePercent,
       passed: grade.passed,
@@ -3195,6 +4503,69 @@ apiRouter.post(
   })
 );
 
+const LabHintRequestSchema = z.object({
+  exerciseId: z.string().trim().min(1).max(128),
+  language: z.enum(['javascript', 'typescript', 'python', 'go', 'csharp']),
+  files: z
+    .array(
+      z.object({
+        name: z.string().trim().min(1).max(160),
+        content: z.string().max(40_000),
+        language: z
+          .enum(['javascript', 'typescript', 'python', 'go', 'csharp'])
+          .optional(),
+      })
+    )
+    .min(1)
+    .max(20),
+  hintLevel: z.union([z.literal(1), z.literal(2), z.literal(3)]),
+  previousHints: z.array(z.string().max(1600)).max(6).optional(),
+  failedTestNames: z.array(z.string().max(240)).max(30).optional(),
+  latestErrorOutput: z.string().max(4000).optional(),
+  learnerQuestion: z.string().trim().max(600).optional(),
+});
+
+apiRouter.post(
+  '/labs/hint',
+  asyncHandler(async (req, res) => {
+    const parsed = LabHintRequestSchema.safeParse(req.body ?? {});
+    if (!parsed.success) {
+      res.status(400).json({
+        error: 'Invalid lab hint request payload.',
+        details: parsed.error.issues.map(
+          (i) => `${i.path.join('.')}: ${i.message}`
+        ),
+      });
+      return;
+    }
+
+    const exercise = findExerciseById(parsed.data.exerciseId);
+    if (!exercise) {
+      res.status(404).json({ error: 'Coding lab exercise not found.' });
+      return;
+    }
+
+    const hint = await generateLabHint({
+      exerciseTitle: exercise.title,
+      exerciseDescription: exercise.description,
+      instructions: exercise.instructions,
+      language: parsed.data.language,
+      files: parsed.data.files.map((f) => ({
+        name: f.name,
+        content: f.content,
+        language: f.language ?? parsed.data.language,
+      })),
+      hintLevel: parsed.data.hintLevel,
+      previousHints: parsed.data.previousHints,
+      failedTestNames: parsed.data.failedTestNames,
+      latestErrorOutput: parsed.data.latestErrorOutput,
+      learnerQuestion: parsed.data.learnerQuestion,
+    });
+
+    res.json({ hint });
+  })
+);
+
 // --- Stage 4: Reference Chunks (RAG / pgvector-ready) ---
 
 apiRouter.get(
@@ -3222,12 +4593,34 @@ apiRouter.get(
 apiRouter.post(
   '/reference-chunks',
   asyncHandler(async (req, res) => {
-    const repo = getRepositoryForRequest(req);
-    const chunks = Array.isArray(req.body?.chunks) ? req.body.chunks : [];
-    if (chunks.length === 0) {
-      res.status(400).json({ error: 'chunks array is required.' });
+    if (
+      (shouldRequireAuthentication() ||
+        req.learner?.authMode === 'firebase_authenticated') &&
+      !req.learner?.isAdmin &&
+      !req.learner?.isReviewer
+    ) {
+      res.status(403).json({
+        error: 'Reviewer or admin privileges required to modify reference chunks.',
+        code: 'REVIEWER_REQUIRED',
+      });
       return;
     }
+
+    const parsed = UpsertReferenceChunksSchema.safeParse(req.body ?? {});
+    if (!parsed.success) {
+      res.status(400).json({
+        error: 'Invalid reference chunks payload.',
+        details: parsed.error.issues.map((i) => `${i.path.join('.')}: ${i.message}`),
+      });
+      return;
+    }
+
+    const repo = getRepositoryForRequest(req);
+    const nowIso = new Date().toISOString();
+    const chunks = parsed.data.chunks.map((c) => ({
+      ...c,
+      createdAt: c.createdAt ?? nowIso,
+    }));
     const saved = await repo.upsertReferenceChunks(chunks);
     res.status(201).json({ chunks: saved });
   })

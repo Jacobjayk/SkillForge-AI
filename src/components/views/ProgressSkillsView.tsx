@@ -17,6 +17,7 @@ import {
   COMPETENCY_LABELS,
   EVIDENCE_DIMENSION_LABELS,
   createDefaultDimensionScores,
+  resolveAuthoritativeCompetencyStatus,
 } from '../../utils/progression';
 import { classifyScheduleStatus } from '../../utils/retention';
 
@@ -77,12 +78,17 @@ export function ProgressSkillsView({
     return st === 'overdue' || st === 'due';
   }).length;
 
-  const verifiedCount = workspace.competencies.filter(
-    (c) =>
-      c.status === 'demonstrated_independently' ||
-      c.status === 'demonstrated_repeatedly' ||
-      c.status === 'mastered'
-  ).length;
+  const verifiedCount = workspace.competencies.filter((c) => {
+    const effectiveStatus = resolveAuthoritativeCompetencyStatus(
+      c,
+      workspace.knowledgeNodes
+    );
+    return (
+      effectiveStatus === 'demonstrated_independently' ||
+      effectiveStatus === 'demonstrated_repeatedly' ||
+      effectiveStatus === 'mastered'
+    );
+  }).length;
   const verifiedPercent =
     workspace.competencies.length > 0
       ? Math.round((verifiedCount / workspace.competencies.length) * 100)
@@ -214,19 +220,23 @@ export function ProgressSkillsView({
             </div>
           ) : (
             workspace.competencies.map((comp) => {
+              const effectiveStatus = resolveAuthoritativeCompetencyStatus(
+                comp,
+                workspace.knowledgeNodes
+              );
               const dims = {
                 ...createDefaultDimensionScores(0),
                 ...(comp.dimensionScores ?? {}),
               };
               const isExpanded = expandedCompId === comp.id;
               const isStrong =
-                comp.status === 'mastered' ||
-                comp.status === 'demonstrated_repeatedly' ||
-                comp.status === 'demonstrated_independently';
+                effectiveStatus === 'mastered' ||
+                effectiveStatus === 'demonstrated_repeatedly' ||
+                effectiveStatus === 'demonstrated_independently';
               const isDeveloping =
-                comp.status === 'practising' ||
-                comp.status === 'demonstrated_with_assistance' ||
-                comp.status === 'demonstrated_with_guidance';
+                effectiveStatus === 'practising' ||
+                effectiveStatus === 'demonstrated_with_assistance' ||
+                effectiveStatus === 'demonstrated_with_guidance';
 
               return (
                 <div key={comp.id} className="p-5 space-y-4">
@@ -248,7 +258,7 @@ export function ProgressSkillsView({
                                 : 'text-slate-400'
                           }
                         >
-                          {COMPETENCY_LABELS[comp.status]}
+                          {COMPETENCY_LABELS[effectiveStatus]}
                         </span>
                       </div>
                       <h2 className="text-base font-semibold text-white">
@@ -258,7 +268,7 @@ export function ProgressSkillsView({
                         {comp.description}
                       </p>
                       <p className="text-xs text-slate-400">
-                        {getImprovementGuidance(comp.status)}
+                        {getImprovementGuidance(effectiveStatus)}
                       </p>
                     </div>
 

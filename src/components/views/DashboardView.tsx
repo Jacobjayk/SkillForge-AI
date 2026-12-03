@@ -22,6 +22,7 @@ import {
 import {
   COMPETENCY_LABELS,
   calculatePathProgress,
+  resolveAuthoritativeCompetencyStatus,
 } from '../../utils/progression';
 import { classifyScheduleStatus } from '../../utils/retention';
 
@@ -66,14 +67,19 @@ export function DashboardView({
   const orchestratorQueue = orchestratorPlan?.recommendations ?? [];
   const progressionGates = orchestratorPlan?.progressionGates ?? [];
 
-  const demonstratedCount = workspace.competencies.filter(
-    (c) =>
-      c.status === 'demonstrated_independently' ||
-      c.status === 'demonstrated_repeatedly' ||
-      c.status === 'mastered' ||
-      c.status === 'demonstrated_with_assistance' ||
-      c.status === 'demonstrated_with_guidance'
-  ).length;
+  const demonstratedCount = workspace.competencies.filter((c) => {
+    const effectiveStatus = resolveAuthoritativeCompetencyStatus(
+      c,
+      workspace.knowledgeNodes
+    );
+    return (
+      effectiveStatus === 'demonstrated_independently' ||
+      effectiveStatus === 'demonstrated_repeatedly' ||
+      effectiveStatus === 'mastered' ||
+      effectiveStatus === 'demonstrated_with_assistance' ||
+      effectiveStatus === 'demonstrated_with_guidance'
+    );
+  }).length;
   const passedAssessmentsCount = workspace.assessmentResults.filter(
     (r) => r.passed
   ).length;

@@ -176,3 +176,225 @@ test('Drizzle relational schema and PostgreSQL SQL migration define matching tab
   assert.ok(sql.includes('CREATE EXTENSION IF NOT EXISTS vector'));
   assert.ok(pgSchema.reviewSchedules && pgSchema.labSubmissions && pgSchema.referenceDocumentChunks);
 });
+
+test('Phase 4.0 knowledge projection is authoritative for Competency.status across cramming, assisted projects, objective-only, failed transfer, active misconceptions, and legitimate mastery', async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'skillforge-mastery-'));
+  const dbPath = path.join(tmpDir, 'db.json');
+  const repo = new FileLearningRepository(dbPath);
+
+  try {
+    const snap0 = await repo.getSnapshot();
+    const targetComp = snap0.competencies[0];
+    assert.ok(targetComp);
+    const compId = targetComp.id;
+
+    // 1. Assisted high-scoring project -> never mastered
+    const assistedRes = await repo.recordCompetencyEvidence({
+      competencyId: compId,
+      sourceType: 'project',
+      sourceId: 'proj-assisted-1',
+      verificationType: 'ai_rubric',
+      assisted: true,
+      summary: 'Assisted project submission',
+      score: 98,
+      evidenceScope: 'mixed_or_practical',
+      sessionId: 'sess-assisted-1',
+    });
+    assert.notEqual(assistedRes.competency.status, 'mastered');
+    assert.equal(
+      assistedRes.competency.status,
+      assistedRes.knowledgeNode.legacyStatusProjection
+    );
+
+    // 2. Objective-only 100% evidence -> never mastered
+    const objRes = await repo.recordCompetencyEvidence({
+      competencyId: compId,
+      sourceType: 'assessment',
+      sourceId: 'obj-1',
+      verificationType: 'deterministic',
+      assisted: false,
+      summary: 'Objective-only quiz',
+      score: 100,
+      evidenceScope: 'objective_only',
+      sessionId: 'sess-obj-1',
+    });
+    assert.notEqual(objRes.competency.status, 'mastered');
+    assert.equal(
+      objRes.competency.status,
+      objRes.knowledgeNode.legacyStatusProjection
+    );
+
+    // 3. Crammed assessments (< 18h apart) -> never mastered
+    const cram1 = await repo.recordCompetencyEvidence({
+      competencyId: compId,
+      sourceType: 'assessment',
+      sourceId: 'cram-1',
+      verificationType: 'ai_rubric',
+      assisted: false,
+      summary: 'First independent assessment',
+      score: 96,
+      evidenceScope: 'mixed_or_practical',
+      dimension: 'practical_implementation',
+      sessionId: 'sess-cram-1',
+    });
+    const cram2 = await repo.recordCompetencyEvidence({
+      competencyId: compId,
+      sourceType: 'assessment',
+      sourceId: 'cram-2',
+      verificationType: 'ai_rubric',
+      assisted: false,
+      summary: 'Crammed second assessment immediately after',
+      score: 97,
+      evidenceScope: 'mixed_or_practical',
+      dimension: 'transfer_unfamiliar',
+      sessionId: 'sess-cram-2',
+    });
+    assert.notEqual(cram1.competency.status, 'mastered');
+    assert.notEqual(cram2.competency.status, 'mastered');
+    assert.equal(cram2.competency.status, cram2.knowledgeNode.legacyStatusProjection);
+
+    // 4. Failed transfer -> blocks mastery and syncs Competency.status
+    const failedTransfer = await repo.recordCompetencyEvidence({
+      competencyId: compId,
+      sourceType: 'assessment',
+      sourceId: 'transfer-fail-1',
+      verificationType: 'ai_rubric',
+      assisted: false,
+      summary: 'Failed transfer scenario',
+      score: 40,
+      passed: false,
+      evidenceScope: 'mixed_or_practical',
+      dimension: 'transfer_unfamiliar',
+      sessionId: 'sess-transfer-fail',
+    });
+    assert.equal(failedTransfer.knowledgeNode.transferStatus, 'transfer_failing');
+    assert.notEqual(failedTransfer.competency.status, 'mastered');
+    assert.equal(
+      failedTransfer.competency.status,
+      failedTransfer.knowledgeNode.legacyStatusProjection
+    );
+
+    // 5. Spaced >= 18h independent rich evidence + transfer_established, BUT active misconception -> blocks mastery
+    const now = Date.now();
+    const t20hLater = new Date(now + 20 * 60 * 60 * 1000).toISOString();
+    const t21hLater = new Date(now + 21 * 60 * 60 * 1000).toISOString();
+
+    const misc = await repo.saveMisconception({
+      id: 'misc-test-1',
+      competencyId: compId,
+      learningPathId: targetComp.learningPathId,
+      label: 'Confuses at-least-once with exactly-once',
+      description: 'Assumed idempotency key is optional under retries.',
+      severity: 'high',
+      status: 'open',
+      occurrenceCount: 1,
+      detectedAt: new Date(now).toISOString(),
+      lastUpdatedAt: new Date(now).toISOString(),
+      resolvedAt: null,
+      sourceEvidenceId: 'transfer-fail-1',
+    });
+    assert.equal(misc.status, 'open');
+
+    await repo.recordCompetencyEvidence({
+      competencyId: compId,
+      sourceType: 'assessment',
+      sourceId: 'transfer-pass-1',
+      verificationType: 'ai_rubric',
+      assisted: false,
+      summary: 'Spaced transfer pass',
+      score: 95,
+      passed: true,
+      evidenceScope: 'mixed_or_practical',
+      dimension: 'transfer_unfamiliar',
+      sessionId: 'sess-spaced-transfer',
+    });
+    // Backdate cram-1 to 24h ago so sess-spaced-transfer is >= 18h after cram-1
+    const rawDb = JSON.parse(fs.readFileSync(dbPath, 'utf-8'));
+    const cram1Ev = rawDb.competencyEvidence.find(
+      (e: { sourceId: string }) => e.sourceId === 'cram-1'
+    );
+    cram1Ev.createdAt = new Date(now - 24 * 60 * 60 * 1000).toISOString();
+    const transferPassEv = rawDb.competencyEvidence.find(
+      (e: { sourceId: string }) => e.sourceId === 'transfer-pass-1'
+    );
+    transferPassEv.createdAt = t20hLater;
+    fs.writeFileSync(dbPath, JSON.stringify(rawDb, null, 2), 'utf-8');
+
+    const withActiveMisc = await repo.recomputeKnowledgeNode(compId, {
+      nowIso: t21hLater,
+    });
+    const snapWithMisc = await repo.getSnapshot();
+    const compWithMisc = snapWithMisc.competencies.find((c) => c.id === compId)!;
+    assert.notEqual(withActiveMisc.proficiency, 'mastered');
+    assert.notEqual(compWithMisc.status, 'mastered');
+    assert.equal(compWithMisc.status, withActiveMisc.legacyStatusProjection);
+
+    // 6. Resolve active misconception on a clean spaced competency with established transfer -> legitimate mastery across BOTH KnowledgeNode and Competency.status
+    const cleanComp = snap0.competencies[1] ?? targetComp;
+    const cleanId = cleanComp.id;
+    await repo.recordCompetencyEvidence({
+      competencyId: cleanId,
+      sourceType: 'assessment',
+      sourceId: 'legit-1',
+      verificationType: 'ai_rubric',
+      assisted: false,
+      summary: 'First spaced independent assessment',
+      score: 95,
+      passed: true,
+      evidenceScope: 'mixed_or_practical',
+      dimension: 'practical_implementation',
+      sessionId: 'sess-legit-1',
+    });
+    await repo.recordCompetencyEvidence({
+      competencyId: cleanId,
+      sourceType: 'assessment',
+      sourceId: 'legit-2',
+      verificationType: 'ai_rubric',
+      assisted: false,
+      summary: 'Second spaced independent transfer assessment',
+      score: 96,
+      passed: true,
+      evidenceScope: 'mixed_or_practical',
+      dimension: 'transfer_unfamiliar',
+      sessionId: 'sess-legit-2',
+    });
+    await repo.recordCompetencyEvidence({
+      competencyId: cleanId,
+      sourceType: 'retention_review',
+      sourceId: 'legit-3',
+      verificationType: 'ai_rubric',
+      assisted: false,
+      summary: 'Third spaced independent retention & transfer check',
+      score: 97,
+      passed: true,
+      evidenceScope: 'mixed_or_practical',
+      dimension: 'transfer_unfamiliar',
+      sessionId: 'sess-legit-3',
+    });
+    const rawDb2 = JSON.parse(fs.readFileSync(dbPath, 'utf-8'));
+    const legit1Ev = rawDb2.competencyEvidence.find(
+      (e: { sourceId: string }) => e.sourceId === 'legit-1'
+    );
+    legit1Ev.createdAt = new Date(now - 24 * 60 * 60 * 1000).toISOString();
+    const legit2Ev = rawDb2.competencyEvidence.find(
+      (e: { sourceId: string }) => e.sourceId === 'legit-2'
+    );
+    legit2Ev.createdAt = t20hLater;
+    const legit3Ev = rawDb2.competencyEvidence.find(
+      (e: { sourceId: string }) => e.sourceId === 'legit-3'
+    );
+    legit3Ev.createdAt = t21hLater;
+    fs.writeFileSync(dbPath, JSON.stringify(rawDb2, null, 2), 'utf-8');
+
+    const legitMasteryNode = await repo.recomputeKnowledgeNode(cleanId, {
+      nowIso: t21hLater,
+    });
+    const snapMastered = await repo.getSnapshot();
+    const compMastered = snapMastered.competencies.find((c) => c.id === cleanId)!;
+    assert.equal(legitMasteryNode.proficiency, 'mastered');
+    assert.equal(compMastered.status, 'mastered');
+    assert.equal(compMastered.status, legitMasteryNode.legacyStatusProjection);
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});

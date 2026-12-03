@@ -170,7 +170,7 @@ ${openGaps || 'None open'}`;
 
   let finalResponse = response1;
 
-  if (previousContent && gapCall) {
+  if (gapCall) {
     const args = (gapCall.args ?? {}) as Record<string, string>;
     const sev =
       args.severity === 'high' || args.severity === 'low'
@@ -185,39 +185,52 @@ ${openGaps || 'None open'}`;
     };
     toolActions.push(`Recorded knowledge gap: "${loggedGap.topic}"`);
 
-    // Complete function calling loop cleanly
-    finalResponse = await withGeminiRetry('MentorTurnFollowup', () =>
-      ai.models.generateContent({
-        model,
-        contents: [
-          { role: 'user', parts: [{ text: fullPrompt }] },
-          previousContent,
-          {
-            role: 'user',
-            parts: [
-              {
-                functionResponse: {
-                  id: gapCall.id,
-                  name: 'logKnowledgeGap',
-                  response: {
-                    status: 'recorded',
-                    topic: loggedGap?.topic,
+    // Complete function calling loop cleanly for both Gemini native and multi-provider adapters
+    if (previousContent) {
+      finalResponse = await withGeminiRetry('MentorTurnFollowup', () =>
+        ai.models.generateContent({
+          model,
+          contents: [
+            { role: 'user', parts: [{ text: fullPrompt }] },
+            previousContent,
+            {
+              role: 'user',
+              parts: [
+                {
+                  functionResponse: {
+                    id: gapCall.id,
+                    name: 'logKnowledgeGap',
+                    response: {
+                      status: 'recorded',
+                      topic: loggedGap?.topic,
+                    },
                   },
                 },
-              },
-            ],
+              ],
+            },
+          ],
+          config: {
+            systemInstruction,
+            thinkingConfig: { thinkingLevel: ThinkingLevel.LOW },
+            tools,
+            toolConfig: params.useDocSearch
+              ? { includeServerSideToolInvocations: true }
+              : undefined,
           },
-        ],
-        config: {
-          systemInstruction,
-          thinkingConfig: { thinkingLevel: ThinkingLevel.LOW },
-          tools,
-          toolConfig: params.useDocSearch
-            ? { includeServerSideToolInvocations: true }
-            : undefined,
-        },
-      })
-    );
+        })
+      );
+    } else if (!response1.text?.trim()) {
+      finalResponse = await withGeminiRetry('MentorTurnFollowup', () =>
+        ai.models.generateContent({
+          model,
+          contents: `${fullPrompt}\n\n[System note: Knowledge gap "${loggedGap?.topic}" has been recorded on the learner's profile. Now provide your helpful mentor response directly to the learner.]`,
+          config: {
+            systemInstruction,
+            thinkingConfig: { thinkingLevel: ThinkingLevel.LOW },
+          },
+        })
+      );
+    }
   }
 
   const chunks =

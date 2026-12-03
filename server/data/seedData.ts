@@ -1,5 +1,7 @@
 import type {
   AIConversation,
+  AIUsageQuotaConfig,
+  AIUsageRecord,
   AdaptiveAssessmentSession,
   Assessment,
   AssessmentBlueprint,
@@ -54,6 +56,8 @@ export interface DatabaseState {
   humanReviews?: HumanReviewRecord[];
   humanReviewAuditEvents?: HumanReviewAuditEvent[];
   retentionRevisionSessions?: RetentionRevisionSession[];
+  aiUsageRecords?: AIUsageRecord[];
+  aiUsageQuota?: AIUsageQuotaConfig;
 }
 
 export function createSeedState(overrideUser?: Partial<User>): DatabaseState {

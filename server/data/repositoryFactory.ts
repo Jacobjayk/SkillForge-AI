@@ -6,12 +6,14 @@ import { PostgresLearningRepository } from './postgresRepository';
 import {
   FileLearningRepository,
   repository as defaultFileRepo,
+  resolveDefaultDataDir,
   type LearningRepository,
 } from './repository';
 
 import { isProductionEnvironment } from '../middleware/auth';
 
 const userFileRepos = new Map<string, LearningRepository>();
+const localWorkspaceRepos = new Map<string, LearningRepository>();
 
 function sanitizeUid(uid: string): string {
   return uid.replace(/[^a-zA-Z0-9_-]/g, '_').slice(0, 96);
@@ -55,20 +57,23 @@ export function resolveRepositoryForLearner(
     return new PostgresLearningRepository(effectiveLearner.uid);
   }
 
+  const dataDir = resolveDefaultDataDir(env);
+
   if (effectiveLearner.authMode === 'firebase_authenticated') {
     if (!isProd && env.USE_LOCAL_UID_FALLBACK === 'true') {
       const safe = sanitizeUid(effectiveLearner.uid);
-      let repo = userFileRepos.get(safe);
+      const cacheKey = `${dataDir}::${safe}`;
+      let repo = userFileRepos.get(cacheKey);
       if (!repo) {
         repo = new FileLearningRepository(
-          path.resolve(process.cwd(), '.skillforge-data', 'users', `${safe}.json`),
+          path.join(dataDir, 'users', `${safe}.json`),
           {
             id: effectiveLearner.uid,
             email: effectiveLearner.email,
             displayName: effectiveLearner.displayName,
           }
         );
-        userFileRepos.set(safe, repo);
+        userFileRepos.set(cacheKey, repo);
       }
       return repo;
     }
@@ -83,6 +88,15 @@ export function resolveRepositoryForLearner(
     throw new Error(
       'Production persistence error: no local JSON repository fallback allowed in production.'
     );
+  }
+
+  if (env.SKILLFORGE_DATA_DIR?.trim()) {
+    let repo = localWorkspaceRepos.get(dataDir);
+    if (!repo) {
+      repo = new FileLearningRepository(path.join(dataDir, 'db.json'));
+      localWorkspaceRepos.set(dataDir, repo);
+    }
+    return repo;
   }
 
   return defaultFileRepo;

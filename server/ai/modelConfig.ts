@@ -31,7 +31,13 @@ export const MODEL_CONFIG: Record<ModelRole, string> = {
   research: process.env.GEMINI_MODEL_RESEARCH || DEFAULT_MODEL,
 };
 
+import { getActiveAIProvider } from './runtimeContext';
+
 export function getModelForRole(role: ModelRole): string {
+  const activeProvider = getActiveAIProvider();
+  if (activeProvider?.model) {
+    return activeProvider.model;
+  }
   return MODEL_CONFIG[role];
 }
 

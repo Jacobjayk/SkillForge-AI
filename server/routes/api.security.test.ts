@@ -5,11 +5,13 @@ import fs from 'node:fs';
 import path from 'node:path';
 import express from 'express';
 import { createApiRouter } from './api';
+import { createIsolatedTestDataDir } from './testDataDir';
 import type { WorkspaceSnapshot } from '../../shared/types';
 
 async function startTestServer(requireAuth: boolean) {
   const prevFallback = process.env.USE_LOCAL_UID_FALLBACK;
   process.env.USE_LOCAL_UID_FALLBACK = 'true';
+  const isolatedData = createIsolatedTestDataDir('skillforge-sec-test');
 
   const app = express();
   app.use(express.json());
@@ -41,11 +43,7 @@ async function startTestServer(requireAuth: boolean) {
       if (prevFallback === undefined) delete process.env.USE_LOCAL_UID_FALLBACK;
       else process.env.USE_LOCAL_UID_FALLBACK = prevFallback;
       await new Promise<void>((res) => server.close(() => res()));
-      const usersDir = path.resolve(process.cwd(), '.skillforge-data', 'users');
-      for (const uid of ['test-user-alice', 'test-user-bob']) {
-        const f = path.join(usersDir, `${uid}.json`);
-        if (fs.existsSync(f)) fs.rmSync(f, { force: true });
-      }
+      isolatedData.cleanup();
     },
   };
 }
@@ -261,6 +259,83 @@ test('production environment forces auth even if REQUIRE_AUTH is unset, rejects 
     if (prevEnv === undefined) delete process.env.NODE_ENV;
     else process.env.NODE_ENV = prevEnv;
     await new Promise<void>((res) => server.close(() => res()));
+  }
+});
+
+test('API validates profile, path, lesson progress, and restricts global reference-chunks writes', async () => {
+  const srv = await startTestServer(true);
+  try {
+    // 1. Invalid profile enum values are rejected with 400
+    const badProfileRes = await fetch(`${srv.baseUrl}/profile`, {
+      method: 'PATCH',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: 'Bearer token-alice',
+      },
+      body: JSON.stringify({
+        experienceLevel: 'grandmaster',
+        weeklyHoursAvailable: 999,
+      }),
+    });
+    assert.equal(badProfileRes.status, 400);
+
+    // 2. Invalid path status is rejected with 400
+    const wsRes = await fetch(`${srv.baseUrl}/workspace`, {
+      headers: { Authorization: 'Bearer token-alice' },
+    });
+    const ws = (await wsRes.json()) as WorkspaceSnapshot;
+    const alicePathId = ws.learningPaths[0]?.id;
+    assert.ok(alicePathId);
+
+    const badPathRes = await fetch(`${srv.baseUrl}/paths/${alicePathId}`, {
+      method: 'PUT',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: 'Bearer token-alice',
+      },
+      body: JSON.stringify({ status: 'hacked_status' }),
+    });
+    assert.equal(badPathRes.status, 400);
+
+    // 3. Lesson progress rejects lessonId that does not belong to learningPathId
+    const badLessonRes = await fetch(`${srv.baseUrl}/lessons/progress`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: 'Bearer token-alice',
+      },
+      body: JSON.stringify({
+        learningPathId: alicePathId,
+        lessonId: 'non-existent-lesson-999',
+        completed: true,
+      }),
+    });
+    assert.equal(badLessonRes.status, 404);
+
+    // 4. Non-reviewer/non-admin authenticated learner cannot overwrite global reference chunks
+    const refChunkRes = await fetch(`${srv.baseUrl}/reference-chunks`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: 'Bearer token-alice',
+      },
+      body: JSON.stringify({
+        chunks: [
+          {
+            id: 'chunk-evil',
+            technology: 'go',
+            title: 'Poisoned',
+            section: 'Intro',
+            sourceUrl: 'https://example.com',
+            versionOrDate: '2026-01-01',
+            content: 'Poisoned content',
+          },
+        ],
+      }),
+    });
+    assert.equal(refChunkRes.status, 403);
+  } finally {
+    await srv.close();
   }
 });
 

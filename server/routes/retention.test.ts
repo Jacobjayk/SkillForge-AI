@@ -13,6 +13,7 @@ import type {
 } from '../../shared/types';
 import type { PracticeGeminiClientLike } from '../ai/services/adaptivePracticeService';
 import { createApiRouter } from './api';
+import { createIsolatedTestDataDir } from './testDataDir';
 
 const SECRET_ANSWER_MARKER = 'SECRET_RETENTION_ANSWER_4601';
 const SECRET_HINT_MARKER = 'SECRET_RETENTION_HINT_4602';
@@ -281,6 +282,7 @@ async function startRetentionTestServer(aiClient: PracticeGeminiClientLike) {
   const aliceUid = `ret-alice-${runTag}`;
   const prevFallback = process.env.USE_LOCAL_UID_FALLBACK;
   process.env.USE_LOCAL_UID_FALLBACK = 'true';
+  const isolatedData = createIsolatedTestDataDir('skillforge-ret-test');
 
   const app = express();
   app.use(express.json());
@@ -344,22 +346,13 @@ async function startRetentionTestServer(aiClient: PracticeGeminiClientLike) {
   });
   const address = server.address() as { port: number };
   const baseUrl = `http://127.0.0.1:${address.port}/api`;
-  const userFilePath = path.resolve(
-    process.cwd(),
-    '.skillforge-data',
-    'users',
-    `${aliceUid}.json`
-  );
-
   return {
     baseUrl,
     close: async () => {
       if (prevFallback === undefined) delete process.env.USE_LOCAL_UID_FALLBACK;
       else process.env.USE_LOCAL_UID_FALLBACK = prevFallback;
       await new Promise<void>((resolve) => server.close(() => resolve()));
-      if (fs.existsSync(userFilePath)) {
-        fs.unlinkSync(userFilePath);
-      }
+      isolatedData.cleanup();
     },
   };
 }

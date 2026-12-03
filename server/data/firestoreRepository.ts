@@ -4,6 +4,8 @@ import type {
   AdaptiveAssessmentType,
   AIConversation,
   AIConversationMessage,
+  AIUsageQuotaConfig,
+  AIUsageRecord,
   Assessment,
   AssessmentBlueprint,
   AssessmentResult,
@@ -47,6 +49,7 @@ import type {
   WorkspaceSnapshot,
 } from '../../shared/types';
 import { sanitizePracticeSessionForClient } from '../adaptive/practiceSelector';
+import { normalizeAIUsageQuota } from '../ai/usageGuardrails';
 import { sanitizeAssessmentSessionForClient } from '../adaptive/assessmentLifecycle';
 import {
   RetentionEngineError,
@@ -86,6 +89,7 @@ import {
   ensureReviewSchedulesInState,
   filterAndSortHumanReviews,
   MAX_ADAPTIVE_ASSESSMENT_SESSIONS_IN_STATE,
+  MAX_AI_USAGE_RECORDS_IN_STATE,
   MAX_ASSESSMENT_BLUEPRINTS_IN_STATE,
   MAX_PRACTICE_SESSIONS_IN_STATE,
   MAX_RETENTION_SESSIONS_IN_STATE,
@@ -252,6 +256,12 @@ export class FirestoreLearningRepository implements LearningRepository {
     userIdOverride?: string
   ): FirestoreCollectionRefLike {
     return this.userDoc(userIdOverride).collection('retentionSessions');
+  }
+
+  private aiUsageRecordsCollection(
+    userIdOverride?: string
+  ): FirestoreCollectionRefLike {
+    return this.userDoc(userIdOverride).collection('aiUsageRecords');
   }
 
   private async ensureState(): Promise<DatabaseState> {
@@ -2672,6 +2682,66 @@ export class FirestoreLearningRepository implements LearningRepository {
         }
       }
       return outcome;
+    });
+  }
+
+  async recordAIUsage(
+    record: Omit<AIUsageRecord, 'id' | 'userId' | 'createdAt'> & {
+      id?: string;
+      createdAt?: string;
+    }
+  ): Promise<AIUsageRecord> {
+    const saved: AIUsageRecord = {
+      ...record,
+      id:
+        record.id ||
+        `ai-usage-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`,
+      userId: this.userId,
+      createdAt: record.createdAt || new Date().toISOString(),
+    };
+    await this.mutate((state) => {
+      state.aiUsageRecords ??= [];
+      state.aiUsageRecords = [saved, ...state.aiUsageRecords]
+        .sort((a, b) => b.createdAt.localeCompare(a.createdAt))
+        .slice(0, MAX_AI_USAGE_RECORDS_IN_STATE);
+    });
+    await this.aiUsageRecordsCollection().doc(saved.id).set(saved);
+    return saved;
+  }
+
+  async listAIUsageRecords(filter?: {
+    sinceIso?: string;
+    limit?: number;
+  }): Promise<AIUsageRecord[]> {
+    const state = await this.ensureState();
+    let records = [...(state.aiUsageRecords ?? [])];
+    if (filter?.sinceIso) {
+      records = records.filter((r) => r.createdAt >= filter.sinceIso!);
+    }
+    records.sort((a, b) => b.createdAt.localeCompare(a.createdAt));
+    if (filter?.limit && filter.limit > 0) {
+      records = records.slice(0, filter.limit);
+    }
+    return records;
+  }
+
+  async getAIUsageQuota(): Promise<AIUsageQuotaConfig> {
+    const state = await this.ensureState();
+    return normalizeAIUsageQuota(state.aiUsageQuota);
+  }
+
+  async updateAIUsageQuota(
+    patch: Partial<Omit<AIUsageQuotaConfig, 'updatedAt'>>
+  ): Promise<AIUsageQuotaConfig> {
+    return this.mutate((state) => {
+      const current = normalizeAIUsageQuota(state.aiUsageQuota);
+      const next = normalizeAIUsageQuota({
+        ...current,
+        ...patch,
+        updatedAt: new Date().toISOString(),
+      });
+      state.aiUsageQuota = next;
+      return next;
     });
   }
 

@@ -3,6 +3,10 @@ import { Check, Loader2, LogIn, LogOut, RotateCcw } from 'lucide-react';
 import type { LearnerProfile, WorkspaceSnapshot } from '../../../shared/types';
 import { useAuth } from '../../context/AuthContext';
 import { apiClient } from '../../services/apiClient';
+import { AIProvidersPanel } from '../settings/AIProvidersPanel';
+import { AIModelRoutingPanel } from '../settings/AIModelRoutingPanel';
+import { AIUsagePanel } from '../settings/AIUsagePanel';
+import { AIBenchmarksPanel } from '../settings/AIBenchmarksPanel';
 
 interface SettingsViewProps {
   workspace: WorkspaceSnapshot;
@@ -179,6 +183,14 @@ export function SettingsView({
           </button>
         </div>
       </form>
+
+      <AIProvidersPanel />
+
+      <AIModelRoutingPanel />
+
+      <AIUsagePanel />
+
+      <AIBenchmarksPanel />
 
       <section className="p-5 rounded-xl border border-white/10 bg-[#111622] space-y-4">
         <h2 className="font-display text-base font-semibold text-white">

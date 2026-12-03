@@ -283,6 +283,13 @@ function buildMinimalEnv(tmpDir: string): NodeJS.ProcessEnv {
     NODE_NO_WARNINGS: '1',
     PYTHONDONTWRITEBYTECODE: '1',
     PYTHONUNBUFFERED: '1',
+    ...(process.platform === 'win32'
+      ? {
+          ...(process.env.SystemRoot ? { SystemRoot: process.env.SystemRoot } : {}),
+          ...(process.env.WINDIR ? { WINDIR: process.env.WINDIR } : {}),
+          ...(process.env.LOCALAPPDATA ? { LOCALAPPDATA: process.env.LOCALAPPDATA } : {}),
+        }
+      : {}),
   };
 }
 
@@ -600,11 +607,12 @@ console.log('${RESULT_MARKER}' + JSON.stringify([{ name: 'TypeScript module exec
       ];
     } else if (params.language === 'python') {
       const driverCode = `
-import json, resource, sys, time, traceback
+import json, sys, time, traceback
 
 sys.path.insert(0, ".")
 
 try:
+    import resource
     resource.setrlimit(resource.RLIMIT_CPU, (4, 4))
     resource.setrlimit(resource.RLIMIT_FSIZE, (1024 * 1024, 1024 * 1024))
 except Exception:
@@ -697,7 +705,7 @@ if any(not r["passed"] for r in results):
     };
   } finally {
     try {
-      fs.rmSync(tmpDir, { recursive: true, force: true });
+      fs.rmSync(tmpDir, { recursive: true, force: true, maxRetries: 4, retryDelay: 50 });
       workspaceCleaned = !fs.existsSync(tmpDir);
     } catch {
       workspaceCleaned = !fs.existsSync(tmpDir);
@@ -890,11 +898,12 @@ if (results.length === 0 || results.some((r) => !r.passed)) process.exitCode = 1
       ];
     } else if (params.language === 'python') {
       const driverCode = `
-import json, resource, sys, time
+import json, sys, time
 
 sys.path.insert(0, ".")
 
 try:
+    import resource
     resource.setrlimit(resource.RLIMIT_CPU, (4, 4))
     resource.setrlimit(resource.RLIMIT_FSIZE, (1024 * 1024, 1024 * 1024))
 except Exception:
@@ -977,7 +986,7 @@ if len(results) == 0 or any(not r["passed"] for r in results):
     };
   } finally {
     try {
-      fs.rmSync(tmpDir, { recursive: true, force: true });
+      fs.rmSync(tmpDir, { recursive: true, force: true, maxRetries: 4, retryDelay: 50 });
     } catch {
       // Ignore best-effort cleanup error
     }

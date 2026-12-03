@@ -908,3 +908,48 @@ export const retentionRevisionSessions = pgTable(
     ),
   ]
 );
+
+export const aiUsageRecords = pgTable(
+  'ai_usage_records',
+  {
+    id: text('id').primaryKey(),
+    userId: text('user_id')
+      .notNull()
+      .references(() => users.id, { onDelete: 'cascade' }),
+    provider: text('provider').notNull(),
+    model: text('model').notNull(),
+    taskType: text('task_type').notNull(),
+    status: text('status').notNull(),
+    inputTokens: integer('input_tokens'),
+    outputTokens: integer('output_tokens'),
+    totalTokens: integer('total_tokens'),
+    tokenUsageReported: boolean('token_usage_reported').notNull().default(false),
+    latencyMs: integer('latency_ms').notNull().default(0),
+    estimatedCostUsd: doublePrecision('estimated_cost_usd'),
+    actualCostUsd: doublePrecision('actual_cost_usd'),
+    costSource: text('cost_source').notNull().default('unavailable'),
+    errorCode: text('error_code'),
+    errorSummary: text('error_summary'),
+    createdAt: text('created_at').notNull(),
+  },
+  (table) => [
+    index('idx_ai_usage_records_user_created').on(table.userId, table.createdAt),
+    index('idx_ai_usage_records_user_provider').on(
+      table.userId,
+      table.provider,
+      table.model
+    ),
+  ]
+);
+
+export const aiUsageQuotas = pgTable('ai_usage_quotas', {
+  userId: text('user_id')
+    .primaryKey()
+    .references(() => users.id, { onDelete: 'cascade' }),
+  dailyRequestLimit: integer('daily_request_limit').notNull().default(250),
+  dailyTokenLimit: integer('daily_token_limit'),
+  dailyEstimatedCostLimitUsd: doublePrecision('daily_estimated_cost_limit_usd'),
+  maxConcurrentRequests: integer('max_concurrent_requests').notNull().default(4),
+  connectionTestsPerMinute: integer('connection_tests_per_minute').notNull().default(10),
+  updatedAt: text('updated_at').notNull(),
+});

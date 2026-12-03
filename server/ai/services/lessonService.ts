@@ -1,48 +1,85 @@
 import { ThinkingLevel, Type } from '@google/genai';
+import { z } from 'zod';
 import type { Lesson, LearningPath, Module } from '../../../shared/types';
-import { getGeminiClient, safeJsonParse, withGeminiRetry } from '../client';
+import { getGeminiClient, withGeminiRetry } from '../client';
 import { getModelForRole } from '../modelConfig';
+import { executeWithZodValidation, type GeminiClientLike } from '../validation';
 
-interface EnrichedLessonPayload {
-  motivation: string;
-  problemSolved: string;
-  relationToPrevious: string;
-  conceptualExplanation: string;
-  internalMechanics: string;
-  whenToUse: string;
-  commonMistakes: string[];
-  practicalApplications: string[];
-  tradeoffsAndAlternatives: {
-    approach: string;
-    pros: string;
-    cons: string;
-    whenToUse: string;
-  }[];
-  diagram: {
-    title: string;
-    nodes: { id: string; label: string; role: string }[];
-    edges: { from: string; to: string; label: string }[];
-  };
-  codeExamples: {
-    title: string;
-    language: string;
-    code: string;
-    explanation: string;
-    engineeringContext: string;
-  }[];
-  practicalDemonstration: string;
-  exercises: {
-    title: string;
-    type: 'guided' | 'independent' | 'debugging' | 'design';
-    prompt: string;
-    starterCode: string;
-    language: string;
-    acceptanceCriteria: string[];
-    hints: string[];
-  }[];
-  summary: string;
-  acceptanceCriteria: string[];
-}
+export const EnrichedLessonSchema = z.object({
+  motivation: z.string().trim().min(10).max(2000),
+  problemSolved: z.string().trim().min(10).max(2000),
+  relationToPrevious: z.string().trim().min(5).max(1500),
+  conceptualExplanation: z.string().trim().min(20).max(6000),
+  internalMechanics: z.string().trim().min(20).max(6000),
+  whenToUse: z.string().trim().min(10).max(2000),
+  commonMistakes: z.array(z.string().trim().min(5).max(600)).min(1).max(8),
+  practicalApplications: z.array(z.string().trim().min(5).max(600)).min(1).max(8),
+  tradeoffsAndAlternatives: z
+    .array(
+      z.object({
+        approach: z.string().trim().min(2).max(200),
+        pros: z.string().trim().min(5).max(600),
+        cons: z.string().trim().min(5).max(600),
+        whenToUse: z.string().trim().min(5).max(600),
+      })
+    )
+    .min(1)
+    .max(6),
+  diagram: z.object({
+    title: z.string().trim().min(3).max(200),
+    nodes: z
+      .array(
+        z.object({
+          id: z.string().trim().min(1).max(40),
+          label: z.string().trim().min(1).max(160),
+          role: z.string().trim().min(1).max(240),
+        })
+      )
+      .min(2)
+      .max(10),
+    edges: z
+      .array(
+        z.object({
+          from: z.string().trim().min(1).max(160),
+          to: z.string().trim().min(1).max(160),
+          label: z.string().trim().min(1).max(160),
+        })
+      )
+      .min(1)
+      .max(16),
+  }),
+  codeExamples: z
+    .array(
+      z.object({
+        title: z.string().trim().min(2).max(200),
+        language: z.string().trim().min(1).max(60),
+        code: z.string().max(6000),
+        explanation: z.string().trim().min(5).max(2000),
+        engineeringContext: z.string().trim().min(5).max(1000),
+      })
+    )
+    .max(6),
+  practicalDemonstration: z.string().trim().min(10).max(4000),
+  exercises: z
+    .array(
+      z.object({
+        title: z.string().trim().min(3).max(200),
+        type: z.enum(['guided', 'independent', 'debugging', 'design']),
+        prompt: z.string().trim().min(10).max(3000),
+        starterCode: z.string().max(4000),
+        language: z.string().trim().max(60),
+        acceptanceCriteria: z
+          .array(z.string().trim().min(4).max(400))
+          .min(1)
+          .max(8),
+        hints: z.array(z.string().trim().min(4).max(400)).min(1).max(6),
+      })
+    )
+    .min(1)
+    .max(6),
+  summary: z.string().trim().min(10).max(2000),
+  acceptanceCriteria: z.array(z.string().trim().min(4).max(400)).min(1).max(8),
+});
 
 export async function enrichLessonContent(params: {
   learningPath: LearningPath;
@@ -50,31 +87,32 @@ export async function enrichLessonContent(params: {
   lesson: Lesson;
   previousLessonTitles?: string[];
   openKnowledgeGaps?: string[];
+  client?: GeminiClientLike;
 }): Promise<Lesson> {
-  const ai = getGeminiClient();
+  const ai = params.client ?? getGeminiClient();
   const model = getModelForRole('lesson');
   const researchModel = getModelForRole('research');
 
   const nonCodeFormat = params.lesson.format !== 'coding_and_debugging';
 
   const systemInstruction = `You are the SkillForge AI Lesson Generation Engine.
-Write a thorough, engineering-grade technical lesson that teaches from first principles.
+Write a thorough, rigorous lesson that teaches from first principles, adapted authentically to the subject domain.
 
 Pedagogical & Domain Standards:
 1. Never produce shallow fluff or generic filler. Explicitly cover:
-   - motivation (why the concept matters in real operations)
-   - problemSolved (what concrete engineering failure or limitation forced this concept into existence)
+   - motivation (why the concept matters in real practice)
+   - problemSolved (what concrete problem, failure mode, or theoretical limitation forced this concept into existence)
    - relationToPrevious (how this builds directly on prior concepts/lessons in the path)
    - conceptualExplanation (mental model)
-   - internalMechanics (step-by-step under-the-hood execution/data/protocol flow)
+   - internalMechanics (step-by-step under-the-hood mechanism, derivation, or process flow)
    - whenToUse (explicit applicability & boundary conditions)
-   - commonMistakes (3 realistic production pitfalls or misconceptions)
-   - practicalApplications (2-3 concrete industry use cases)
-   - tradeoffsAndAlternatives (2-3 real engineering alternatives compared honestly)
+   - commonMistakes (3 realistic pitfalls or misconceptions)
+   - practicalApplications (2-3 concrete real-world use cases)
+   - tradeoffsAndAlternatives (2-3 real domain alternatives or competing approaches compared honestly)
 2. Discipline Adaptation (format = "${params.lesson.format}"):
    ${
      nonCodeFormat
-       ? 'This is NOT a generic coding lesson. Do NOT write Python/JS/Java application boilerplate. For architecture_and_design use system contracts, capacity math, sequence flows, or ADR schemas. For troubleshooting_and_cli use packet captures, CLI commands (dig/tcpdump/kubectl/ip), and diagnostic outputs. For cloud_and_operations use declarative YAML/manifests and rollout steps.'
+       ? 'This is NOT a generic coding lesson. Do NOT write Python/JS/Java application boilerplate. For architecture_and_design use system contracts, capacity math, sequence flows, or ADR schemas. For troubleshooting_and_cli use packet captures, diagnostic commands, and triage outputs. For cloud_and_operations use declarative manifests and rollout steps. For conceptual_and_mathematical use formal definitions, worked derivations, visual intuition, and counterexamples.'
        : 'Provide idiomatic, realistic production code with proper error handling and engineering context.'
    }
 3. Structural Flow Diagram:
@@ -103,12 +141,16 @@ Pedagogical & Domain Standards:
 - Objectives: ${params.lesson.objectives.map((o) => o.statement).join('; ')}
 - Prerequisites: ${params.lesson.prerequisites.join(', ') || 'Module baseline'}`;
 
-  const [structuredResp, searchResp] = await Promise.all([
-    withGeminiRetry('EnrichLessonStructured', () =>
-      ai.models.generateContent({
-        model,
-        contents: prompt,
-        config: {
+  const [enriched, searchResp] = await Promise.all([
+    executeWithZodValidation({
+      operationName: 'EnrichLessonStructured',
+      schema: EnrichedLessonSchema,
+      generate: (correctionHint) =>
+        withGeminiRetry('EnrichLessonStructured', () =>
+          ai.models.generateContent({
+            model,
+            contents: `${correctionHint ? `CORRECTION REQUIRED: ${correctionHint}\n\n` : ''}${prompt}`,
+            config: {
           systemInstruction,
           thinkingConfig: { thinkingLevel: ThinkingLevel.MEDIUM },
           responseMimeType: 'application/json',
@@ -248,6 +290,26 @@ Pedagogical & Domain Standards:
         },
       })
     ),
+    semanticValidate: (data) => {
+      const nodeIds = new Set(data.diagram.nodes.map((n) => n.id));
+      const labelToId = new Map(
+        data.diagram.nodes.map((n) => [n.label.toLowerCase(), n.id])
+      );
+      const hasValidEdge = data.diagram.edges.some((e) => {
+        const from = nodeIds.has(e.from)
+          ? e.from
+          : labelToId.get(e.from.toLowerCase());
+        const to = nodeIds.has(e.to)
+          ? e.to
+          : labelToId.get(e.to.toLowerCase());
+        return Boolean(from && to && nodeIds.has(from) && nodeIds.has(to));
+      });
+      if (!hasValidEdge) {
+        return 'diagram.edges must reference valid node IDs from diagram.nodes.';
+      }
+      return null;
+    },
+  }),
     withGeminiRetry(
       'LessonDocsGrounding',
       () =>
@@ -263,11 +325,6 @@ Pedagogical & Domain Standards:
       30_000
     ).catch(() => null),
   ]);
-
-  const enriched = safeJsonParse<EnrichedLessonPayload>(
-    structuredResp.text,
-    'enrichLessonContent'
-  );
 
   // Deduplicate grounded references by URI
   const chunks =
@@ -332,28 +389,16 @@ Pedagogical & Domain Standards:
         ...ex,
       })),
     practicalDemonstration: enriched.practicalDemonstration,
-    exercises: (enriched.exercises ?? []).map((exe, i) => ({
+    exercises: enriched.exercises.map((exe, i) => ({
       id: `exe-${stamp}-${i}`,
       lessonId: params.lesson.id,
       title: exe.title,
-      type:
-        exe.type === 'guided' ||
-        exe.type === 'independent' ||
-        exe.type === 'debugging' ||
-        exe.type === 'design'
-          ? exe.type
-          : 'guided',
+      type: exe.type,
       prompt: exe.prompt,
       starterCode: exe.starterCode,
       language: exe.language,
-      acceptanceCriteria:
-        exe.acceptanceCriteria?.length > 0
-          ? exe.acceptanceCriteria
-          : ['Meets stated technical acceptance criteria'],
-      hints:
-        exe.hints?.length > 0
-          ? exe.hints
-          : ['Verify edge cases and failure behavior first.'],
+      acceptanceCriteria: exe.acceptanceCriteria,
+      hints: exe.hints,
       verificationMode: 'ai_rubric',
     })),
     summary: enriched.summary,

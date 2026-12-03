@@ -5,6 +5,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import express from 'express';
 import { createApiRouter } from './api';
+import { createIsolatedTestDataDir } from './testDataDir';
 import type { TutoringGeminiClientLike } from '../ai/services/socraticTutorService';
 import type {
   TutoringSessionActionResponse,
@@ -168,6 +169,7 @@ async function startTutorTestServer(aiClient: TutoringGeminiClientLike) {
   const bobUid = `tutor-bob-${runTag}`;
   const prevFallback = process.env.USE_LOCAL_UID_FALLBACK;
   process.env.USE_LOCAL_UID_FALLBACK = 'true';
+  const isolatedData = createIsolatedTestDataDir('skillforge-tutor-test');
 
   const app = express();
   app.use(express.json());
@@ -200,11 +202,7 @@ async function startTutorTestServer(aiClient: TutoringGeminiClientLike) {
       if (prevFallback === undefined) delete process.env.USE_LOCAL_UID_FALLBACK;
       else process.env.USE_LOCAL_UID_FALLBACK = prevFallback;
       await new Promise<void>((res) => server.close(() => res()));
-      const usersDir = path.resolve(process.cwd(), '.skillforge-data', 'users');
-      for (const uid of [aliceUid, bobUid]) {
-        const f = path.join(usersDir, `${uid}.json`);
-        if (fs.existsSync(f)) fs.rmSync(f, { force: true });
-      }
+      isolatedData.cleanup();
     },
   };
 }

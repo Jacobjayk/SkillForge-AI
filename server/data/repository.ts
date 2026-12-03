@@ -6,6 +6,8 @@ import type {
   AdaptiveAssessmentType,
   AIConversation,
   AIConversationMessage,
+  AIUsageQuotaConfig,
+  AIUsageRecord,
   Assessment,
   AssessmentBlueprint,
   AssessmentResult,
@@ -50,6 +52,7 @@ import type {
   WorkspaceSnapshot,
 } from '../../shared/types';
 import { sanitizePracticeSessionForClient } from '../adaptive/practiceSelector';
+import { normalizeAIUsageQuota } from '../ai/usageGuardrails';
 import { sanitizeAssessmentSessionForClient } from '../adaptive/assessmentLifecycle';
 import {
   mapRevisionAttemptToEvidenceSpec,
@@ -399,6 +402,20 @@ export interface LearningRepository {
     gapCreated?: KnowledgeGap;
     idempotentReplay: boolean;
   }>;
+  recordAIUsage(
+    record: Omit<AIUsageRecord, 'id' | 'userId' | 'createdAt'> & {
+      id?: string;
+      createdAt?: string;
+    }
+  ): Promise<AIUsageRecord>;
+  listAIUsageRecords(filter?: {
+    sinceIso?: string;
+    limit?: number;
+  }): Promise<AIUsageRecord[]>;
+  getAIUsageQuota(): Promise<AIUsageQuotaConfig>;
+  updateAIUsageQuota(
+    patch: Partial<Omit<AIUsageQuotaConfig, 'updatedAt'>>
+  ): Promise<AIUsageQuotaConfig>;
   resetToSeed(): Promise<WorkspaceSnapshot>;
 }
 
@@ -412,6 +429,7 @@ export class ConcurrentSessionUpdateError extends Error {
 }
 
 export const MAX_TUTORING_SESSIONS_IN_STATE = 50;
+export const MAX_AI_USAGE_RECORDS_IN_STATE = 500;
 export const MAX_TUTORING_TURNS = 40;
 export const MAX_TUTORING_HINTS = 20;
 export const MAX_TUTORING_RESPONSES = 25;
@@ -559,7 +577,16 @@ export function normalizeBoundedAdaptiveAssessmentSession(
   };
 }
 
-const DEFAULT_DATA_DIR = path.resolve(process.cwd(), '.skillforge-data');
+export function resolveDefaultDataDir(
+  env: NodeJS.ProcessEnv = process.env
+): string {
+  const custom = env.SKILLFORGE_DATA_DIR?.trim();
+  return custom
+    ? path.resolve(custom)
+    : path.resolve(process.cwd(), '.skillforge-data');
+}
+
+const DEFAULT_DATA_DIR = resolveDefaultDataDir();
 const DEFAULT_DB_FILE = path.join(DEFAULT_DATA_DIR, 'db.json');
 
 const fileMutationQueues = new Map<string, Promise<void>>();
@@ -817,6 +844,20 @@ export function recomputeKnowledgeNodeInState(
     nowIso: options?.nowIso ?? new Date().toISOString(),
     existingNode,
   });
+  const hasCompEvidence = db.competencyEvidence.some(
+    (e) => e.competencyId === competencyId
+  );
+  const hasCompMisconceptions = (db.misconceptions ?? []).some(
+    (m) => m.competencyId === competencyId
+  );
+  if (hasCompEvidence || hasCompMisconceptions || comp.status === 'mastered') {
+    comp.status = projected.legacyStatusProjection;
+    comp.confidenceScore = projected.confidenceScore;
+    comp.retentionFailureStreak = projected.retentionFailureStreak;
+    if (projected.lastEvaluatedAt) {
+      comp.lastEvaluatedAt = projected.lastEvaluatedAt;
+    }
+  }
   return upsertPersistedKnowledgeNodeInList(
     db.knowledgeNodes!,
     projected,
@@ -886,7 +927,10 @@ export class FileLearningRepository implements LearningRepository {
   }
 
   private sharedReviewStorePath(): string {
-    return path.join(path.dirname(this.dataDir), 'human-reviews.json');
+    const baseDir = this.isMultiUserFileMode()
+      ? path.dirname(this.dataDir)
+      : this.dataDir;
+    return path.join(baseDir, 'human-reviews.json');
   }
 
   private learnerDbFilePath(learnerUserId: string): string {
@@ -2934,6 +2978,65 @@ export class FileLearningRepository implements LearningRepository {
     );
   }
 
+  async recordAIUsage(
+    record: Omit<AIUsageRecord, 'id' | 'userId' | 'createdAt'> & {
+      id?: string;
+      createdAt?: string;
+    }
+  ): Promise<AIUsageRecord> {
+    return this.mutate((db) => {
+      db.aiUsageRecords ??= [];
+      const saved: AIUsageRecord = {
+        ...record,
+        id:
+          record.id ||
+          `ai-usage-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`,
+        userId: db.user.id,
+        createdAt: record.createdAt || new Date().toISOString(),
+      };
+      db.aiUsageRecords = [saved, ...db.aiUsageRecords]
+        .sort((a, b) => b.createdAt.localeCompare(a.createdAt))
+        .slice(0, MAX_AI_USAGE_RECORDS_IN_STATE);
+      return saved;
+    });
+  }
+
+  async listAIUsageRecords(filter?: {
+    sinceIso?: string;
+    limit?: number;
+  }): Promise<AIUsageRecord[]> {
+    const db = this.readStateFromFile(this.dbFile);
+    let records = [...(db.aiUsageRecords ?? [])];
+    if (filter?.sinceIso) {
+      records = records.filter((r) => r.createdAt >= filter.sinceIso!);
+    }
+    records.sort((a, b) => b.createdAt.localeCompare(a.createdAt));
+    if (filter?.limit && filter.limit > 0) {
+      records = records.slice(0, filter.limit);
+    }
+    return records;
+  }
+
+  async getAIUsageQuota(): Promise<AIUsageQuotaConfig> {
+    const db = this.readStateFromFile(this.dbFile);
+    return normalizeAIUsageQuota(db.aiUsageQuota);
+  }
+
+  async updateAIUsageQuota(
+    patch: Partial<Omit<AIUsageQuotaConfig, 'updatedAt'>>
+  ): Promise<AIUsageQuotaConfig> {
+    return this.mutate((db) => {
+      const current = normalizeAIUsageQuota(db.aiUsageQuota);
+      const next = normalizeAIUsageQuota({
+        ...current,
+        ...patch,
+        updatedAt: new Date().toISOString(),
+      });
+      db.aiUsageQuota = next;
+      return next;
+    });
+  }
+
   async resetToSeed(): Promise<WorkspaceSnapshot> {
     let callerUid = 'user-primary';
     await this.mutate((db) => {
@@ -2950,6 +3053,8 @@ export class FileLearningRepository implements LearningRepository {
       db.humanReviews = [];
       db.humanReviewAuditEvents = [];
       db.retentionRevisionSessions = [];
+      db.aiUsageRecords = [];
+      db.aiUsageQuota = undefined;
     });
     if (this.isMultiUserFileMode()) {
       await enqueueFileMutation(this.sharedReviewStorePath(), async () => {

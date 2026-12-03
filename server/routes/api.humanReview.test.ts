@@ -14,6 +14,7 @@ import type {
 } from '../../shared/types';
 import type { PracticeGeminiClientLike } from '../ai/services/adaptivePracticeService';
 import { createApiRouter } from './api';
+import { createIsolatedTestDataDir } from './testDataDir';
 
 function createHumanReviewTestAi(): PracticeGeminiClientLike {
   let callIndex = 0;
@@ -227,6 +228,7 @@ async function startHumanReviewTestServer() {
   const adminUid = `hr-admin-${runTag}`;
   const prevFallback = process.env.USE_LOCAL_UID_FALLBACK;
   process.env.USE_LOCAL_UID_FALLBACK = 'true';
+  const isolatedData = createIsolatedTestDataDir('skillforge-hr-test');
 
   const app = express();
   app.use(express.json());
@@ -336,33 +338,7 @@ async function startHumanReviewTestServer() {
       if (prevFallback === undefined) delete process.env.USE_LOCAL_UID_FALLBACK;
       else process.env.USE_LOCAL_UID_FALLBACK = prevFallback;
       await new Promise<void>((res) => server.close(() => res()));
-
-      const usersDir = path.resolve(process.cwd(), '.skillforge-data', 'users');
-      for (const uid of testUids) {
-        const f = path.join(usersDir, `${uid}.json`);
-        if (fs.existsSync(f)) fs.rmSync(f, { force: true });
-      }
-      const sharedStoreFile = path.resolve(
-        process.cwd(),
-        '.skillforge-data',
-        'human-reviews.json'
-      );
-      if (fs.existsSync(sharedStoreFile)) {
-        try {
-          const parsed = JSON.parse(fs.readFileSync(sharedStoreFile, 'utf-8'));
-          parsed.humanReviews = (parsed.humanReviews ?? []).filter(
-            (r: { learnerUserId?: string }) => !testUids.has(r.learnerUserId ?? '')
-          );
-          parsed.humanReviewAuditEvents = (
-            parsed.humanReviewAuditEvents ?? []
-          ).filter(
-            (e: { learnerUserId?: string }) => !testUids.has(e.learnerUserId ?? '')
-          );
-          fs.writeFileSync(sharedStoreFile, JSON.stringify(parsed, null, 2), 'utf-8');
-        } catch {
-          // ignore cleanup parse issues
-        }
-      }
+      isolatedData.cleanup();
     },
   };
 }

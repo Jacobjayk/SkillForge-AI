@@ -194,7 +194,7 @@ test('computeNextCompetencyStatus never grants mastery from lesson completion al
     assisted: false,
     passed: true,
   });
-  assert.equal(afterIndependentHigh, 'mastered');
+  assert.equal(afterIndependentHigh, 'demonstrated_independently');
 
   // Must not regress if a subsequent attempt fails
   const afterLaterFailure = computeNextCompetencyStatus(afterIndependentHigh, {
@@ -203,7 +203,16 @@ test('computeNextCompetencyStatus never grants mastery from lesson completion al
     assisted: false,
     passed: false,
   });
-  assert.equal(afterLaterFailure, 'mastered');
+  assert.equal(afterLaterFailure, 'demonstrated_independently');
+
+  // Single unassisted project also caps at demonstrated_independently (never grants mastered)
+  const afterProject = computeNextCompetencyStatus('introduced', {
+    sourceType: 'project',
+    score: 98,
+    assisted: false,
+    passed: true,
+  });
+  assert.equal(afterProject, 'demonstrated_independently');
 });
 
 test('evaluateCompetencyTransition tracks 6 dimensions, enforces assisted/objective caps, requires repeated mastery, and demotes on retention lapse', () => {
@@ -245,7 +254,7 @@ test('evaluateCompetencyTransition tracks 6 dimensions, enforces assisted/object
   assert.equal(objAssess.newStatus, 'demonstrated_independently');
   assert.equal(objAssess.independentDemonstrationsCount, 1);
 
-  // 3. Second independent mixed/practical demonstration promotes to mastered when score >= 90
+  // 3. Second independent mixed/practical demonstration promotes to demonstrated_repeatedly (never mastered without Phase 4.0 spacing, transfer, and zero active misconceptions)
   const afterFirstIndep: Competency = {
     ...baseComp,
     status: objAssess.newStatus,
@@ -262,9 +271,19 @@ test('evaluateCompetencyTransition tracks 6 dimensions, enforces assisted/object
     passed: true,
     evidenceScope: 'mixed_or_practical',
   });
-  assert.equal(secondPractical.newStatus, 'mastered');
+  assert.equal(secondPractical.newStatus, 'demonstrated_repeatedly');
   assert.equal(secondPractical.independentDemonstrationsCount, 2);
   assert.ok(secondPractical.dimensionScores.practical_implementation >= 85);
+
+  // Single high-scoring unassisted project also caps below mastered in standalone transition
+  const singleProject = evaluateCompetencyTransition(baseComp, {
+    sourceType: 'project',
+    score: 96,
+    assisted: false,
+    passed: true,
+    evidenceScope: 'mixed_or_practical',
+  });
+  assert.equal(singleProject.newStatus, 'demonstrated_independently');
 
   // 4. Retention failure demotes mastery -> demonstrated_repeatedly & flags knowledge gap
   const masteredComp: Competency = {
@@ -355,4 +374,26 @@ test('clampEstimatedMinutes bounds AI durations and handles invalid inputs', () 
   assert.equal(clampEstimatedMinutes(undefined, 15, 60, 30), 30);
   assert.equal(clampEstimatedMinutes(-10, 15, 60, 30), 30);
   assert.equal(clampEstimatedMinutes(480, 30, 180, 60), 180);
+});
+
+test('resolveAuthoritativeCompetencyStatus defers to Phase 4.0 KnowledgeNode projection when present', async () => {
+  const { resolveAuthoritativeCompetencyStatus } = await import('./progression');
+  const staleComp = { id: 'c-1', status: 'mastered' as const };
+  const authoritative = resolveAuthoritativeCompetencyStatus(staleComp, [
+    {
+      competencyId: 'c-1',
+      proficiency: 'demonstrated_independently',
+      legacyStatusProjection: 'demonstrated_independently',
+    },
+  ]);
+  assert.equal(authoritative, 'demonstrated_independently');
+
+  const legMastered = resolveAuthoritativeCompetencyStatus(staleComp, [
+    {
+      competencyId: 'c-1',
+      proficiency: 'mastered',
+      legacyStatusProjection: 'mastered',
+    },
+  ]);
+  assert.equal(legMastered, 'mastered');
 });

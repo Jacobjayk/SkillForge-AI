@@ -1,4 +1,5 @@
 import { ThinkingLevel, Type } from '@google/genai';
+import { z } from 'zod';
 import type {
   Assessment,
   AssessmentQuestion,
@@ -12,14 +13,238 @@ import type {
   TopicCoverageReport,
 } from '../../../shared/types';
 import { clampEstimatedMinutes } from '../../../src/utils/progression';
-import { getGeminiClient, safeJsonParse, withGeminiRetry } from '../client';
+import { getGeminiClient, withGeminiRetry } from '../client';
 import { getModelForRole } from '../modelConfig';
+import { executeWithZodValidation, type GeminiClientLike } from '../validation';
 import {
   buildOutlineCorpus,
   buildPathCorpus,
   evaluateExpectedTopicCoverage,
   synthesizeExpectedTopics,
 } from './topicCoverageService';
+
+const InstructionalFormatSchema = z.enum([
+  'coding_and_debugging',
+  'architecture_and_design',
+  'cloud_and_operations',
+  'troubleshooting_and_cli',
+  'conceptual_and_mathematical',
+]);
+
+const AssessmentQuestionTypeSchema = z.enum([
+  'multiple_choice',
+  'multiple_select',
+  'short_answer',
+  'conceptual_explanation',
+  'code_completion',
+  'debugging',
+  'practical_task',
+  'architecture_design',
+]);
+
+export const CurriculumOutlineSchema = z.object({
+  title: z.string().trim().min(3).max(240),
+  subject: z.string().trim().min(2).max(160),
+  overallObjective: z.string().trim().min(10).max(1200),
+  startingProficiency: z.string().trim().min(2).max(160),
+  desiredProficiency: z.string().trim().min(2).max(160),
+  suggestedDurationWeeks: z.number().finite().min(1).max(52),
+  prerequisites: z
+    .array(
+      z.object({
+        title: z.string().trim().min(2).max(200),
+        description: z.string().trim().min(3).max(600),
+        verified: z.boolean(),
+      })
+    )
+    .max(12),
+  completionCriteria: z.array(z.string().trim().min(3).max(400)).min(1).max(12),
+  competencies: z
+    .array(
+      z.object({
+        code: z.string().trim().min(2).max(40),
+        title: z.string().trim().min(3).max(200),
+        description: z.string().trim().min(5).max(800),
+      })
+    )
+    .min(1)
+    .max(12),
+  milestones: z
+    .array(
+      z.object({
+        title: z.string().trim().min(3).max(200),
+        outcome: z.string().trim().min(5).max(800),
+        completionCriteria: z
+          .array(z.string().trim().min(3).max(400))
+          .min(1)
+          .max(10),
+        estimatedHours: z.number().finite().min(1).max(200),
+        modules: z
+          .array(
+            z.object({
+              moduleCode: z.string().trim().min(2).max(40),
+              title: z.string().trim().min(3).max(200),
+              rationale: z.string().trim().min(5).max(800),
+              curriculumTier: z.enum(['essential', 'enrichment']),
+              prerequisiteModuleCodes: z
+                .array(z.string().trim().min(1).max(40))
+                .max(10),
+              estimatedMinutes: z.number().finite().min(15).max(480),
+              format: InstructionalFormatSchema,
+              competencyCodes: z
+                .array(z.string().trim().min(1).max(40))
+                .min(1)
+                .max(6),
+              practicalAssignmentTitle: z.string().trim().min(3).max(200),
+              practicalAssignmentScenario: z.string().trim().min(5).max(1200),
+              lessonOutlines: z
+                .array(
+                  z.object({
+                    title: z.string().trim().min(3).max(200),
+                    estimatedMinutes: z.number().finite().min(10).max(180),
+                    format: InstructionalFormatSchema,
+                    objectiveStatement: z.string().trim().min(8).max(500),
+                    measurableCriteria: z.string().trim().min(5).max(500),
+                    keyTopics: z
+                      .array(z.string().trim().min(2).max(160))
+                      .min(1)
+                      .max(10),
+                    prerequisites: z
+                      .array(z.string().trim().min(1).max(200))
+                      .max(10),
+                  })
+                )
+                .min(1)
+                .max(6),
+            })
+          )
+          .min(1)
+          .max(6),
+      })
+    )
+    .min(1)
+    .max(6),
+  capstoneProject: z.object({
+    title: z.string().trim().min(3).max(200),
+    description: z.string().trim().min(10).max(1500),
+    realWorldScenario: z.string().trim().min(10).max(1500),
+    requirements: z.array(z.string().trim().min(3).max(400)).min(1).max(12),
+    evaluationCriteria: z
+      .array(z.string().trim().min(3).max(400))
+      .min(1)
+      .max(12),
+  }),
+});
+
+export const ExpandedModuleSchema = z.object({
+  practicalAssignment: z.object({
+    title: z.string().trim().min(3).max(200),
+    scenario: z.string().trim().min(5).max(1500),
+    deliverables: z.array(z.string().trim().min(3).max(400)).min(1).max(10),
+    acceptanceCriteria: z
+      .array(z.string().trim().min(3).max(400))
+      .min(1)
+      .max(10),
+  }),
+  lessons: z
+    .array(
+      z.object({
+        title: z.string().trim().min(3).max(200),
+        estimatedMinutes: z.number().finite().min(10).max(180),
+        format: InstructionalFormatSchema,
+        objectiveStatement: z.string().trim().min(8).max(500),
+        measurableCriteria: z.string().trim().min(5).max(500),
+        prerequisites: z.array(z.string().trim().min(1).max(200)).max(10),
+        motivation: z.string().trim().min(10).max(2000),
+        problemSolved: z.string().trim().min(10).max(2000),
+        relationToPrevious: z.string().trim().min(5).max(1500),
+        conceptualExplanation: z.string().trim().min(20).max(6000),
+        internalMechanics: z.string().trim().min(20).max(6000),
+        whenToUse: z.string().trim().min(10).max(2000),
+        commonMistakes: z.array(z.string().trim().min(5).max(600)).min(1).max(8),
+        practicalApplications: z
+          .array(z.string().trim().min(5).max(600))
+          .min(1)
+          .max(8),
+        tradeoffsAndAlternatives: z
+          .array(
+            z.object({
+              approach: z.string().trim().min(2).max(200),
+              pros: z.string().trim().min(5).max(600),
+              cons: z.string().trim().min(5).max(600),
+              whenToUse: z.string().trim().min(5).max(600),
+            })
+          )
+          .min(1)
+          .max(6),
+        diagramTitle: z.string().trim().min(3).max(200),
+        diagramNodes: z
+          .array(
+            z.object({
+              id: z.string().trim().min(1).max(40),
+              label: z.string().trim().min(1).max(160),
+              role: z.string().trim().min(1).max(240),
+            })
+          )
+          .min(2)
+          .max(10),
+        diagramEdges: z
+          .array(
+            z.object({
+              from: z.string().trim().min(1).max(160),
+              to: z.string().trim().min(1).max(160),
+              label: z.string().trim().min(1).max(160),
+            })
+          )
+          .min(1)
+          .max(16),
+        codeExampleTitle: z.string().trim().min(2).max(200),
+        codeExampleLanguage: z.string().trim().min(1).max(60),
+        codeExampleCode: z.string().max(6000),
+        codeExampleExplanation: z.string().trim().min(5).max(2000),
+        practicalDemonstration: z.string().trim().min(10).max(4000),
+        exerciseTitle: z.string().trim().min(3).max(200),
+        exercisePrompt: z.string().trim().min(10).max(3000),
+        exerciseAcceptanceCriteria: z
+          .array(z.string().trim().min(4).max(400))
+          .min(1)
+          .max(8),
+        exerciseHints: z.array(z.string().trim().min(4).max(400)).min(1).max(6),
+        summary: z.string().trim().min(10).max(2000),
+        acceptanceCriteria: z
+          .array(z.string().trim().min(4).max(400))
+          .min(1)
+          .max(8),
+      })
+    )
+    .min(1)
+    .max(6),
+  moduleAssessmentQuestions: z
+    .array(
+      z.object({
+        type: AssessmentQuestionTypeSchema,
+        difficulty: z.enum(['foundational', 'applied', 'production']),
+        prompt: z.string().trim().min(8).max(3000),
+        options: z
+          .array(
+            z.object({
+              id: z.string().trim().min(1).max(24),
+              text: z.string().trim().min(1).max(600),
+            })
+          )
+          .max(8),
+        correctOptionIds: z.array(z.string().trim().min(1).max(24)).max(8),
+        expectedCriteria: z
+          .array(z.string().trim().min(3).max(400))
+          .min(1)
+          .max(8),
+        rubric: z.string().trim().min(5).max(1500),
+        maxPoints: z.number().finite().min(5).max(100),
+      })
+    )
+    .min(2)
+    .max(6),
+});
 
 /**
  * Pass A: Curriculum Outline structure
@@ -169,39 +394,9 @@ function sanitizeModuleQuestions(params: {
   stamp: number;
   modSeed: number;
 }): AssessmentQuestion[] {
-  const source =
-    params.rawQuestions && params.rawQuestions.length >= 2
-      ? params.rawQuestions.slice(0, 4)
-      : [
-          {
-            type: 'conceptual_explanation' as AssessmentQuestionType,
-            difficulty: 'applied' as const,
-            prompt: `Explain the core trade-offs and internal mechanics of "${params.moduleTitle}" and describe a production failure scenario.`,
-            options: [],
-            correctOptionIds: [],
-            expectedCriteria: [
-              'Explains underlying mechanism from first principles',
-              'Identifies concrete failure mode and mitigation',
-            ],
-            rubric:
-              'Award full credit for accurate mechanism, realistic failure analysis, and justified design choices.',
-            maxPoints: 100,
-          },
-        ];
+  const source = params.rawQuestions.slice(0, 4);
 
   const normalized = source.map((q, idx): AssessmentQuestion => {
-    const validType: AssessmentQuestionType =
-      q.type === 'multiple_choice' ||
-      q.type === 'multiple_select' ||
-      q.type === 'short_answer' ||
-      q.type === 'conceptual_explanation' ||
-      q.type === 'code_completion' ||
-      q.type === 'debugging' ||
-      q.type === 'practical_task' ||
-      q.type === 'architecture_design'
-        ? q.type
-        : 'conceptual_explanation';
-
     const compId =
       params.moduleCompIds[idx % Math.max(1, params.moduleCompIds.length)] ??
       params.defaultCompId;
@@ -211,62 +406,30 @@ function sanitizeModuleQuestions(params: {
       .map((o) => ({ id: o.id.trim(), text: o.text.trim() }));
 
     const validOptionIds = new Set(cleanOptions.map((o) => o.id));
-    let cleanCorrect = (q.correctOptionIds ?? []).filter((id) =>
-      validOptionIds.has(id)
-    );
-
-    let effectiveType = validType;
-    if (
-      (effectiveType === 'multiple_choice' ||
-        effectiveType === 'multiple_select') &&
-      cleanOptions.length < 2
-    ) {
-      effectiveType = 'conceptual_explanation';
-      cleanCorrect = [];
-    } else if (effectiveType === 'multiple_choice') {
-      if (cleanCorrect.length === 0) cleanCorrect = [cleanOptions[0].id];
-      if (cleanCorrect.length > 1) cleanCorrect = [cleanCorrect[0]];
-    } else if (effectiveType === 'multiple_select') {
-      if (cleanCorrect.length === 0) {
-        cleanCorrect = cleanOptions.slice(0, 2).map((o) => o.id);
-      }
-    } else {
-      cleanCorrect = [];
-    }
-
-    const expectedCriteria =
-      q.expectedCriteria && q.expectedCriteria.length > 0
-        ? q.expectedCriteria.filter((c) => c.trim().length > 0)
-        : [`Demonstrate accurate understanding of ${params.moduleTitle}`];
+    const cleanCorrect =
+      q.type === 'multiple_choice' || q.type === 'multiple_select'
+        ? (q.correctOptionIds ?? []).filter((id) => validOptionIds.has(id))
+        : [];
 
     return {
       id: `q-${params.stamp}-${params.modSeed}-${idx}`,
       assessmentId: params.assessmentId,
       orderIndex: idx,
-      type: effectiveType,
+      type: q.type,
       competencyId: compId,
-      difficulty:
-        q.difficulty === 'foundational' ||
-        q.difficulty === 'applied' ||
-        q.difficulty === 'production'
-          ? q.difficulty
-          : 'applied',
-      prompt: q.prompt?.trim() || `Assess understanding of ${params.moduleTitle}.`,
+      difficulty: q.difficulty,
+      prompt: q.prompt.trim(),
       options:
-        effectiveType === 'multiple_choice' ||
-        effectiveType === 'multiple_select'
+        q.type === 'multiple_choice' || q.type === 'multiple_select'
           ? cleanOptions
           : undefined,
       correctOptionIds:
-        effectiveType === 'multiple_choice' ||
-        effectiveType === 'multiple_select'
+        q.type === 'multiple_choice' || q.type === 'multiple_select'
           ? cleanCorrect
           : undefined,
-      expectedCriteria,
-      rubric:
-        q.rubric?.trim() ||
-        'Grade against explicit technical criteria, mechanism accuracy, and trade-off justification.',
-      maxPoints: Math.max(10, Math.round(q.maxPoints || 25)),
+      expectedCriteria: q.expectedCriteria.filter((c) => c.trim().length > 0),
+      rubric: q.rubric.trim(),
+      maxPoints: Math.max(10, Math.round(q.maxPoints)),
     };
   });
 
@@ -300,8 +463,9 @@ export async function generateCurriculumOutline(params: {
   rawGoalPrompt: string;
   essentialTopics: string[];
   enrichmentTopics: string[];
+  client?: GeminiClientLike;
 }): Promise<RawOutlinePayload> {
-  const ai = getGeminiClient();
+  const ai = params.client ?? getGeminiClient();
   const model = getModelForRole('curriculum');
   const p = params.diagnosticProfile;
   const nonProgramming = isNonProgrammingSubject(
@@ -349,11 +513,15 @@ Strict Pass-A Standards:
 - ESSENTIAL TOPICS THAT MUST BE COVERED: ${params.essentialTopics.join(', ')}
 - OPTIONAL ENRICHMENT TOPICS: ${params.enrichmentTopics.join(', ')}`;
 
-  const response = await withGeminiRetry('CurriculumOutlinePassA', () =>
-    ai.models.generateContent({
-      model,
-      contents: prompt,
-      config: {
+  return executeWithZodValidation({
+    operationName: 'CurriculumOutlinePassA',
+    schema: CurriculumOutlineSchema,
+    generate: (correctionHint) =>
+      withGeminiRetry('CurriculumOutlinePassA', () =>
+        ai.models.generateContent({
+          model,
+          contents: `${correctionHint ? `CORRECTION REQUIRED: ${correctionHint}\n\n` : ''}${prompt}`,
+          config: {
         systemInstruction,
         thinkingConfig: { thinkingLevel: ThinkingLevel.MEDIUM },
         responseMimeType: 'application/json',
@@ -517,12 +685,34 @@ Strict Pass-A Standards:
         },
       },
     })
-  );
-
-  return safeJsonParse<RawOutlinePayload>(
-    response.text,
-    'generateCurriculumOutline'
-  );
+  ),
+    semanticValidate: (data) => {
+      const compCodes = new Set(data.competencies.map((c) => c.code));
+      if (compCodes.size !== data.competencies.length) {
+        return 'competencies must have unique code values.';
+      }
+      for (const ms of data.milestones) {
+        for (const mod of ms.modules) {
+          if (nonProgramming && mod.format === 'coding_and_debugging') {
+            return `Module "${mod.title}" uses coding_and_debugging format for non-programming subject "${p.subject}".`;
+          }
+          for (const code of mod.competencyCodes) {
+            if (!compCodes.has(code)) {
+              return `Module "${mod.title}" references unknown competencyCode "${code}".`;
+            }
+          }
+          if (nonProgramming) {
+            for (const lo of mod.lessonOutlines) {
+              if (lo.format === 'coding_and_debugging') {
+                return `Lesson "${lo.title}" uses coding_and_debugging format for non-programming subject "${p.subject}".`;
+              }
+            }
+          }
+        }
+      }
+      return null;
+    },
+  });
 }
 
 /**
@@ -539,8 +729,9 @@ async function expandSingleModulePassB(params: {
   previousLessonTitles: string[];
   missingEssentialTopicsToInject: string[];
   nonProgramming: boolean;
+  client?: GeminiClientLike;
 }): Promise<RawExpandedModulePayload> {
-  const ai = getGeminiClient();
+  const ai = params.client ?? getGeminiClient();
   const model = getModelForRole('curriculum');
   const mod = params.moduleOutline;
 
@@ -593,11 +784,15 @@ ${mod.lessonOutlines
   )
   .join('\n')}`;
 
-  const response = await withGeminiRetry(`CurriculumExpandPassB:${mod.moduleCode}`, () =>
-    ai.models.generateContent({
-      model,
-      contents: prompt,
-      config: {
+  return executeWithZodValidation({
+    operationName: `CurriculumExpandPassB:${mod.moduleCode}`,
+    schema: ExpandedModuleSchema,
+    generate: (correctionHint) =>
+      withGeminiRetry(`CurriculumExpandPassB:${mod.moduleCode}`, () =>
+        ai.models.generateContent({
+          model,
+          contents: `${correctionHint ? `CORRECTION REQUIRED: ${correctionHint}\n\n` : ''}${prompt}`,
+          config: {
         systemInstruction,
         thinkingConfig: { thinkingLevel: ThinkingLevel.MEDIUM },
         responseMimeType: 'application/json',
@@ -779,12 +974,53 @@ ${mod.lessonOutlines
         },
       },
     })
-  );
-
-  return safeJsonParse<RawExpandedModulePayload>(
-    response.text,
-    `expandSingleModulePassB:${mod.moduleCode}`
-  );
+  ),
+    semanticValidate: (data) => {
+      if (data.lessons.length !== mod.lessonOutlines.length) {
+        return `Expected ${mod.lessonOutlines.length} lessons for ${mod.moduleCode}, received ${data.lessons.length}.`;
+      }
+      for (const l of data.lessons) {
+        if (params.nonProgramming && l.format === 'coding_and_debugging') {
+          return `Lesson "${l.title}" cannot use coding_and_debugging for non-programming subject "${params.subject}".`;
+        }
+        const nodeIds = new Set(l.diagramNodes.map((n) => n.id));
+        const labelToId = new Map(
+          l.diagramNodes.map((n) => [n.label.toLowerCase(), n.id])
+        );
+        const hasValidEdge = l.diagramEdges.some((e) => {
+          const from = nodeIds.has(e.from)
+            ? e.from
+            : labelToId.get(e.from.toLowerCase());
+          const to = nodeIds.has(e.to)
+            ? e.to
+            : labelToId.get(e.to.toLowerCase());
+          return Boolean(from && to && nodeIds.has(from) && nodeIds.has(to));
+        });
+        if (!hasValidEdge) {
+          return `Lesson "${l.title}" diagramEdges must reference valid diagramNodes.`;
+        }
+      }
+      for (let i = 0; i < data.moduleAssessmentQuestions.length; i++) {
+        const q = data.moduleAssessmentQuestions[i];
+        if (q.type === 'multiple_choice' || q.type === 'multiple_select') {
+          if (q.options.length < 2) {
+            return `moduleAssessmentQuestions[${i}] (${q.type}) must provide at least 2 options.`;
+          }
+          const optionIds = new Set(q.options.map((o) => o.id));
+          const validCorrect = q.correctOptionIds.filter((id) =>
+            optionIds.has(id)
+          );
+          if (q.type === 'multiple_choice' && validCorrect.length !== 1) {
+            return `moduleAssessmentQuestions[${i}] (multiple_choice) must provide 1 valid correctOptionIds entry.`;
+          }
+          if (q.type === 'multiple_select' && validCorrect.length === 0) {
+            return `moduleAssessmentQuestions[${i}] (multiple_select) must provide at least 1 valid correctOptionIds entry.`;
+          }
+        }
+      }
+      return null;
+    },
+  });
 }
 
 /**
@@ -796,6 +1032,7 @@ export async function generateStructuredCurriculum(params: {
   userId: string;
   diagnosticProfile: DiagnosticTurnResponse['collectedProfile'];
   rawGoalPrompt: string;
+  client?: GeminiClientLike;
 }): Promise<{
   goal: LearningGoal;
   learningPath: LearningPath;
@@ -815,6 +1052,7 @@ export async function generateStructuredCurriculum(params: {
     subject: p.subject,
     rawGoalPrompt: params.rawGoalPrompt,
     diagnosticProfile: p,
+    client: params.client,
   });
 
   // Step 2: Pass A — Generate Curriculum Outline
@@ -823,6 +1061,7 @@ export async function generateStructuredCurriculum(params: {
     rawGoalPrompt: params.rawGoalPrompt,
     essentialTopics: topicTargets.essentialTopics,
     enrichmentTopics: topicTargets.enrichmentTopics,
+    client: params.client,
   });
 
   // Step 3: Evaluate Pass-A outline coverage to catch omissions BEFORE Pass B expansion
@@ -885,6 +1124,7 @@ export async function generateStructuredCurriculum(params: {
         previousLessonTitles: task.previousLessonTitles,
         missingEssentialTopicsToInject: task.missingTopicsForThisModule,
         nonProgramming,
+        client: params.client,
       })
     )
   );

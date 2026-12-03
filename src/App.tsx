@@ -38,6 +38,7 @@ export default function App() {
   const [workspace, setWorkspace] = useState<WorkspaceSnapshot | null>(null);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
+  const [actionError, setActionError] = useState<string | null>(null);
 
   const [activeSection, setActiveSection] = useState<NavSection>('dashboard');
   const [architectOpen, setArchitectOpen] = useState(false);
@@ -249,27 +250,48 @@ export default function App() {
     setActiveSection('progress');
   };
 
+  const runWorkspaceAction = async (
+    fn: () => Promise<unknown>,
+    fallbackMessage: string
+  ) => {
+    setActionError(null);
+    try {
+      await fn();
+      await loadWorkspace();
+    } catch (err) {
+      setActionError(err instanceof Error ? err.message : fallbackMessage);
+    }
+  };
+
   const handleApprovePath = async (pathId: string) => {
-    await apiClient.updatePath(pathId, { approve: true });
-    await loadWorkspace();
+    await runWorkspaceAction(
+      () => apiClient.updatePath(pathId, { approve: true }),
+      'Failed to approve learning path.'
+    );
   };
 
   const handleArchivePath = async (
     pathId: string,
     status: LearningPath['status']
   ) => {
-    await apiClient.updatePath(pathId, { status });
-    await loadWorkspace();
+    await runWorkspaceAction(
+      () => apiClient.updatePath(pathId, { status }),
+      'Failed to update learning path status.'
+    );
   };
 
   const handleDeletePath = async (pathId: string) => {
-    await apiClient.deletePath(pathId);
-    await loadWorkspace();
+    await runWorkspaceAction(
+      () => apiClient.deletePath(pathId),
+      'Failed to delete learning path.'
+    );
   };
 
   const handleResolveGap = async (gapId: string, resolved: boolean) => {
-    await apiClient.resolveGap(gapId, resolved);
-    await loadWorkspace();
+    await runWorkspaceAction(
+      () => apiClient.resolveGap(gapId, resolved),
+      'Failed to update knowledge gap.'
+    );
   };
 
   if (loading) {
@@ -330,6 +352,21 @@ export default function App() {
         isReviewer={canAccessReviews}
         onOpenRetentionReview={() => openRetentionReview()}
       >
+        {actionError && (
+          <div className="mb-4 flex items-center justify-between gap-3 rounded-lg border border-red-500/30 bg-red-500/10 px-4 py-2.5 text-sm text-red-200">
+            <div className="flex items-center gap-2">
+              <AlertCircle className="w-4 h-4 shrink-0 text-red-400" />
+              <span>{actionError}</span>
+            </div>
+            <button
+              type="button"
+              onClick={() => setActionError(null)}
+              className="text-xs text-red-300 hover:text-white underline"
+            >
+              Dismiss
+            </button>
+          </div>
+        )}
         {activeSection === 'dashboard' && (
           <DashboardView
             workspace={workspace}

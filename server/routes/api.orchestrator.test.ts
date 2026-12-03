@@ -9,12 +9,14 @@ import type {
   WorkspaceSnapshot,
 } from '../../shared/types';
 import { createApiRouter } from './api';
+import { createIsolatedTestDataDir } from './testDataDir';
 
 async function startOrchestratorTestServer() {
   const runTag = `${process.pid}-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
   const learnerUid = `orch-learner-${runTag}`;
   const prevFallback = process.env.USE_LOCAL_UID_FALLBACK;
   process.env.USE_LOCAL_UID_FALLBACK = 'true';
+  const isolatedData = createIsolatedTestDataDir('skillforge-orch-test');
 
   const app = express();
   app.use(express.json());
@@ -40,9 +42,8 @@ async function startOrchestratorTestServer() {
   });
   const address = server.address() as { port: number };
   const baseUrl = `http://127.0.0.1:${address.port}/api`;
-  const learnerFile = path.resolve(
-    process.cwd(),
-    '.skillforge-data',
+  const learnerFile = path.join(
+    isolatedData.dataDir,
     'users',
     `${learnerUid}.json`
   );
@@ -55,9 +56,7 @@ async function startOrchestratorTestServer() {
       if (prevFallback === undefined) delete process.env.USE_LOCAL_UID_FALLBACK;
       else process.env.USE_LOCAL_UID_FALLBACK = prevFallback;
       await new Promise<void>((resolve) => server.close(() => resolve()));
-      if (fs.existsSync(learnerFile)) {
-        fs.unlinkSync(learnerFile);
-      }
+      isolatedData.cleanup();
     },
   };
 }

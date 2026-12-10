@@ -136,7 +136,7 @@ import {
   type HumanReviewActionResult,
   type LearningRepository,
 } from './repository';
-import { createSeedState } from './seedData';
+import { createInitialWorkspaceState } from './seedData';
 
 function parsePgTimestamp(iso?: string): Date {
   if (!iso) return new Date();
@@ -496,7 +496,7 @@ export class PostgresLearningRepository implements LearningRepository {
 
     if (existingUsers.length > 0) return;
 
-    const seed = createSeedState({ id: this.userId });
+    const seed = createInitialWorkspaceState({ id: this.userId });
     await db.transaction(async (tx) => {
       await tx.insert(schema.users).values({
         id: seed.user.id,

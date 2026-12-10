@@ -142,6 +142,28 @@ function buildCandidateOrder(params: {
     return challengeAllowed ? base : base.filter((s) => s !== 'challenge_explanation');
   }
 
+  if (requestMode === 'simplify_concept') {
+    return [
+      'analogy_based',
+      'step_by_step_breakdown',
+      'foundation_first',
+      'conceptual_explanation',
+      'guided_walkthrough',
+      'alternative_explanation',
+    ];
+  }
+
+  if (requestMode === 'understand_mistake') {
+    return [
+      'misconception_correction',
+      'compare_and_contrast',
+      'step_by_step_breakdown',
+      'worked_example',
+      'guided_walkthrough',
+      'alternative_explanation',
+    ];
+  }
+
   let ordered: TeachingStrategyId[];
 
   if (ruleId === 'P1' || !context.prerequisiteHealth.allHealthy) {

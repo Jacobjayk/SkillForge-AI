@@ -148,6 +148,52 @@ export async function withGeminiRetry<T>(
   throw lastError;
 }
 
+function extractBalancedJsonCandidate(text: string): string | null {
+  const startObj = text.indexOf('{');
+  const startArr = text.indexOf('[');
+  let start = -1;
+  let openChar = '{';
+  let closeChar = '}';
+  if (startObj !== -1 && (startArr === -1 || startObj < startArr)) {
+    start = startObj;
+    openChar = '{';
+    closeChar = '}';
+  } else if (startArr !== -1) {
+    start = startArr;
+    openChar = '[';
+    closeChar = ']';
+  }
+  if (start === -1) return null;
+
+  let depth = 0;
+  let inString = false;
+  let escaped = false;
+  for (let i = start; i < text.length; i++) {
+    const ch = text[i];
+    if (inString) {
+      if (escaped) {
+        escaped = false;
+      } else if (ch === '\\') {
+        escaped = true;
+      } else if (ch === '"') {
+        inString = false;
+      }
+      continue;
+    }
+    if (ch === '"') {
+      inString = true;
+    } else if (ch === openChar) {
+      depth++;
+    } else if (ch === closeChar) {
+      depth--;
+      if (depth === 0) {
+        return text.slice(start, i + 1);
+      }
+    }
+  }
+  return null;
+}
+
 export function safeJsonParse<T>(raw: string | undefined, context: string): T {
   if (!raw || !raw.trim()) {
     throw new GeminiServiceError(
@@ -156,24 +202,51 @@ export function safeJsonParse<T>(raw: string | undefined, context: string): T {
       'EMPTY_RESPONSE'
     );
   }
-  try {
-    return JSON.parse(raw.trim()) as T;
-  } catch (err) {
-    // Strip accidental markdown fences if any
-    const stripped = raw
-      .trim()
-      .replace(/^```json\s*/i, '')
-      .replace(/^```\s*/i, '')
-      .replace(/```$/i, '')
-      .trim();
+
+  // Remove <think>...</think> reasoning blocks emitted by reasoning models
+  const withoutThink = raw
+    .replace(/<think>[\s\S]*?<\/think>/gi, '')
+    .trim();
+
+  const tryParse = (candidate: string): { ok: true; value: T } | { ok: false } => {
     try {
-      return JSON.parse(stripped) as T;
+      return { ok: true, value: JSON.parse(candidate) as T };
     } catch {
-      throw new GeminiServiceError(
-        `Failed to parse structured JSON for ${context}.`,
-        502,
-        'INVALID_JSON'
-      );
+      // Retry after stripping trailing commas before } or ]
+      const noTrailingCommas = candidate.replace(/,\s*([}\]])/g, '$1');
+      try {
+        return { ok: true, value: JSON.parse(noTrailingCommas) as T };
+      } catch {
+        return { ok: false };
+      }
     }
+  };
+
+  const direct = tryParse(withoutThink);
+  if (direct.ok) return direct.value;
+
+  // Strip markdown code fences (start/end or embedded ```json ... ```)
+  const fencedMatch = withoutThink.match(/```(?:json)?\s*([\s\S]*?)```/i);
+  const stripped = (fencedMatch ? fencedMatch[1] : withoutThink)
+    .trim()
+    .replace(/^```json\s*/i, '')
+    .replace(/^```\s*/i, '')
+    .replace(/```$/i, '')
+    .trim();
+
+  const fromFence = tryParse(stripped);
+  if (fromFence.ok) return fromFence.value;
+
+  // Extract outermost balanced JSON object/array if model added prose around it
+  const balanced = extractBalancedJsonCandidate(stripped);
+  if (balanced) {
+    const fromBalanced = tryParse(balanced);
+    if (fromBalanced.ok) return fromBalanced.value;
   }
+
+  throw new GeminiServiceError(
+    `Failed to parse structured JSON for ${context}.`,
+    502,
+    'INVALID_JSON'
+  );
 }

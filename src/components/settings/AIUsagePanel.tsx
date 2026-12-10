@@ -445,6 +445,22 @@ export const AIUsagePanel: React.FC = () => {
                           <td className="py-2 px-3">
                             <span className="text-slate-200">{rec.model}</span>
                             <span className="text-slate-500"> · {rec.provider}</span>
+                            {rec.fallbackUsed && (
+                              <span
+                                className="ml-1.5 px-1.5 py-0.5 rounded bg-violet-500/15 border border-violet-500/30 text-[10px] text-violet-300"
+                                title={`Fallback from ${rec.requestedProvider ?? '?'}/${rec.requestedModel ?? '?'} (${rec.fallbackReason ?? 'transient failure'}, attempt #${rec.attemptNumber ?? '?'})`}
+                              >
+                                Fallback
+                              </span>
+                            )}
+                            {rec.ambiguousOutcome && (
+                              <span
+                                className="ml-1.5 px-1.5 py-0.5 rounded bg-amber-500/15 border border-amber-500/30 text-[10px] text-amber-300"
+                                title="Request timed out; upstream provider may still have processed and billed it."
+                              >
+                                Ambiguous
+                              </span>
+                            )}
                           </td>
                           <td className="py-2 px-3">
                             <span

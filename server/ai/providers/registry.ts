@@ -12,7 +12,12 @@ import {
   ANTHROPIC_DEFAULT_BASE_URL,
   AnthropicProviderAdapter,
 } from './anthropicAdapter';
-import { AIProviderError, redactSecretText } from './errors';
+import {
+  AIProviderError,
+  assertSafeEndpointDns,
+  redactSecretText,
+  validateCustomEndpointUrl,
+} from './errors';
 import { GEMINI_CAPABILITIES, GeminiProviderAdapter } from './geminiAdapter';
 import {
   OPENAI_CAPABILITIES,
@@ -500,17 +505,19 @@ export function createCompatClientFromAdapter(
               inputTokens !== null ||
               outputTokens !== null ||
               totalTokens !== null;
+            const actualProvider = res.provider || adapter.provider;
+            const actualModel = res.model || adapter.model;
             const cost = calculateAIUsageCost({
-              provider: adapter.provider,
-              model: res.model || adapter.model,
+              provider: actualProvider,
+              model: actualModel,
               inputTokens,
               outputTokens,
               providerReportedCostUsd: res.usage?.providerReportedCostUsd ?? null,
             });
             await usageHooks
               .recordUsage({
-                provider: adapter.provider,
-                model: res.model || adapter.model,
+                provider: actualProvider,
+                model: actualModel,
                 taskType: usageHooks.taskType,
                 status: 'success',
                 inputTokens,
@@ -523,6 +530,16 @@ export function createCompatClientFromAdapter(
                 costSource: cost.costSource,
                 errorCode: null,
                 errorSummary: null,
+                ...(res.fallbackMeta
+                  ? {
+                      requestedProvider: res.fallbackMeta.requestedProvider,
+                      requestedModel: res.fallbackMeta.requestedModel,
+                      fallbackUsed: res.fallbackMeta.fallbackUsed,
+                      fallbackReason: res.fallbackMeta.fallbackReason,
+                      attemptNumber: res.fallbackMeta.attemptNumber,
+                      ambiguousOutcome: res.fallbackMeta.ambiguousOutcome ?? false,
+                    }
+                  : {}),
               })
               .catch(() => {
                 // Usage telemetry persistence must never break a completed response
@@ -580,6 +597,7 @@ export function createCompatClientFromAdapter(
                 costSource: 'unavailable',
                 errorCode: code,
                 errorSummary: summary,
+                ...(code === 'TIMEOUT' ? { ambiguousOutcome: true } : {}),
               })
               .catch(() => {
                 // Best-effort error telemetry
@@ -594,4 +612,186 @@ export function createCompatClientFromAdapter(
       },
     },
   };
+}
+
+export interface DiscoveredProviderModel {
+  id: string;
+  label: string;
+}
+
+/**
+ * Fetches available models directly from the configured provider endpoint
+ * with full SSRF validation, DNS rebinding protection, manual redirect rejection,
+ * and secret redaction.
+ */
+export async function fetchProviderModels(params: {
+  provider: AIProviderType;
+  apiKey?: string;
+  baseUrl?: string;
+  fetchImpl?: typeof fetch;
+  dnsLookup?: import('./errors').DnsLookupAllFn;
+  env?: NodeJS.ProcessEnv;
+}): Promise<{
+  models: DiscoveredProviderModel[];
+  source: 'live_endpoint';
+}> {
+  const fetchFn = params.fetchImpl ?? fetch;
+  const env = params.env ?? process.env;
+  const apiKey = params.apiKey?.trim() || '';
+
+  let url = '';
+  const headers: Record<string, string> = { Accept: 'application/json' };
+
+  if (params.provider === 'gemini') {
+    if (!apiKey) {
+      throw new AIProviderError({
+        statusCode: 400,
+        code: 'MISSING_API_KEY',
+        provider: 'gemini',
+        message: 'Provide a Gemini API key to load available models.',
+      });
+    }
+    url = `https://generativelanguage.googleapis.com/v1beta/models?key=${encodeURIComponent(apiKey)}`;
+  } else if (params.provider === 'anthropic') {
+    if (!apiKey) {
+      throw new AIProviderError({
+        statusCode: 400,
+        code: 'MISSING_API_KEY',
+        provider: 'anthropic',
+        message: 'Provide an Anthropic API key to load available models.',
+      });
+    }
+    const base = (params.baseUrl?.trim() || ANTHROPIC_DEFAULT_BASE_URL).replace(/\/+$/, '');
+    if (params.baseUrl?.trim()) {
+      validateCustomEndpointUrl(base, env);
+      await assertSafeEndpointDns(base, { env, dnsLookup: params.dnsLookup });
+    }
+    url = `${base}/v1/models`;
+    headers['x-api-key'] = apiKey;
+    headers['anthropic-version'] = '2023-06-01';
+  } else {
+    const defaultBase =
+      params.provider === 'openai'
+        ? OPENAI_DEFAULT_BASE_URL
+        : params.provider === 'openrouter'
+          ? OPENROUTER_DEFAULT_BASE_URL
+          : '';
+    const base = (params.baseUrl?.trim() || defaultBase).replace(/\/+$/, '');
+    if (!base) {
+      throw new AIProviderError({
+        statusCode: 400,
+        code: 'INVALID_ENDPOINT',
+        provider: params.provider,
+        message: 'Provide a Custom Base URL before loading models.',
+      });
+    }
+    if (params.provider === 'openai_compatible' || params.baseUrl?.trim()) {
+      validateCustomEndpointUrl(base, env);
+      await assertSafeEndpointDns(base, { env, dnsLookup: params.dnsLookup });
+    }
+    url = base.endsWith('/models') ? base : `${base}/models`;
+    if (apiKey) {
+      headers.Authorization = `Bearer ${apiKey}`;
+    }
+  }
+
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), 12_000);
+  try {
+    const resp = await fetchFn(url, {
+      method: 'GET',
+      headers,
+      redirect: 'manual',
+      signal: controller.signal,
+    });
+
+    if (resp.status >= 300 && resp.status < 400) {
+      throw new AIProviderError({
+        statusCode: 400,
+        code: 'INVALID_ENDPOINT',
+        provider: params.provider,
+        message: 'Endpoint returned an HTTP redirect, which is blocked for SSRF protection.',
+      });
+    }
+
+    const rawText = await resp.text();
+    if (!resp.ok) {
+      throw new AIProviderError({
+        statusCode: resp.status === 401 || resp.status === 403 ? resp.status : 502,
+        code: resp.status === 401 || resp.status === 403 ? 'INVALID_API_KEY' : 'UPSTREAM_ERROR',
+        provider: params.provider,
+        message: redactSecretText(
+          `Failed to load models from ${params.provider} (HTTP ${resp.status}): ${rawText.slice(0, 220)}`
+        ),
+      });
+    }
+
+    let parsed: Record<string, unknown>;
+    try {
+      parsed = JSON.parse(rawText) as Record<string, unknown>;
+    } catch {
+      throw new AIProviderError({
+        statusCode: 502,
+        code: 'INVALID_JSON',
+        provider: params.provider,
+        message: 'Models endpoint returned non-JSON output.',
+      });
+    }
+
+    const rawList = Array.isArray(parsed.data)
+      ? parsed.data
+      : Array.isArray(parsed.models)
+        ? parsed.models
+        : [];
+
+    const seen = new Set<string>();
+    const models: DiscoveredProviderModel[] = [];
+
+    for (const item of rawList) {
+      if (!item || typeof item !== 'object') continue;
+      const obj = item as Record<string, unknown>;
+
+      if (params.provider === 'gemini') {
+        const methods = Array.isArray(obj.supportedGenerationMethods)
+          ? (obj.supportedGenerationMethods as string[])
+          : [];
+        if (methods.length > 0 && !methods.includes('generateContent')) continue;
+        const rawName = String(obj.name ?? '').replace(/^models\//, '').trim();
+        if (!rawName || seen.has(rawName)) continue;
+        seen.add(rawName);
+        models.push({
+          id: rawName,
+          label: String(obj.displayName || rawName),
+        });
+      } else {
+        const id = String(obj.id ?? obj.name ?? '').trim();
+        if (!id || seen.has(id)) continue;
+        seen.add(id);
+        const label =
+          typeof obj.display_name === 'string' && obj.display_name.trim()
+            ? obj.display_name.trim()
+            : typeof obj.name === 'string' && obj.name.trim() && obj.name !== id
+              ? `${obj.name.trim()} (${id})`
+              : id;
+        models.push({ id, label });
+      }
+    }
+
+    models.sort((a, b) => a.id.localeCompare(b.id));
+    return { models, source: 'live_endpoint' };
+  } catch (err) {
+    if (err instanceof AIProviderError) throw err;
+    throw new AIProviderError({
+      statusCode: 502,
+      code: 'UPSTREAM_ERROR',
+      provider: params.provider,
+      message: redactSecretText(
+        err instanceof Error
+          ? `Could not load models: ${err.message}`
+          : 'Could not load models from endpoint.'
+      ),
+    });
+  } finally {
+    clearTimeout(timer);
+  }
 }

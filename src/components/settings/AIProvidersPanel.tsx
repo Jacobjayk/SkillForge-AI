@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useMemo, useState } from 'react';
 import {
   AlertCircle,
+  AlertTriangle,
   CheckCircle2,
   Cpu,
   KeyRound,
@@ -35,6 +36,12 @@ export function AIProvidersPanel() {
   const [submitting, setSubmitting] = useState(false);
   const [testingId, setTestingId] = useState<string | null>(null);
   const [testResult, setTestResult] = useState<AIConnectionTestResult | null>(null);
+  const [discoveredModels, setDiscoveredModels] = useState<
+    { id: string; label: string }[]
+  >([]);
+  const [loadingModels, setLoadingModels] = useState(false);
+  const [modelsNotice, setModelsNotice] = useState<string | null>(null);
+  const [modelFilter, setModelFilter] = useState('');
 
   const loadOverview = useCallback(async () => {
     setError(null);
@@ -75,6 +82,8 @@ export function AIProvidersPanel() {
     );
     setIsActive(true);
     setTestResult(null);
+    setDiscoveredModels([]);
+    setModelsNotice(null);
     setError(null);
     setFormOpen(true);
   };
@@ -88,6 +97,8 @@ export function AIProvidersPanel() {
     setBaseUrl(cfg.baseUrl ?? '');
     setIsActive(cfg.isActive);
     setTestResult(null);
+    setDiscoveredModels([]);
+    setModelsNotice(null);
     setError(null);
     setFormOpen(true);
   };
@@ -103,7 +114,40 @@ export function AIProvidersPanel() {
           : ''
       );
     }
+    setDiscoveredModels([]);
+    setModelsNotice(null);
     setTestResult(null);
+  };
+
+  const handleLoadModels = async () => {
+    setLoadingModels(true);
+    setError(null);
+    setModelsNotice(null);
+    try {
+      const resp = await apiClient.fetchAIProviderModels({
+        ...(editingId && !apiKey.trim() ? { configId: editingId } : {}),
+        provider,
+        ...(apiKey.trim() ? { apiKey: apiKey.trim() } : {}),
+        ...(baseUrl.trim() ? { baseUrl: baseUrl.trim() } : {}),
+      });
+      setDiscoveredModels(resp.models);
+      if (resp.models.length > 0) {
+        if (!resp.models.some((m) => m.id === model)) {
+          setModel(resp.models[0].id);
+        }
+        setModelsNotice(`Loaded ${resp.models.length} models from endpoint.`);
+      } else {
+        setModelsNotice('Endpoint returned 0 models. Enter a Model ID manually.');
+      }
+    } catch (err) {
+      setError(
+        err instanceof Error
+          ? err.message
+          : 'Failed to load models from endpoint.'
+      );
+    } finally {
+      setLoadingModels(false);
+    }
   };
 
   const handleSave = async (e: React.FormEvent) => {
@@ -465,33 +509,81 @@ export function AIProvidersPanel() {
                 </div>
 
                 <div>
-                  <label
-                    htmlFor="byok-model-preset"
-                    className="block text-xs text-slate-400 mb-1"
-                  >
-                    Model Preset
-                  </label>
+                  <div className="flex items-center justify-between mb-1">
+                    <label
+                      htmlFor="byok-model-preset"
+                      className="block text-xs text-slate-400"
+                    >
+                      {discoveredModels.length > 0
+                        ? `Endpoint Models (${discoveredModels.length})`
+                        : 'Model Preset'}
+                    </label>
+                    <button
+                      type="button"
+                      onClick={() => void handleLoadModels()}
+                      disabled={loadingModels}
+                      className="inline-flex items-center gap-1 text-[11px] font-medium text-blue-400 hover:text-blue-300 disabled:opacity-50"
+                    >
+                      {loadingModels && (
+                        <Loader2 className="w-3 h-3 animate-spin" />
+                      )}
+                      <span>
+                        {loadingModels ? 'Loading...' : 'Load Models'}
+                      </span>
+                    </button>
+                  </div>
+                  {discoveredModels.length > 10 && (
+                    <input
+                      type="text"
+                      value={modelFilter}
+                      onChange={(e) => setModelFilter(e.target.value)}
+                      placeholder="Filter loaded models (e.g. claude, gpt, gemini)..."
+                      className="w-full mb-1.5 rounded-lg bg-[#111622] border border-white/10 px-2.5 py-1.5 text-xs text-slate-200 placeholder:text-slate-500"
+                    />
+                  )}
                   <select
                     id="byok-model-preset"
                     value={
-                      selectedCatalogEntry?.models.some((m) => m.id === model)
+                      (discoveredModels.length > 0
+                        ? discoveredModels
+                        : selectedCatalogEntry?.models ?? []
+                      ).some((m) => m.id === model)
                         ? model
                         : '__custom__'
                     }
                     onChange={(e) => {
-                      if (e.target.value !== '__custom__') {
+                      if (e.target.value === '__custom__') {
+                        setModel('');
+                      } else {
                         setModel(e.target.value);
                       }
                     }}
                     className="w-full rounded-lg bg-[#111622] border border-white/12 px-3 py-2 text-sm text-slate-100"
                   >
-                    {(selectedCatalogEntry?.models ?? []).map((m) => (
+                    {(discoveredModels.length > 0
+                      ? discoveredModels.filter(
+                          (m) =>
+                            !modelFilter.trim() ||
+                            m.id
+                              .toLowerCase()
+                              .includes(modelFilter.trim().toLowerCase()) ||
+                            m.label
+                              .toLowerCase()
+                              .includes(modelFilter.trim().toLowerCase())
+                        )
+                      : selectedCatalogEntry?.models ?? []
+                    ).map((m) => (
                       <option key={m.id} value={m.id}>
                         {m.label}
                       </option>
                     ))}
                     <option value="__custom__">Custom Model ID...</option>
                   </select>
+                  {modelsNotice && (
+                    <p className="text-[11px] text-emerald-400 mt-1">
+                      {modelsNotice}
+                    </p>
+                  )}
                 </div>
 
                 <div>
@@ -561,6 +653,21 @@ export function AIProvidersPanel() {
                       }
                       className="w-full rounded-lg bg-[#111622] border border-white/12 px-3 py-2 text-sm font-mono text-slate-100"
                     />
+                    {baseUrl.trim().toLowerCase().startsWith('http://') &&
+                      !/^http:\/\/(localhost|127\.0\.0\.1|\[::1\])(?::|\/|$)/i.test(
+                        baseUrl.trim()
+                      ) && (
+                        <div className="mt-2 rounded-lg border border-amber-500/35 bg-amber-500/10 px-3 py-2 text-xs text-amber-200 flex items-start gap-2">
+                          <AlertTriangle className="w-4 h-4 shrink-0 mt-0.5 text-amber-400" />
+                          <span>
+                            <strong>Security Warning:</strong> This endpoint uses unencrypted{' '}
+                            <code className="font-mono">http://</code> on a non-local address.
+                            API keys and prompts can be intercepted in transit. Use{' '}
+                            <code className="font-mono">https://</code> before sending real
+                            credentials or sensitive learning data.
+                          </span>
+                        </div>
+                      )}
                   </div>
                 )}
               </div>

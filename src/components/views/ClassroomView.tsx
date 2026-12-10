@@ -2,34 +2,34 @@ import { useEffect, useRef, useState } from 'react';
 import {
   ArrowLeft,
   ArrowRight,
+  BookOpen,
   Bookmark,
   BookmarkCheck,
   Brain,
   CheckCircle2,
   ChevronDown,
   Circle,
+  Code2,
+  Columns2,
   ExternalLink,
   FileCheck2,
-  HelpCircle,
   List,
   Loader2,
   Lock,
-  MessageSquare,
-  Send,
+  PanelRightClose,
+  PanelRightOpen,
   Sparkles,
   X,
 } from 'lucide-react';
 import type {
-  AIConversationMessage,
   AdaptiveExplanationResponse,
   ExplanationRequestMode,
   Lesson,
-  MentorMode,
-  OrchestratorLessonContextGuidance,
   OrchestratorRecommendation,
   PracticeMode,
   PracticeSessionPublic,
   PracticeSubmissionPayload,
+  ProgressionGate,
   TutoringSession,
   WorkspaceSnapshot,
 } from '../../../shared/types';
@@ -40,23 +40,19 @@ import {
   pickPreferredPracticeSession,
 } from '../../utils/adaptivePracticeUi';
 import { getClassroomPresentation } from '../../utils/lessonLayout';
-import {
-  type ClassroomOrchestratorIntent,
-  getOrchestratorCtaLabel,
-  getPriorityTierLabel,
-  ORCHESTRATOR_ACTION_META,
-} from '../../utils/orchestratorUi';
+import { type ClassroomOrchestratorIntent } from '../../utils/orchestratorUi';
 import { classifyScheduleStatus } from '../../utils/retention';
 import {
   makeTutoringClientRequestId,
   pickRelevantTutoringSession,
 } from '../../utils/socraticTutorUi';
-import { AdaptiveExplanationPanel } from '../classroom/AdaptiveExplanationPanel';
+import { type PracticeBusyAction } from '../classroom/AdaptivePracticePanel';
 import {
-  AdaptivePracticePanel,
-  type PracticeBusyAction,
-} from '../classroom/AdaptivePracticePanel';
-import { SocraticTutorPanel } from '../classroom/SocraticTutorPanel';
+  AITutorDrawer,
+  type TutorDrawerTab,
+  type TutorExplanationEntry,
+} from '../classroom/AITutorDrawer';
+import { LessonChallengeSection } from '../classroom/LessonChallengeSection';
 import { CodeBlock } from '../common/CodeBlock';
 import { renderInline, RichText } from '../common/RichText';
 
@@ -66,6 +62,7 @@ interface ClassroomViewProps {
   selectedModuleId: string | null;
   selectedLessonId: string | null;
   onSelectLesson: (pathId: string, moduleId: string, lessonId: string) => void;
+  onExitClassroom?: () => void;
   onWorkspaceRefresh: () => Promise<void>;
   onOpenAssessment: (moduleId: string) => void;
   onOpenRetentionReview: (scheduleId?: string) => void;
@@ -82,6 +79,7 @@ export function ClassroomView({
   selectedModuleId,
   selectedLessonId,
   onSelectLesson,
+  onExitClassroom,
   onWorkspaceRefresh,
   onOpenAssessment,
   onOpenRetentionReview,
@@ -106,25 +104,35 @@ export function ClassroomView({
 
   const [lessonTab, setLessonTab] = useState<LessonTab>('concept');
   const [syllabusOpen, setSyllabusOpen] = useState(true);
+  const [splitStudio, setSplitStudio] = useState(true);
+  const [ideCollapsed, setIdeCollapsed] = useState(false);
+  const [ideWidthPercent, setIdeWidthPercent] = useState<number>(() => {
+    try {
+      const stored = Number(window.localStorage.getItem('skillforge:ide-width-pct'));
+      if (Number.isFinite(stored) && stored >= 26 && stored <= 72) return stored;
+    } catch {
+      // ignore storage errors
+    }
+    return 54;
+  });
+  const [isDraggingSplit, setIsDraggingSplit] = useState(false);
+  const [readProgress, setReadProgress] = useState(0);
   const [deepDiveOpen, setDeepDiveOpen] = useState(false);
   const [enriching, setEnriching] = useState(false);
   const [togglingComplete, setTogglingComplete] = useState(false);
-  const [revealedHints, setRevealedHints] = useState<Record<string, number>>({});
-  const [qaOpen, setQaOpen] = useState(false);
-  const [qaMode, setQaMode] = useState<MentorMode>('hint');
-  const [qaInput, setQaInput] = useState('');
-  const [qaSending, setQaSending] = useState(false);
-  const [qaConvId, setQaConvId] = useState<string | undefined>(undefined);
-  const [qaMessages, setQaMessages] = useState<AIConversationMessage[]>([]);
+  const [tutorDrawerOpen, setTutorDrawerOpen] = useState(false);
+  const [tutorDrawerTab, setTutorDrawerTab] = useState<TutorDrawerTab>('explain');
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
   const [adaptiveCompId, setAdaptiveCompId] = useState<string | undefined>(undefined);
-  const [adaptiveQuestion, setAdaptiveQuestion] = useState('');
   const [adaptiveLoading, setAdaptiveLoading] = useState(false);
   const [adaptiveRequestMode, setAdaptiveRequestMode] =
     useState<ExplanationRequestMode | null>(null);
   const [adaptiveError, setAdaptiveError] = useState<string | null>(null);
   const [adaptiveResponse, setAdaptiveResponse] =
     useState<AdaptiveExplanationResponse | null>(null);
+  const [explanationHistoryByLesson, setExplanationHistoryByLesson] = useState<
+    Record<string, TutorExplanationEntry[]>
+  >({});
   const [tutorSession, setTutorSession] = useState<TutoringSession | null>(null);
   const [tutorSessionsForLesson, setTutorSessionsForLesson] = useState<
     TutoringSession[]
@@ -137,38 +145,72 @@ export function ClassroomView({
   const [tutorConflictError, setTutorConflictError] = useState(false);
   const [practiceSession, setPracticeSession] =
     useState<PracticeSessionPublic | null>(null);
-  const [practiceSessionsForLesson, setPracticeSessionsForLesson] = useState<
-    PracticeSessionPublic[]
-  >([]);
   const [practiceLoadingList, setPracticeLoadingList] = useState(false);
   const [practiceBusyAction, setPracticeBusyAction] =
     useState<PracticeBusyAction>(null);
   const [practiceError, setPracticeError] = useState<string | null>(null);
   const [practiceConflictError, setPracticeConflictError] = useState(false);
-  const [lessonGuidance, setLessonGuidance] =
-    useState<OrchestratorLessonContextGuidance | null>(null);
-  const [guidanceLoading, setGuidanceLoading] = useState(false);
-  const explanationSectionRef = useRef<HTMLDivElement | null>(null);
-  const tutorSectionRef = useRef<HTMLDivElement | null>(null);
+  const [progressionGates, setProgressionGates] = useState<ProgressionGate[]>(
+    []
+  );
+  const [lockedModuleNotice, setLockedModuleNotice] = useState<{
+    moduleTitle: string;
+    reason: string;
+  } | null>(null);
   const practiceSectionRef = useRef<HTMLDivElement | null>(null);
+  const instructionsScrollRef = useRef<HTMLDivElement | null>(null);
+  const splitContainerRef = useRef<HTMLDivElement | null>(null);
   const lastIntentKeyRef = useRef<number | null>(null);
 
   useEffect(() => {
     setErrorMsg(null);
     setLessonTab('concept');
     setDeepDiveOpen(false);
-    if (activeLesson) {
-      const existing = workspace.conversations.find(
-        (c) => c.lessonId === activeLesson.id
-      );
-      setQaConvId(existing?.id);
-      setQaMessages(existing?.messages ?? []);
+    setLockedModuleNotice(null);
+    setReadProgress(0);
+    if (instructionsScrollRef.current) {
+      instructionsScrollRef.current.scrollTop = 0;
     }
-  }, [activeLesson?.id, workspace.conversations]);
+    if (typeof window !== 'undefined') {
+      window.scrollTo({ top: 0, behavior: 'auto' });
+    }
+  }, [activeLesson?.id]);
+
+  // Smooth drag-to-resize splitter between Instructions and IDE panel
+  useEffect(() => {
+    if (!isDraggingSplit) return;
+    const handlePointerMove = (e: PointerEvent) => {
+      const container = splitContainerRef.current;
+      if (!container) return;
+      const rect = container.getBoundingClientRect();
+      if (rect.width <= 0) return;
+      const rightPx = rect.right - e.clientX;
+      const nextPct = Math.round(
+        Math.min(72, Math.max(26, (rightPx / rect.width) * 100))
+      );
+      setIdeWidthPercent(nextPct);
+    };
+    const handlePointerUp = () => {
+      setIsDraggingSplit(false);
+      try {
+        window.localStorage.setItem(
+          'skillforge:ide-width-pct',
+          String(ideWidthPercent)
+        );
+      } catch {
+        // ignore
+      }
+    };
+    window.addEventListener('pointermove', handlePointerMove);
+    window.addEventListener('pointerup', handlePointerUp);
+    return () => {
+      window.removeEventListener('pointermove', handlePointerMove);
+      window.removeEventListener('pointerup', handlePointerUp);
+    };
+  }, [isDraggingSplit, ideWidthPercent]);
 
   useEffect(() => {
     setAdaptiveCompId(activeMod?.competencyIds[0]);
-    setAdaptiveQuestion('');
     setAdaptiveError(null);
     setAdaptiveResponse(null);
     setAdaptiveRequestMode(null);
@@ -220,7 +262,6 @@ export function ClassroomView({
   useEffect(() => {
     if (!activePath?.id || !activeMod?.id || !activeLesson?.id) {
       setPracticeSession(null);
-      setPracticeSessionsForLesson([]);
       return;
     }
 
@@ -232,18 +273,40 @@ export function ClassroomView({
         moduleId: activeMod.id,
         lessonId: activeLesson.id,
       })
-      .then(({ sessions }) => {
+      .then(async ({ sessions }) => {
         if (cancelled) return;
-        setPracticeSessionsForLesson(sessions);
         const preferred = pickPreferredPracticeSession(
           sessions,
           adaptiveCompId ?? activeMod.competencyIds[0]
         );
-        setPracticeSession(preferred);
+        if (preferred) {
+          setPracticeSession(preferred);
+          return;
+        }
+        // Dometrain-style UX: auto-open the lesson's interactive challenge immediately
+        // so starter code & TODOs are ready to edit without an extra click.
+        if (activeLesson.exercises.length > 0) {
+          try {
+            const started = await apiClient.startPracticeSession({
+              learningPathId: activePath.id,
+              moduleId: activeMod.id,
+              lessonId: activeLesson.id,
+              competencyId: adaptiveCompId ?? activeMod.competencyIds[0],
+              source: 'lesson_challenge',
+              clientRequestId: makePracticeClientRequestId('autostart'),
+            });
+            if (!cancelled) {
+              setPracticeSession(started.session);
+            }
+          } catch {
+            if (!cancelled) setPracticeSession(null);
+          }
+        } else {
+          setPracticeSession(null);
+        }
       })
       .catch(() => {
         if (!cancelled) {
-          setPracticeSessionsForLesson([]);
           setPracticeSession(null);
         }
       })
@@ -258,11 +321,10 @@ export function ClassroomView({
 
   useEffect(() => {
     if (!activePath?.id || !activeMod?.id || !activeLesson?.id) {
-      setLessonGuidance(null);
+      setProgressionGates([]);
       return;
     }
     let cancelled = false;
-    setGuidanceLoading(true);
     apiClient
       .getOrchestratorPlan({
         learningPathId: activePath.id,
@@ -272,16 +334,13 @@ export function ClassroomView({
       })
       .then(({ plan }) => {
         if (!cancelled) {
-          setLessonGuidance(plan.lessonGuidance ?? null);
+          setProgressionGates(plan.progressionGates ?? []);
         }
       })
       .catch(() => {
         if (!cancelled) {
-          setLessonGuidance(null);
+          setProgressionGates([]);
         }
-      })
-      .finally(() => {
-        if (!cancelled) setGuidanceLoading(false);
       });
 
     return () => {
@@ -313,29 +372,29 @@ export function ClassroomView({
     }
 
     if (orchestratorIntent.kind === 'explain') {
-      explanationSectionRef.current?.scrollIntoView({
-        behavior: 'smooth',
-        block: 'start',
-      });
+      setTutorDrawerTab('explain');
+      setTutorDrawerOpen(true);
       void handleRequestAdaptiveExplanation(
         orchestratorIntent.explanationMode ?? 'explain_differently'
       );
     } else if (orchestratorIntent.kind === 'tutor') {
-      tutorSectionRef.current?.scrollIntoView({
-        behavior: 'smooth',
-        block: 'start',
-      });
+      setTutorDrawerTab('socratic');
+      setTutorDrawerOpen(true);
       if (!tutorSession || tutorSession.status !== 'active') {
         void handleStartTutorSession({});
       }
     } else if (orchestratorIntent.kind === 'practice') {
-      practiceSectionRef.current?.scrollIntoView({
-        behavior: 'smooth',
-        block: 'start',
-      });
+      setLessonTab('practice');
+      setTimeout(() => {
+        practiceSectionRef.current?.scrollIntoView({
+          behavior: 'smooth',
+          block: 'start',
+        });
+      }, 60);
       if (!practiceSession || practiceSession.status !== 'active') {
         void handleStartPracticeSession({
           preferredMode: orchestratorIntent.practiceMode,
+          source: 'lesson_challenge',
         });
       }
     }
@@ -345,13 +404,25 @@ export function ClassroomView({
 
   if (!activePath || !activeMod || !activeLesson) {
     return (
-      <div className="p-8 rounded-xl border border-white/10 bg-[#111622] text-center space-y-2">
-        <h1 className="font-display text-2xl font-bold text-white">
-          Classroom Ready
-        </h1>
-        <p className="text-sm text-slate-400">
-          Approve or create a learning path first to begin studying lessons.
-        </p>
+      <div className="h-full flex items-center justify-center p-8 bg-[#0B0E14]">
+        <div className="max-w-md w-full p-8 rounded-xl border border-white/10 bg-[#111622] text-center space-y-4">
+          <h1 className="font-display text-2xl font-bold text-white">
+            Classroom Ready
+          </h1>
+          <p className="text-sm text-slate-400">
+            Approve or create a learning path first to begin studying lessons.
+          </p>
+          {onExitClassroom && (
+            <button
+              type="button"
+              onClick={onExitClassroom}
+              className="inline-flex items-center gap-2 px-4 py-2 rounded-lg bg-blue-600 hover:bg-blue-500 text-xs font-medium text-white"
+            >
+              <ArrowLeft className="w-3.5 h-3.5" />
+              <span>Back to My Paths</span>
+            </button>
+          )}
+        </div>
       </div>
     );
   }
@@ -441,48 +512,23 @@ export function ClassroomView({
     }
   };
 
-  const sendLessonQuestion = async (text: string) => {
-    const trimmed = text.trim();
-    if (!trimmed || qaSending) return;
-    setQaSending(true);
-    setErrorMsg(null);
-
-    try {
-      const resp = await apiClient.sendMentorMessage({
-        conversationId: qaConvId,
-        contextType: 'lesson_qa',
-        mode: qaMode,
-        message: trimmed,
-        learningPathId: activePath.id,
-        moduleId: activeMod.id,
-        lessonId: activeLesson.id,
-      });
-      setQaConvId(resp.conversation.id);
-      setQaMessages(resp.conversation.messages);
-      setQaInput('');
-      await onWorkspaceRefresh();
-    } catch (err) {
-      setErrorMsg(
-        err instanceof Error ? err.message : 'Mentor response failed.'
-      );
-    } finally {
-      setQaSending(false);
-    }
-  };
-
-  const handleSendQuestion = async (e: React.FormEvent) => {
-    e.preventDefault();
-    await sendLessonQuestion(qaInput);
-  };
-
   const moduleCompetencies = workspace.competencies.filter(
     (c) =>
       c.learningPathId === activePath.id &&
       activeMod.competencyIds.includes(c.id)
   );
 
+  const EXPLANATION_MODE_LABELS: Record<ExplanationRequestMode, string> = {
+    help_understand: 'Clarification',
+    explain_differently: 'Explain Differently',
+    practical_example: 'Another Example',
+    simplify_concept: 'Simplified',
+    understand_mistake: 'Understand Mistake',
+  };
+
   const handleRequestAdaptiveExplanation = async (
-    mode: ExplanationRequestMode
+    mode: ExplanationRequestMode,
+    questionOverride?: string
   ) => {
     if (adaptiveLoading) return;
     setAdaptiveLoading(true);
@@ -496,12 +542,25 @@ export function ClassroomView({
         lessonId: activeLesson.id,
         competencyId: adaptiveCompId ?? moduleCompetencies[0]?.id,
         requestMode: mode,
-        learnerQuestion: adaptiveQuestion,
+        learnerQuestion: questionOverride ?? '',
         currentResponse: adaptiveResponse,
       });
       const result = await apiClient.explainLesson(payload);
       setAdaptiveResponse(result);
-      await onWorkspaceRefresh().catch(() => undefined);
+      const entry: TutorExplanationEntry = {
+        id: `exp-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+        mode,
+        modeLabel: EXPLANATION_MODE_LABELS[mode] ?? mode,
+        ...(questionOverride?.trim()
+          ? { learnerQuestion: questionOverride.trim() }
+          : {}),
+        response: result,
+        createdAt: new Date().toISOString(),
+      };
+      setExplanationHistoryByLesson((prev) => ({
+        ...prev,
+        [activeLesson.id]: [entry, ...(prev[activeLesson.id] ?? [])],
+      }));
     } catch (err) {
       setAdaptiveError(
         err instanceof Error
@@ -698,14 +757,11 @@ export function ClassroomView({
 
   const upsertPracticeSessionState = (updated: PracticeSessionPublic) => {
     setPracticeSession(updated);
-    setPracticeSessionsForLesson((prev) => [
-      updated,
-      ...prev.filter((s) => s.id !== updated.id),
-    ]);
   };
 
   const handleStartPracticeSession = async (params: {
     preferredMode?: PracticeMode;
+    source?: 'lesson_challenge' | 'adaptive';
     forceNew?: boolean;
   }) => {
     if (practiceBusyAction) return;
@@ -719,6 +775,7 @@ export function ClassroomView({
         lessonId: activeLesson.id,
         competencyId: adaptiveCompId ?? moduleCompetencies[0]?.id,
         ...(params.preferredMode ? { preferredMode: params.preferredMode } : {}),
+        ...(params.source ? { source: params.source } : {}),
         forceNew: Boolean(params.forceNew),
         clientRequestId: makePracticeClientRequestId('pstart'),
       });
@@ -726,7 +783,7 @@ export function ClassroomView({
     } catch (err) {
       applyPracticeMutationError(
         err,
-        'Failed to start adaptive practice session.'
+        'Failed to start lesson challenge.'
       );
     } finally {
       setPracticeBusyAction(null);
@@ -788,7 +845,10 @@ export function ClassroomView({
     }
   };
 
-  const handleNextPracticeExercise = async (preferredMode?: PracticeMode) => {
+  const handleNextPracticeExercise = async (
+    preferredMode?: PracticeMode,
+    retryCurrent = false
+  ) => {
     if (!practiceSession || practiceBusyAction) return;
     setPracticeBusyAction('next');
     setPracticeError(null);
@@ -796,14 +856,19 @@ export function ClassroomView({
     try {
       const result = await apiClient.nextPracticeExercise(practiceSession.id, {
         ...(preferredMode ? { preferredMode } : {}),
+        ...(retryCurrent ? { retryCurrent: true } : {}),
         expectedVersion: practiceSession.version,
-        clientRequestId: makePracticeClientRequestId('pnext'),
+        clientRequestId: makePracticeClientRequestId(
+          retryCurrent ? 'pretry' : 'pnext'
+        ),
       });
       upsertPracticeSessionState(result.session);
     } catch (err) {
       applyPracticeMutationError(
         err,
-        'Could not generate the next adaptive practice exercise.'
+        retryCurrent
+          ? 'Could not reset challenge for retry.'
+          : 'Could not generate the next challenge.'
       );
     } finally {
       setPracticeBusyAction(null);
@@ -867,7 +932,13 @@ export function ClassroomView({
     return st === 'overdue' || st === 'due';
   });
 
-  const showSyllabus = syllabusOpen && !qaOpen;
+  const showSyllabus = syllabusOpen;
+  const lockedModuleGateById = new Map(
+    progressionGates
+      .filter((g) => g.scopeType === 'module')
+      .map((g) => [g.scopeId, g])
+  );
+  const activeModuleGate = lockedModuleGateById.get(activeMod.id) ?? null;
 
   const renderDiagram = () => {
     if (!activeLesson.diagram || activeLesson.diagram.nodes.length === 0) {
@@ -1105,80 +1176,52 @@ export function ClassroomView({
 
   const renderPracticeAndSummary = () => (
     <div className="space-y-6">
-      {activeLesson.exercises.length > 0 && (
-        <div className="space-y-4">
-          <h2 className="font-display text-base font-semibold text-white">
-            Guided Practice
-          </h2>
-          <div className="divide-y divide-white/8">
-            {activeLesson.exercises.map((exe) => {
-              const shownHintCount = revealedHints[exe.id] ?? 0;
-              return (
-                <div key={exe.id} className="py-4 first:pt-0 last:pb-0 space-y-3">
-                  <div className="flex items-center justify-between gap-2">
-                    <h3 className="text-sm font-semibold text-white">
-                      {exe.title}
-                    </h3>
-                    <span className="text-xs text-slate-400 capitalize shrink-0">
-                      {exe.type}
-                    </span>
-                  </div>
-                  <p className="text-sm text-slate-300 leading-relaxed max-w-[68ch]">
-                    {renderInline(exe.prompt)}
-                  </p>
-                  {exe.starterCode && (
-                    <CodeBlock
-                      language={exe.language || 'text'}
-                      code={exe.starterCode}
-                    />
-                  )}
-                  <ul className="list-disc pl-5 text-xs text-slate-300 space-y-1">
-                    {exe.acceptanceCriteria.map((ac, idx) => (
-                      <li key={idx}>{renderInline(ac)}</li>
-                    ))}
-                  </ul>
+      <div ref={practiceSectionRef}>
+        <LessonChallengeSection
+          lessonId={activeLesson.id}
+          lessonTitle={activeLesson.title}
+          lessonExercise={activeLesson.exercises[0]}
+          session={practiceSession}
+          initialLoading={practiceLoadingList}
+          busyAction={practiceBusyAction}
+          error={practiceError}
+          conflictError={practiceConflictError}
+          onStartLessonChallenge={() =>
+            void handleStartPracticeSession({
+              source: 'lesson_challenge',
+            })
+          }
+          onSubmitAnswer={handleSubmitPracticeAnswer}
+          onRequestHint={handleRequestPracticeHint}
+          onRetryChallenge={() => void handleNextPracticeExercise(undefined, true)}
+          onNextAdaptiveChallenge={() =>
+            void handleNextPracticeExercise(undefined, false)
+          }
+          onReloadSession={handleReloadPracticeSession}
+          onDismissError={() => {
+            setPracticeError(null);
+            setPracticeConflictError(false);
+          }}
+          onOpenMistakeTutor={() => {
+            setTutorDrawerTab('explain');
+            setTutorDrawerOpen(true);
+            const latestErr = practiceSession
+              ? [...practiceSession.attempts]
+                  .reverse()
+                  .find((a) => a.evaluation.outcome !== 'correct')
+              : null;
+            const mistakePrompt = latestErr
+              ? `Help me understand my mistake on "${latestErr.exerciseTitle}" (${latestErr.evaluation.outcome}). Feedback: ${latestErr.evaluation.feedbackSummary}`
+              : `Help me understand common mistakes on "${activeLesson.title}".`;
+            void handleRequestAdaptiveExplanation(
+              'understand_mistake',
+              mistakePrompt
+            );
+          }}
+        />
+      </div>
 
-                  {exe.hints.length > 0 && (
-                    <div className="pt-1 space-y-2">
-                      {exe.hints.slice(0, shownHintCount).map((hint, hIdx) => (
-                        <div
-                          key={hIdx}
-                          className="p-2.5 rounded-lg border border-blue-500/20 bg-blue-500/[0.06] text-xs text-blue-100"
-                        >
-                          Hint {hIdx + 1}: {hint}
-                        </div>
-                      ))}
-                      {shownHintCount < exe.hints.length && (
-                        <button
-                          type="button"
-                          onClick={() =>
-                            setRevealedHints((prev) => ({
-                              ...prev,
-                              [exe.id]: shownHintCount + 1,
-                            }))
-                          }
-                          className="inline-flex items-center gap-1.5 text-xs font-medium text-blue-400 hover:text-blue-300"
-                        >
-                          <HelpCircle className="w-3.5 h-3.5" />
-                          <span>
-                            Reveal Hint ({shownHintCount + 1}/{exe.hints.length})
-                          </span>
-                        </button>
-                      )}
-                    </div>
-                  )}
-                </div>
-              );
-            })}
-          </div>
-        </div>
-      )}
-
-      <div
-        className={`${
-          activeLesson.exercises.length > 0 ? 'pt-5 border-t border-white/8' : ''
-        } space-y-2 max-w-[68ch]`}
-      >
+      <div className="pt-5 border-t border-white/8 space-y-2 max-w-[68ch]">
         <h2 className="font-display text-base font-semibold text-white">
           Key Takeaway
         </h2>
@@ -1212,123 +1255,343 @@ export function ClassroomView({
     </div>
   );
 
-  return (
-    <div className="space-y-4">
-      {/* Compact Classroom Toolbar */}
-      <div className="flex flex-wrap items-center justify-between gap-3">
-        <div className="flex items-center gap-3 min-w-0">
-          <button
-            type="button"
-            onClick={() => {
-              if (qaOpen) setQaOpen(false);
-              setSyllabusOpen((v) => !v);
-            }}
-            className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg border border-white/10 bg-[#111622] hover:bg-white/[0.05] text-xs font-medium text-slate-200 whitespace-nowrap"
-          >
-            <List className="w-3.5 h-3.5 text-slate-400" />
-            <span>{showSyllabus ? 'Hide Outline' : 'Show Outline'}</span>
-          </button>
+  const renderDometrainInstructions = () => {
+    const activeChallengeTitle =
+      practiceSession?.currentExercise?.title ??
+      activeLesson.exercises[0]?.title;
+    const activeChallengePrompt =
+      practiceSession?.currentExercise?.prompt ??
+      activeLesson.exercises[0]?.prompt;
+    const activeChallengeCriteria = (
+      practiceSession?.currentExercise?.instructions ??
+      activeLesson.exercises[0]?.acceptanceCriteria ??
+      []
+    ).filter((item) => !/^partial credit:/i.test(item.trim()));
 
-          <div className="hidden sm:flex items-center gap-2.5 text-xs text-slate-400">
-            <span className="tabular-nums">
-              Lesson {currentIndex + 1} of {flattenedLessons.length}
-            </span>
-            <div
-              className="w-20 h-1.5 rounded-full bg-white/8 overflow-hidden"
-              aria-hidden="true"
-            >
-              <div
-                className="h-full bg-blue-500 transition-all"
-                style={{ width: `${pathCompletionPercent}%` }}
-              />
-            </div>
-            <span className="font-mono tabular-nums text-slate-300">
-              {pathCompletionPercent}%
-            </span>
+    return (
+      <div className="space-y-7">
+        {/* Goal / Lead Summary */}
+        {activeLesson.objectives.length > 0 && (
+          <div className="space-y-1.5">
+            <h2 className="font-display text-lg font-bold text-white tracking-tight">
+              {activeLesson.title}
+            </h2>
+            <p className="text-sm text-slate-300 leading-relaxed">
+              {activeLesson.objectives[0].statement}
+            </p>
           </div>
+        )}
+
+        {/* Plain-English Overview */}
+        <div className="space-y-3">
+          {activeLesson.motivation && (
+            <RichText text={activeLesson.motivation} />
+          )}
+          <RichText text={activeLesson.conceptualExplanation} />
         </div>
 
-        <div className="flex flex-wrap items-center gap-2">
-          <button
-            type="button"
-            onClick={handleToggleBookmark}
-            aria-label={isBookmarked ? 'Remove bookmark' : 'Bookmark lesson'}
-            className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg border border-white/10 hover:bg-white/5 text-xs font-medium text-slate-200 whitespace-nowrap"
-          >
-            {isBookmarked ? (
-              <BookmarkCheck className="w-3.5 h-3.5 text-blue-400" />
-            ) : (
-              <Bookmark className="w-3.5 h-3.5" />
-            )}
-            <span>{isBookmarked ? 'Saved' : 'Save'}</span>
-          </button>
+        {/* Inline Step-by-Step Examples with SkillForge numbered step badges */}
+        {presentation.hasCodeExamples && (
+          <div className="space-y-7 pt-2">
+            {activeLesson.codeExamples.map((ex, idx) => (
+              <div key={ex.id ?? idx} className="space-y-2.5">
+                <div className="flex items-center gap-2.5">
+                  <span className="px-1.5 py-0.5 rounded bg-cyan-500/12 border border-cyan-400/25 font-mono text-[10px] font-semibold text-cyan-300 shrink-0">
+                    {String(idx + 1).padStart(2, '0')}
+                  </span>
+                  <h3 className="font-display text-base font-semibold text-white">
+                    {ex.title}
+                  </h3>
+                </div>
+                {ex.explanation && (
+                  <p className="text-sm text-slate-300 leading-relaxed">
+                    {renderInline(ex.explanation)}
+                  </p>
+                )}
+                <CodeBlock
+                  compact
+                  title={ex.title}
+                  language={ex.language}
+                  code={ex.code}
+                />
+              </div>
+            ))}
+          </div>
+        )}
 
-          {retentionPool.length > 0 && (
+        {/* Clean Comparison Table (Dometrain style, e.g. Generic Methods vs Generic Classes) */}
+        {presentation.hasTradeoffs && (
+          <div className="pt-5 border-t border-white/8 space-y-3">
+            <h3 className="font-display text-base font-semibold text-white">
+              Comparison &amp; Trade-offs
+            </h3>
+            <div className="rounded-lg border border-white/10 overflow-hidden bg-[#0A0E17]">
+              <table className="w-full text-left text-xs border-collapse">
+                <thead>
+                  <tr className="bg-white/[0.04] border-b border-white/10 text-slate-300">
+                    <th className="py-2.5 px-3 font-semibold">Approach</th>
+                    <th className="py-2.5 px-3 font-semibold">Strengths</th>
+                    <th className="py-2.5 px-3 font-semibold">Best Used When</th>
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-white/8 text-slate-300">
+                  {activeLesson.tradeoffsAndAlternatives.map((row, idx) => (
+                    <tr key={idx}>
+                      <td className="py-2.5 px-3 font-medium text-white align-top">
+                        {row.approach}
+                      </td>
+                      <td className="py-2.5 px-3 align-top leading-relaxed">
+                        {row.pros}
+                      </td>
+                      <td className="py-2.5 px-3 align-top leading-relaxed">
+                        {row.whenToUse}
+                      </td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+          </div>
+        )}
+
+        {/* SkillForge Forge Deliverable Callout */}
+        {activeChallengePrompt && (
+          <div className="rounded-r-xl border border-cyan-400/20 border-l-2 border-l-cyan-400 bg-cyan-500/[0.04] p-4 space-y-2.5">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div className="flex items-center gap-2">
+                <span className="px-2 py-0.5 rounded-full bg-cyan-500/15 border border-cyan-400/30 text-[10px] font-semibold uppercase tracking-wider text-cyan-300">
+                  Forge Task
+                </span>
+                {activeChallengeTitle && (
+                  <h3 className="font-display text-sm font-semibold text-white">
+                    {activeChallengeTitle}
+                  </h3>
+                )}
+              </div>
+            </div>
+            <p className="text-sm text-slate-200 leading-relaxed">
+              {renderInline(activeChallengePrompt)}
+            </p>
+            {activeChallengeCriteria.length > 0 && (
+              <ul className="space-y-1.5 text-xs text-slate-300 list-disc pl-5">
+                {activeChallengeCriteria.map((criterion, idx) => (
+                  <li key={idx} className="leading-relaxed">
+                    {renderInline(criterion)}
+                  </li>
+                ))}
+              </ul>
+            )}
+          </div>
+        )}
+
+        {/* Collapsible Deep Dive, Flow Diagram & Pitfalls */}
+        {(presentation.hasDeepDiveContent || presentation.hasDiagram) && (
+          <div className="pt-5 border-t border-white/8 space-y-4">
             <button
               type="button"
-              onClick={() =>
-                onOpenRetentionReview((dueRetention ?? retentionPool[0])?.id)
-              }
-              className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg border border-white/10 hover:bg-white/5 text-xs font-medium text-slate-200 whitespace-nowrap"
+              aria-expanded={deepDiveOpen}
+              onClick={() => setDeepDiveOpen((v) => !v)}
+              className="inline-flex items-center gap-2 text-xs font-medium text-blue-400 hover:text-blue-300"
             >
-              <Brain className="w-3.5 h-3.5 text-amber-400" />
-              <span>Quick Review</span>
+              <ChevronDown
+                className={`w-4 h-4 transition-transform ${
+                  deepDiveOpen ? 'rotate-180' : ''
+                }`}
+              />
+              <span>
+                {deepDiveOpen
+                  ? 'Hide Deep Dive, Flow & Common Pitfalls'
+                  : 'Deep Dive, Visual Flow & Common Pitfalls'}
+              </span>
             </button>
-          )}
 
-          <button
-            type="button"
-            onClick={() => setQaOpen((v) => !v)}
-            className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg border text-xs font-medium whitespace-nowrap transition-colors ${
-              qaOpen
-                ? 'bg-blue-600/20 border-blue-500/40 text-blue-200'
-                : 'border-white/10 hover:bg-white/5 text-slate-200'
-            }`}
-          >
-            <MessageSquare className="w-3.5 h-3.5" />
-            <span>Ask Mentor</span>
-          </button>
+            {deepDiveOpen && (
+              <div className="space-y-5 pt-2">
+                {activeLesson.problemSolved && (
+                  <div className="space-y-1">
+                    <h4 className="text-sm font-semibold text-white">
+                      Problem This Solves
+                    </h4>
+                    <p className="text-sm text-slate-300 leading-relaxed">
+                      {activeLesson.problemSolved}
+                    </p>
+                  </div>
+                )}
 
-          <button
-            type="button"
-            onClick={handleToggleComplete}
-            disabled={togglingComplete}
-            className={`inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-lg text-xs font-medium whitespace-nowrap transition-colors ${
-              isCompleted
-                ? 'bg-emerald-600/20 border border-emerald-500/40 text-emerald-200'
-                : 'bg-blue-600 hover:bg-blue-500 text-white'
-            }`}
-          >
-            <CheckCircle2 className="w-3.5 h-3.5" />
-            <span>{isCompleted ? 'Completed' : 'Mark Complete'}</span>
-          </button>
+                {activeLesson.internalMechanics && (
+                  <div className="space-y-2">
+                    <h4 className="text-sm font-semibold text-white">
+                      How It Works Step-by-Step
+                    </h4>
+                    <RichText text={activeLesson.internalMechanics} />
+                  </div>
+                )}
+
+                {activeLesson.whenToUse && (
+                  <div className="space-y-1">
+                    <h4 className="text-sm font-semibold text-blue-300">
+                      When to Use This
+                    </h4>
+                    <p className="text-sm text-slate-300 leading-relaxed">
+                      {activeLesson.whenToUse}
+                    </p>
+                  </div>
+                )}
+
+                {(activeLesson.commonMistakes?.length ?? 0) > 0 && (
+                  <div className="space-y-1.5">
+                    <h4 className="text-sm font-semibold text-amber-300">
+                      Common Pitfalls to Avoid
+                    </h4>
+                    <ul className="list-disc pl-5 text-sm text-slate-300 space-y-1.5">
+                      {activeLesson.commonMistakes!.map((m, i) => (
+                        <li key={i}>{renderInline(m)}</li>
+                      ))}
+                    </ul>
+                  </div>
+                )}
+
+                {presentation.hasDiagram && (
+                  <div className="pt-3 border-t border-white/8">
+                    {renderDiagram()}
+                  </div>
+                )}
+              </div>
+            )}
+          </div>
+        )}
+
+        {/* Key Takeaway */}
+        <div className="pt-5 border-t border-white/8 space-y-1.5">
+          <h3 className="font-display text-sm font-semibold text-white">
+            Key Takeaway
+          </h3>
+          <p className="text-sm text-slate-300 leading-relaxed">
+            {activeLesson.summary}
+          </p>
         </div>
-      </div>
 
-      <div className="grid grid-cols-1 xl:grid-cols-12 gap-6 items-start">
-        {/* Left Collapsible Outline */}
-        {showSyllabus && (
-          <aside
-            aria-label="Course outline"
-            className="xl:col-span-3 rounded-xl border border-white/10 bg-[#111622] p-4 space-y-4"
-          >
-            <div>
-              <div className="text-xs text-slate-400">{activePath.subject}</div>
-              <h2 className="font-display text-sm font-semibold text-white mt-0.5">
-                {activePath.title}
-              </h2>
+        {activeLesson.resources.length > 0 && (
+          <div className="pt-4 border-t border-white/8 space-y-2">
+            <div className="text-xs font-medium text-slate-400">
+              Further Reading
             </div>
+            <ul className="space-y-1.5">
+              {activeLesson.resources.map((res) => (
+                <li key={res.id} className="text-xs">
+                  <a
+                    href={res.url}
+                    target="_blank"
+                    rel="noreferrer"
+                    className="inline-flex items-center gap-1.5 text-blue-400 hover:text-blue-300 font-medium"
+                  >
+                    <span>{res.title}</span>
+                    <ExternalLink className="w-3 h-3" />
+                  </a>
+                </li>
+              ))}
+            </ul>
+          </div>
+        )}
+      </div>
+    );
+  };
 
-            <div className="space-y-4">
-              {activePath.milestones.map((ms) => (
-                <div key={ms.id} className="space-y-2">
-                  <div className="text-xs font-medium text-slate-400">
+  const useSplitStudio = splitStudio && activeLesson.exercises.length > 0;
+
+  return (
+    <div className="h-full w-full flex overflow-hidden bg-[#080A0F] text-slate-100">
+      {/* Pane 1: Left Collapsible Course Outline */}
+      {showSyllabus && (
+        <aside
+          aria-label="Course outline"
+          className="relative z-10 hidden md:flex flex-col w-[248px] shrink-0 h-full border-r border-white/8 bg-[#0A0D14]"
+        >
+          <div className="h-13 shrink-0 px-3.5 border-b border-white/10 flex items-center justify-between gap-2">
+            <button
+              type="button"
+              onClick={() => onExitClassroom?.()}
+              className="inline-flex items-center gap-1.5 text-xs font-medium text-slate-300 hover:text-white transition-colors"
+            >
+              <ArrowLeft className="w-3.5 h-3.5" />
+              <span>My Paths</span>
+            </button>
+            <button
+              type="button"
+              onClick={() => setSyllabusOpen(false)}
+              aria-label="Collapse course outline"
+              title="Hide outline (Zen mode)"
+              className="p-1.5 rounded-md text-slate-400 hover:text-white hover:bg-white/[0.06]"
+            >
+              <List className="w-3.5 h-3.5" />
+            </button>
+          </div>
+
+          <div className="px-4 py-3.5 border-b border-white/8 space-y-2 shrink-0">
+            <div className="text-[11px] font-medium text-blue-400 truncate">
+              {activePath.subject}
+            </div>
+            <h2 className="font-display text-sm font-semibold text-white leading-snug line-clamp-2">
+              {activePath.title}
+            </h2>
+            <div className="space-y-1 pt-0.5">
+              <div className="flex items-center justify-between text-[11px] text-slate-400 tabular-nums">
+                <span>
+                  {completedInPath}/{flattenedLessons.length} lessons
+                </span>
+                <span className="font-mono text-slate-300">
+                  {pathCompletionPercent}%
+                </span>
+              </div>
+              <div
+                className="w-full h-1.5 rounded-full bg-white/10 overflow-hidden"
+                aria-hidden="true"
+              >
+                <div
+                  className="h-full bg-blue-500 transition-all"
+                  style={{ width: `${pathCompletionPercent}%` }}
+                />
+              </div>
+            </div>
+          </div>
+
+          <nav
+            aria-label="Course lessons"
+            className="flex-1 overflow-y-auto px-2.5 py-3 space-y-3"
+          >
+            {activePath.milestones.map((ms) => (
+              <div key={ms.id} className="space-y-2">
+                {activePath.milestones.length > 1 && (
+                  <div className="px-2 text-[10px] font-semibold uppercase tracking-wider text-slate-500">
                     {ms.title}
                   </div>
-                  {ms.modules.map((mod) => (
-                    <div key={mod.id} className="space-y-1">
-                      <div className="text-xs font-medium text-slate-300 px-2 py-1">
-                        {mod.title}
+                )}
+                {ms.modules.map((mod) => {
+                  const modGate = lockedModuleGateById.get(mod.id);
+                  const modDoneCount = mod.lessons.filter((l) =>
+                    workspace.progressRecords.some(
+                      (r) => r.lessonId === l.id && r.completed
+                    )
+                  ).length;
+                  return (
+                    <div
+                      key={mod.id}
+                      className="rounded-lg border border-white/6 bg-white/[0.015] p-1.5 space-y-0.5"
+                    >
+                      <div className="text-[11px] font-semibold text-slate-200 px-2 py-1.5 flex items-center justify-between gap-1.5">
+                        <span className="truncate">{mod.title}</span>
+                        <span className="inline-flex items-center gap-1 shrink-0 text-[10px] font-mono text-slate-400">
+                          {modGate ? (
+                            <Lock
+                              className="w-3 h-3 text-amber-400/80"
+                              aria-label="Module locked by prerequisite"
+                            />
+                          ) : (
+                            <span>
+                              {modDoneCount}/{mod.lessons.length}
+                            </span>
+                          )}
+                        </span>
                       </div>
                       {mod.lessons.map((les) => {
                         const active = les.id === activeLesson.id;
@@ -1339,18 +1602,30 @@ export function ClassroomView({
                           <button
                             key={les.id}
                             type="button"
-                            onClick={() =>
-                              onSelectLesson(activePath.id, mod.id, les.id)
-                            }
+                            onClick={() => {
+                              if (modGate && mod.id !== activeMod.id) {
+                                setLockedModuleNotice({
+                                  moduleTitle: mod.title,
+                                  reason: modGate.reason,
+                                });
+                                return;
+                              }
+                              setLockedModuleNotice(null);
+                              onSelectLesson(activePath.id, mod.id, les.id);
+                            }}
                             aria-current={active ? 'step' : undefined}
-                            className={`w-full text-left flex items-center gap-2 px-2.5 py-2 rounded-lg text-xs transition-colors ${
+                            className={`w-full text-left flex items-center gap-2 px-2 py-1.5 rounded-md text-xs transition-colors cursor-pointer ${
                               active
-                                ? 'bg-blue-600/15 text-blue-300 border border-blue-500/25'
-                                : 'text-slate-300 hover:bg-white/[0.04] border border-transparent'
+                                ? 'bg-blue-600/20 text-white border border-blue-500/35 font-medium'
+                                : modGate
+                                  ? 'text-slate-500 hover:bg-white/[0.03] border border-transparent'
+                                  : 'text-slate-300 hover:bg-white/[0.05] hover:text-white border border-transparent'
                             }`}
                           >
                             {done ? (
                               <CheckCircle2 className="w-3.5 h-3.5 text-emerald-400 shrink-0" />
+                            ) : modGate ? (
+                              <Lock className="w-3 h-3 text-amber-400/70 shrink-0" />
                             ) : (
                               <Circle className="w-3.5 h-3.5 text-slate-500 shrink-0" />
                             )}
@@ -1359,623 +1634,592 @@ export function ClassroomView({
                         );
                       })}
                     </div>
-                  ))}
-                </div>
-              ))}
-            </div>
-          </aside>
-        )}
-
-        {/* Main Lesson Canvas */}
-        <article
-          className={`${
-            qaOpen
-              ? 'xl:col-span-8'
-              : showSyllabus
-                ? 'xl:col-span-9'
-                : 'xl:col-span-12 max-w-4xl mx-auto w-full'
-          } space-y-5 min-w-0`}
-        >
-          {errorMsg && (
-            <div
-              role="alert"
-              className="p-4 rounded-lg border border-red-500/30 bg-red-500/10 text-red-200 text-sm"
-            >
-              {errorMsg}
-            </div>
-          )}
-
-          {/* Lesson Header */}
-          <header className="p-6 rounded-xl border border-white/10 bg-[#111622] space-y-4">
-            <div className="flex flex-wrap items-center justify-between gap-3">
-              <div className="text-xs text-slate-400">
-                <span>{activeMod.title}</span>
-                <span className="mx-1.5" aria-hidden="true">·</span>
-                <span>{presentation.formatLabel}</span>
-                <span className="mx-1.5" aria-hidden="true">·</span>
-                <span className="tabular-nums">
-                  {activeLesson.estimatedMinutes} min
-                </span>
+                  );
+                })}
               </div>
+            ))}
+          </nav>
 
+          {/* Pinned Previous / Next Lesson Bar (Dometrain bottom-left) */}
+          <div className="p-3 border-t border-white/10 grid grid-cols-2 gap-2 shrink-0 bg-[#0B0F19]">
+            <button
+              type="button"
+              disabled={!prevEntry}
+              onClick={() => {
+                if (prevEntry) {
+                  onSelectLesson(
+                    activePath.id,
+                    prevEntry.moduleId,
+                    prevEntry.lesson.id
+                  );
+                }
+              }}
+              className="inline-flex items-center justify-center gap-1.5 px-2.5 py-2 rounded-lg border border-white/10 bg-white/[0.03] hover:bg-white/[0.07] disabled:opacity-35 text-xs font-medium text-slate-200 transition-colors"
+            >
+              <ArrowLeft className="w-3.5 h-3.5" />
+              <span>Previous</span>
+            </button>
+            {nextEntry ? (
               <button
                 type="button"
-                onClick={handleEnrichLesson}
-                disabled={enriching}
-                className="inline-flex items-center gap-1.5 text-xs font-medium text-blue-400 hover:text-blue-300 disabled:opacity-50"
+                onClick={() =>
+                  onSelectLesson(
+                    activePath.id,
+                    nextEntry.moduleId,
+                    nextEntry.lesson.id
+                  )
+                }
+                className="inline-flex items-center justify-center gap-1.5 px-2.5 py-2 rounded-lg bg-blue-600 hover:bg-blue-500 text-xs font-medium text-white transition-colors"
               >
-                {enriching ? (
+                <span>Next</span>
+                <ArrowRight className="w-3.5 h-3.5" />
+              </button>
+            ) : (
+              <button
+                type="button"
+                onClick={() => onOpenAssessment(activeMod.id)}
+                className="inline-flex items-center justify-center gap-1.5 px-2.5 py-2 rounded-lg bg-blue-600 hover:bg-blue-500 text-xs font-medium text-white transition-colors"
+              >
+                <FileCheck2 className="w-3.5 h-3.5" />
+                <span>Quiz</span>
+              </button>
+            )}
+          </div>
+        </aside>
+      )}
+
+      {/* Main Studio Area (SkillForge Obsidian Forge Top Bar + Resizable Dual Panes) */}
+      <div className="flex-1 min-w-0 flex flex-col h-full overflow-hidden">
+        <div
+          className="h-[2px] w-full shrink-0 bg-gradient-to-r from-cyan-400/70 via-blue-500/40 to-transparent"
+          aria-hidden="true"
+        />
+        {/* Slim Studio Top Bar */}
+        <header className="h-12 shrink-0 px-4 border-b border-white/8 bg-[#0A0D14] flex items-center justify-between gap-3">
+          <div className="flex items-center gap-3 min-w-0">
+            {!showSyllabus && (
+              <div className="flex items-center gap-1.5 shrink-0">
+                <button
+                  type="button"
+                  onClick={() => onExitClassroom?.()}
+                  aria-label="Back to paths"
+                  title="Back to My Paths"
+                  className="p-1.5 rounded-full border border-white/10 bg-white/[0.03] hover:bg-white/[0.07] text-slate-300 hover:text-white"
+                >
+                  <ArrowLeft className="w-3.5 h-3.5" />
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setSyllabusOpen(true)}
+                  aria-label="Show course outline"
+                  title="Show outline"
+                  className="p-1.5 rounded-full border border-white/10 bg-white/[0.03] hover:bg-white/[0.07] text-slate-300 hover:text-white"
+                >
+                  <List className="w-3.5 h-3.5" />
+                </button>
+              </div>
+            )}
+            <div className="min-w-0">
+              <h1 className="font-display text-sm font-semibold text-white truncate leading-tight">
+                {activeLesson.title}
+              </h1>
+              <div className="text-[10px] font-medium uppercase tracking-wider text-cyan-400/80 truncate">
+                {activeMod.title}
+              </div>
+            </div>
+          </div>
+
+          <div className="flex items-center gap-1.5 shrink-0">
+            {useSplitStudio && (
+              <button
+                type="button"
+                onClick={() => setIdeCollapsed((v) => !v)}
+                className="hidden lg:inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-full border border-white/10 bg-white/[0.03] hover:bg-white/[0.08] text-xs font-medium text-slate-200 transition-colors"
+                title={ideCollapsed ? 'Expand IDE panel' : 'Shrink IDE panel'}
+              >
+                {ideCollapsed ? (
                   <>
-                    <Loader2 className="w-3.5 h-3.5 animate-spin" />
-                    <span>Expanding...</span>
+                    <PanelRightOpen className="w-3.5 h-3.5 text-cyan-400" />
+                    <span className="hidden xl:inline">Expand IDE</span>
                   </>
                 ) : (
                   <>
-                    <Sparkles className="w-3.5 h-3.5" />
-                    <span>Expand Lesson with AI</span>
+                    <PanelRightClose className="w-3.5 h-3.5 text-slate-400" />
+                    <span className="hidden xl:inline">Shrink IDE</span>
                   </>
                 )}
               </button>
-            </div>
-
-            <h1 className="font-display text-2xl font-bold text-white">
-              {activeLesson.title}
-            </h1>
-
-            {activeLesson.objectives.length > 0 && (
-              <p className="text-sm text-slate-300 leading-relaxed max-w-[68ch]">
-                <span className="font-medium text-slate-200">Goal: </span>
-                {activeLesson.objectives[0].statement}
-              </p>
             )}
 
-            {/* Subject-Adaptive Navigation: Show 3-Step Tabs for Technical Artifact Lessons, Continuous Reading Otherwise */}
-            {presentation.layoutMode === 'tabbed' && (
-              <div
-                role="tablist"
-                aria-label="Lesson sections"
-                className="inline-flex flex-wrap max-w-full items-center gap-1 p-1 rounded-lg bg-[#0B0E14] border border-white/8"
-              >
-                <button
-                  type="button"
-                  role="tab"
-                  aria-selected={lessonTab === 'concept'}
-                  onClick={() => setLessonTab('concept')}
-                  className={`px-3.5 py-1.5 rounded-md text-xs font-medium transition-colors whitespace-nowrap ${
-                    lessonTab === 'concept'
-                      ? 'bg-blue-600 text-white'
-                      : 'text-slate-400 hover:text-slate-100'
-                  }`}
-                >
-                  Concept
-                </button>
-                <button
-                  type="button"
-                  role="tab"
-                  aria-selected={lessonTab === 'examples'}
-                  onClick={() => setLessonTab('examples')}
-                  className={`px-3.5 py-1.5 rounded-md text-xs font-medium transition-colors whitespace-nowrap ${
-                    lessonTab === 'examples'
-                      ? 'bg-blue-600 text-white'
-                      : 'text-slate-400 hover:text-slate-100'
-                  }`}
-                >
-                  {presentation.examplesTabLabel}
-                </button>
-                <button
-                  type="button"
-                  role="tab"
-                  aria-selected={lessonTab === 'practice'}
-                  onClick={() => setLessonTab('practice')}
-                  className={`px-3.5 py-1.5 rounded-md text-xs font-medium transition-colors whitespace-nowrap ${
-                    lessonTab === 'practice'
-                      ? 'bg-blue-600 text-white'
-                      : 'text-slate-400 hover:text-slate-100'
-                  }`}
-                >
-                  Practice ({activeLesson.exercises.length})
-                </button>
-              </div>
-            )}
-          </header>
-
-          {/* Phase 4.7 Classroom Orchestrator Guidance */}
-          {(lessonGuidance || guidanceLoading) && (
-            <section
-              aria-label="Adaptive next step"
-              data-testid="classroom-orchestrator-guidance"
-              className="p-4 rounded-xl border border-white/10 bg-[#111622] space-y-3"
-            >
-              {guidanceLoading && !lessonGuidance ? (
-                <div className="flex items-center gap-2 text-xs text-slate-400">
-                  <Loader2 className="w-3.5 h-3.5 animate-spin text-blue-400" />
-                  <span>Evaluating adaptive next step...</span>
-                </div>
-              ) : (
-                lessonGuidance && (
-                  <>
-                    <div className="flex flex-col sm:flex-row sm:items-start justify-between gap-3">
-                      <div className="space-y-1.5 min-w-0">
-                        <div className="flex flex-wrap items-center gap-1.5 text-xs text-slate-400">
-                          <span
-                            className={`font-medium ${
-                              ORCHESTRATOR_ACTION_META[
-                                lessonGuidance.primaryRecommendation.actionType
-                              ].tone === 'critical'
-                                ? 'text-red-300'
-                                : ORCHESTRATOR_ACTION_META[
-                                      lessonGuidance.primaryRecommendation
-                                        .actionType
-                                    ].tone === 'amber'
-                                  ? 'text-amber-300'
-                                  : ORCHESTRATOR_ACTION_META[
-                                        lessonGuidance.primaryRecommendation
-                                          .actionType
-                                      ].tone === 'emerald'
-                                    ? 'text-emerald-300'
-                                    : 'text-blue-300'
-                            }`}
-                          >
-                            {
-                              ORCHESTRATOR_ACTION_META[
-                                lessonGuidance.primaryRecommendation.actionType
-                              ].label
-                            }
-                          </span>
-                          <span aria-hidden="true">·</span>
-                          <span>
-                            {getPriorityTierLabel(
-                              lessonGuidance.primaryRecommendation.priorityTier
-                            )}
-                          </span>
-                          {lessonGuidance.primaryRecommendation.competencyCode && (
-                            <>
-                              <span aria-hidden="true">·</span>
-                              <span className="font-mono text-slate-300">
-                                {
-                                  lessonGuidance.primaryRecommendation
-                                    .competencyCode
-                                }
-                              </span>
-                            </>
-                          )}
-                        </div>
-
-                        <h2 className="font-display text-sm font-semibold text-white">
-                          {lessonGuidance.primaryRecommendation.title}
-                        </h2>
-
-                        <p className="text-xs text-slate-300 leading-relaxed">
-                          <span className="font-medium text-slate-100">
-                            Why this step:{' '}
-                          </span>
-                          {lessonGuidance.primaryRecommendation.rationale}
-                        </p>
-
-                        {lessonGuidance.primaryRecommendation
-                          .explanationFactors.length > 0 && (
-                          <div className="text-[11px] text-slate-400">
-                            {lessonGuidance.primaryRecommendation.explanationFactors
-                              .slice(0, 2)
-                              .join(' · ')}
-                          </div>
-                        )}
-                      </div>
-
-                      <button
-                        type="button"
-                        data-testid="classroom-orchestrator-cta"
-                        onClick={() => {
-                          const rec = lessonGuidance.primaryRecommendation;
-                          if (
-                            rec.actionType === 'alternative_explanation' &&
-                            rec.lessonId === activeLesson.id
-                          ) {
-                            explanationSectionRef.current?.scrollIntoView({
-                              behavior: 'smooth',
-                              block: 'start',
-                            });
-                            void handleRequestAdaptiveExplanation(
-                              rec.actionTarget.explanationMode ??
-                                'explain_differently'
-                            );
-                            return;
-                          }
-                          if (
-                            rec.actionType === 'socratic_tutoring' &&
-                            rec.lessonId === activeLesson.id
-                          ) {
-                            tutorSectionRef.current?.scrollIntoView({
-                              behavior: 'smooth',
-                              block: 'start',
-                            });
-                            if (!tutorSession || tutorSession.status !== 'active') {
-                              void handleStartTutorSession({});
-                            }
-                            return;
-                          }
-                          if (
-                            (rec.actionType === 'guided_practice' ||
-                              rec.actionType === 'independent_practice') &&
-                            rec.lessonId === activeLesson.id
-                          ) {
-                            practiceSectionRef.current?.scrollIntoView({
-                              behavior: 'smooth',
-                              block: 'start',
-                            });
-                            if (
-                              !practiceSession ||
-                              practiceSession.status !== 'active'
-                            ) {
-                              void handleStartPracticeSession({
-                                preferredMode:
-                                  rec.actionTarget.practiceMode ??
-                                  (rec.actionType === 'guided_practice'
-                                    ? 'guided'
-                                    : 'application'),
-                              });
-                            }
-                            return;
-                          }
-                          onExecuteRecommendation?.(rec);
-                        }}
-                        className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-lg bg-blue-600 hover:bg-blue-500 text-white text-xs font-medium whitespace-nowrap shrink-0"
-                      >
-                        <Sparkles className="w-3.5 h-3.5" />
-                        <span>
-                          {getOrchestratorCtaLabel(
-                            lessonGuidance.primaryRecommendation
-                          )}
-                        </span>
-                        <ArrowRight className="w-3.5 h-3.5" />
-                      </button>
-                    </div>
-
-                    {lessonGuidance.activeGate && (
-                      <div className="pt-2.5 border-t border-white/8 flex items-start gap-2 text-xs text-amber-200">
-                        <Lock className="w-3.5 h-3.5 text-amber-300 shrink-0 mt-0.5" />
-                        <span>{lessonGuidance.activeGate.reason}</span>
-                      </div>
-                    )}
-                  </>
-                )
-              )}
-            </section>
-          )}
-
-          <div ref={explanationSectionRef}>
-            <AdaptiveExplanationPanel
-              lessonTitle={activeLesson.title}
-              moduleCompetencies={moduleCompetencies}
-              selectedCompetencyId={adaptiveCompId ?? moduleCompetencies[0]?.id}
-              onChangeCompetencyId={setAdaptiveCompId}
-              questionDraft={adaptiveQuestion}
-              onChangeQuestionDraft={setAdaptiveQuestion}
-              loading={adaptiveLoading}
-              activeRequestMode={adaptiveRequestMode}
-              error={adaptiveError}
-              response={adaptiveResponse}
-              onRequestExplanation={handleRequestAdaptiveExplanation}
-              onDismissError={() => setAdaptiveError(null)}
-              onDismissExplanation={() => setAdaptiveResponse(null)}
-            />
-          </div>
-
-          <div ref={tutorSectionRef}>
-            <SocraticTutorPanel
-              lessonTitle={activeLesson.title}
-              moduleCompetencies={moduleCompetencies}
-              selectedCompetencyId={adaptiveCompId ?? moduleCompetencies[0]?.id}
-              onChangeCompetencyId={setAdaptiveCompId}
-              session={tutorSession}
-              availableSessions={tutorSessionsForLesson}
-              initialLoading={tutorLoadingList}
-              busyAction={tutorBusyAction}
-              error={tutorError}
-              conflictError={tutorConflictError}
-              onStartSession={handleStartTutorSession}
-              onSelectSession={(picked) => {
-                setTutorError(null);
-                setTutorConflictError(false);
-                setTutorSession(picked);
-              }}
-              onSubmitResponse={handleSubmitTutorResponse}
-              onRequestHint={handleRequestTutorHint}
-              onRequestExplanation={handleRequestTutorExplanation}
-              onStartVerification={handleStartTutorVerification}
-              onTogglePause={handleToggleTutorPause}
-              onReloadSession={handleReloadTutorSession}
-              onDismissError={() => {
-                setTutorError(null);
-                setTutorConflictError(false);
-              }}
-            />
-          </div>
-
-          <div ref={practiceSectionRef}>
-            <AdaptivePracticePanel
-              lessonTitle={activeLesson.title}
-              moduleCompetencies={moduleCompetencies}
-              selectedCompetencyId={adaptiveCompId ?? moduleCompetencies[0]?.id}
-              onChangeCompetencyId={setAdaptiveCompId}
-              session={practiceSession}
-              availableSessions={practiceSessionsForLesson}
-              initialLoading={practiceLoadingList}
-              busyAction={practiceBusyAction}
-              error={practiceError}
-              conflictError={practiceConflictError}
-              onStartSession={handleStartPracticeSession}
-              onSelectSession={(picked) => {
-                setPracticeError(null);
-                setPracticeConflictError(false);
-                setPracticeSession(picked);
-              }}
-              onSubmitAnswer={handleSubmitPracticeAnswer}
-              onRequestHint={handleRequestPracticeHint}
-              onNextExercise={handleNextPracticeExercise}
-              onUpdateStatus={handleUpdatePracticeStatus}
-              onReloadSession={handleReloadPracticeSession}
-              onDismissError={() => {
-                setPracticeError(null);
-                setPracticeConflictError(false);
-              }}
-            />
-          </div>
-
-          {/* Body: Either Continuous Reading Flow OR Focused 3-Tab Sections */}
-          {presentation.layoutMode === 'continuous' ? (
-            <section className="p-6 rounded-xl border border-white/10 bg-[#111622] space-y-8">
-              {renderConceptContent()}
-
-              {(presentation.hasCodeExamples ||
-                presentation.hasDiagram ||
-                presentation.hasTradeoffs) && (
-                <div className="pt-6 border-t border-white/8">
-                  {renderExamplesAndFlow()}
-                </div>
-              )}
-
-              <div className="pt-6 border-t border-white/8">
-                {renderPracticeAndSummary()}
-              </div>
-            </section>
-          ) : (
-            <>
-              {lessonTab === 'concept' && (
-                <section className="p-6 rounded-xl border border-white/10 bg-[#111622] space-y-6">
-                  {renderConceptContent()}
-                  <div className="pt-4 border-t border-white/8 flex items-center justify-between gap-4">
-                    <span className="text-xs text-slate-400">
-                      Continue to worked examples and visual flow.
-                    </span>
-                    <button
-                      type="button"
-                      onClick={() => setLessonTab('examples')}
-                      className="inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-lg border border-white/12 hover:bg-white/5 text-xs font-medium text-slate-100 whitespace-nowrap"
-                    >
-                      <span>Next: {presentation.examplesTabLabel}</span>
-                      <ArrowRight className="w-3.5 h-3.5" />
-                    </button>
-                  </div>
-                </section>
-              )}
-
-              {lessonTab === 'examples' && (
-                <section className="p-6 rounded-xl border border-white/10 bg-[#111622] space-y-6">
-                  {renderExamplesAndFlow()}
-                  <div className="pt-4 border-t border-white/8 flex items-center justify-between gap-4">
-                    <span className="text-xs text-slate-400">
-                      Apply what you read in guided exercises.
-                    </span>
-                    <button
-                      type="button"
-                      onClick={() => setLessonTab('practice')}
-                      className="inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-lg bg-blue-600 hover:bg-blue-500 text-xs font-medium text-white whitespace-nowrap"
-                    >
-                      <span>Next: Practice</span>
-                      <ArrowRight className="w-3.5 h-3.5" />
-                    </button>
-                  </div>
-                </section>
-              )}
-
-              {lessonTab === 'practice' && (
-                <section className="p-6 rounded-xl border border-white/10 bg-[#111622] space-y-6">
-                  {renderPracticeAndSummary()}
-                </section>
-              )}
-            </>
-          )}
-
-          {/* Bottom Completion & Next Lesson Progression Card */}
-          <footer className="p-5 rounded-xl border border-white/10 bg-[#111622] flex flex-col sm:flex-row sm:items-center justify-between gap-4">
-            <div className="flex items-center gap-3">
-              {prevEntry && (
-                <button
-                  type="button"
-                  onClick={() =>
-                    onSelectLesson(
-                      activePath.id,
-                      prevEntry.moduleId,
-                      prevEntry.lesson.id
-                    )
-                  }
-                  className="inline-flex items-center gap-2 px-3.5 py-2 rounded-lg border border-white/10 hover:bg-white/[0.05] text-xs font-medium text-slate-200 max-w-[200px] truncate"
-                >
-                  <ArrowLeft className="w-3.5 h-3.5 shrink-0" />
-                  <span className="truncate">{prevEntry.lesson.title}</span>
-                </button>
-              )}
-            </div>
-
-            <div className="flex flex-wrap items-center gap-2.5 sm:justify-end">
+            {activeLesson.exercises.length > 0 && (
               <button
                 type="button"
-                onClick={handleToggleComplete}
-                disabled={togglingComplete}
-                className={`inline-flex items-center gap-1.5 px-3.5 py-2 rounded-lg text-xs font-medium whitespace-nowrap transition-colors ${
-                  isCompleted
-                    ? 'bg-emerald-600/20 border border-emerald-500/40 text-emerald-200'
-                    : 'border border-white/12 hover:bg-white/5 text-slate-200'
-                }`}
+                onClick={() => setSplitStudio((v) => !v)}
+                className="hidden lg:inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-full border border-white/10 bg-white/[0.03] hover:bg-white/[0.07] text-xs font-medium text-slate-300"
+                title="Switch between Split Studio and Single Column"
               >
-                <CheckCircle2 className="w-3.5 h-3.5" />
-                <span>
-                  {isCompleted ? 'Lesson Completed' : 'Mark Lesson Complete'}
+                {splitStudio ? (
+                  <Columns2 className="w-3.5 h-3.5 text-cyan-400" />
+                ) : (
+                  <BookOpen className="w-3.5 h-3.5 text-slate-400" />
+                )}
+                <span className="hidden xl:inline">
+                  {splitStudio ? 'Split' : 'Reader'}
                 </span>
               </button>
+            )}
 
-              {(isLastLessonInModule || !nextEntry) && (
-                <button
-                  type="button"
-                  onClick={() => onOpenAssessment(activeMod.id)}
-                  className="inline-flex items-center gap-1.5 px-4 py-2 rounded-lg bg-blue-600 hover:bg-blue-500 text-white text-xs font-medium whitespace-nowrap"
-                >
-                  <FileCheck2 className="w-3.5 h-3.5" />
-                  <span>Take Module Quiz</span>
-                </button>
+            <button
+              type="button"
+              onClick={handleToggleBookmark}
+              aria-label={isBookmarked ? 'Remove bookmark' : 'Bookmark lesson'}
+              title={isBookmarked ? 'Saved' : 'Save lesson'}
+              className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-full border border-white/10 bg-white/[0.03] hover:bg-white/[0.07] text-xs text-slate-300"
+            >
+              {isBookmarked ? (
+                <BookmarkCheck className="w-3.5 h-3.5 text-cyan-400" />
+              ) : (
+                <Bookmark className="w-3.5 h-3.5" />
               )}
+            </button>
 
-              {nextEntry && (
-                <button
-                  type="button"
-                  onClick={() =>
-                    onSelectLesson(
-                      activePath.id,
-                      nextEntry.moduleId,
-                      nextEntry.lesson.id
-                    )
-                  }
-                  className={`inline-flex items-center gap-2 px-4 py-2 rounded-lg text-xs font-medium max-w-[240px] truncate ${
-                    isLastLessonInModule
-                      ? 'border border-white/12 hover:bg-white/5 text-slate-200'
-                      : 'bg-blue-600 hover:bg-blue-500 text-white'
-                  }`}
-                >
-                  <span className="truncate">Next: {nextEntry.lesson.title}</span>
-                  <ArrowRight className="w-3.5 h-3.5 shrink-0" />
-                </button>
-              )}
-            </div>
-          </footer>
-        </article>
-
-        {/* Contextual Lesson Mentor Drawer */}
-        {qaOpen && (
-          <aside
-            aria-label="Lesson AI Mentor"
-            className="xl:col-span-4 rounded-xl border border-white/12 bg-[#111622] flex flex-col xl:sticky xl:top-20 max-h-[calc(100vh-7rem)] overflow-hidden"
-          >
-            <div className="px-4 py-3 border-b border-white/8 flex items-center justify-between gap-2">
-              <div className="min-w-0">
-                <h3 className="font-display text-sm font-semibold text-white truncate">
-                  Lesson Mentor
-                </h3>
-                <div className="text-[11px] text-slate-400 truncate">
-                  {activeLesson.title}
-                </div>
-              </div>
+            {retentionPool.length > 0 && (
               <button
                 type="button"
-                onClick={() => setQaOpen(false)}
-                aria-label="Close Lesson Mentor"
-                className="p-1.5 rounded hover:bg-white/8 text-slate-400 hover:text-white shrink-0"
+                onClick={() =>
+                  onOpenRetentionReview((dueRetention ?? retentionPool[0])?.id)
+                }
+                className="hidden sm:inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-full border border-white/10 bg-white/[0.03] hover:bg-white/[0.07] text-xs font-medium text-slate-200"
               >
-                <X className="w-4 h-4" />
+                <Brain className="w-3.5 h-3.5 text-amber-400" />
+                <span className="hidden xl:inline">Review</span>
               </button>
-            </div>
+            )}
 
-            <div className="px-4 py-2.5 border-b border-white/8 flex flex-wrap gap-1.5">
-              {(['hint', 'explain', 'debug', 'review'] as MentorMode[]).map(
-                (m) => (
-                  <button
-                    key={m}
-                    type="button"
-                    onClick={() => setQaMode(m)}
-                    className={`px-2.5 py-1 rounded text-xs font-medium capitalize transition-colors ${
-                      qaMode === m
-                        ? 'bg-blue-600 text-white'
-                        : 'bg-white/[0.04] text-slate-300 hover:bg-white/[0.08]'
-                    }`}
-                  >
-                    {m}
-                  </button>
-                )
-              )}
-            </div>
-
-            <div className="flex-1 overflow-y-auto p-4 space-y-3">
-              {qaMessages.length === 0 ? (
-                <div className="space-y-3">
-                  <p className="text-xs text-slate-400 leading-relaxed">
-                    Ask a question about this lesson or start with one below:
-                  </p>
-                  <div className="space-y-1.5">
-                    {[
-                      `Explain the key idea behind "${activeLesson.title}" simply.`,
-                      'What mistake should I watch out for first?',
-                      'Give me a small check question to test my understanding.',
-                    ].map((suggestion) => (
-                      <button
-                        key={suggestion}
-                        type="button"
-                        onClick={() => sendLessonQuestion(suggestion)}
-                        className="w-full text-left p-2.5 rounded-lg border border-white/8 bg-[#0B0E14] hover:border-blue-500/40 text-xs text-slate-300 hover:text-white transition-colors"
-                      >
-                        {suggestion}
-                      </button>
-                    ))}
-                  </div>
-                </div>
-              ) : (
-                qaMessages.map((msg) => (
-                  <div
-                    key={msg.id}
-                    className={`p-3 rounded-lg text-xs ${
-                      msg.role === 'user'
-                        ? 'bg-blue-600/12 border border-blue-500/25 text-slate-100 ml-6'
-                        : 'bg-[#0B0E14] border border-white/8 text-slate-200 mr-4'
-                    }`}
-                  >
-                    <RichText text={msg.content} />
-                  </div>
-                ))
-              )}
-              {qaSending && (
-                <div className="p-3 rounded-lg border border-white/8 bg-[#0B0E14] text-xs text-slate-400 flex items-center gap-2">
-                  <Loader2 className="w-3.5 h-3.5 animate-spin text-blue-400" />
-                  <span>Thinking...</span>
-                </div>
-              )}
-            </div>
-
-            <form
-              onSubmit={handleSendQuestion}
-              className="p-3 border-t border-white/8 flex gap-2"
+            <button
+              type="button"
+              data-testid="open-ai-tutor-btn"
+              onClick={() => {
+                setTutorDrawerTab('explain');
+                setTutorDrawerOpen((v) => !v);
+              }}
+              className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-full border text-xs font-medium transition-colors ${
+                tutorDrawerOpen
+                  ? 'bg-cyan-500/15 border-cyan-400/40 text-cyan-200'
+                  : 'border-white/10 bg-white/[0.03] hover:bg-white/[0.07] text-slate-200'
+              }`}
             >
-              <label htmlFor="lesson-mentor-input" className="sr-only">
-                Ask the lesson mentor
-              </label>
-              <input
-                id="lesson-mentor-input"
-                type="text"
-                value={qaInput}
-                onChange={(e) => setQaInput(e.target.value)}
-                placeholder={`Ask (${qaMode})...`}
-                className="flex-1 rounded-lg bg-[#0B0E14] border border-white/12 px-3 py-2 text-xs text-slate-100 placeholder:text-slate-500 focus:border-blue-500 focus:outline-none"
-              />
-              <button
-                type="submit"
-                disabled={!qaInput.trim() || qaSending}
-                aria-label="Send question to lesson mentor"
-                className="px-3 py-2 rounded-lg bg-blue-600 hover:bg-blue-500 disabled:opacity-40 text-white"
+              <Sparkles className="w-3.5 h-3.5 text-cyan-400" />
+              <span>AI Tutor</span>
+            </button>
+
+            <button
+              type="button"
+              onClick={handleToggleComplete}
+              disabled={togglingComplete}
+              className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-full text-xs font-medium whitespace-nowrap transition-colors ${
+                isCompleted
+                  ? 'bg-emerald-500/15 border border-emerald-400/40 text-emerald-200'
+                  : 'bg-cyan-600 hover:bg-cyan-500 text-white'
+              }`}
+            >
+              <CheckCircle2 className="w-3.5 h-3.5" />
+              <span>{isCompleted ? 'Completed' : 'Complete'}</span>
+            </button>
+          </div>
+        </header>
+
+        {/* Studio Body: Resizable Dual Split Panes (Instructions | Draggable Handle | Shrinkable IDE) */}
+        {useSplitStudio ? (
+          <div
+            ref={splitContainerRef}
+            className={`flex-1 min-h-0 flex flex-col lg:flex-row overflow-hidden ${
+              isDraggingSplit ? 'select-none cursor-col-resize' : ''
+            }`}
+          >
+            {/* Pane 2: Center Instructions (auto-expands when IDE is shrunk) */}
+            <section
+              aria-label="Lesson instructions"
+              style={
+                !ideCollapsed
+                  ? ({ flexBasis: `${100 - ideWidthPercent}%` } as const)
+                  : undefined
+              }
+              className={`${
+                ideCollapsed ? 'flex-1' : 'lg:flex-none lg:min-w-[280px]'
+              } h-1/2 lg:h-full flex flex-col border-b lg:border-b-0 border-white/8 bg-[#0C0F17] min-w-0`}
+            >
+              <div className="h-11 shrink-0 px-5 border-b border-white/8 bg-[#0A0D14] flex items-center justify-between gap-2">
+                <div className="flex items-center gap-2 min-w-0">
+                  <BookOpen className="w-3.5 h-3.5 text-cyan-400 shrink-0" />
+                  <span className="text-xs font-semibold text-slate-100">
+                    Lesson Guide
+                  </span>
+                  <span className="hidden sm:inline-flex px-2 py-0.5 rounded-full bg-white/[0.04] border border-white/10 text-[10px] font-medium text-slate-300">
+                    {presentation.formatLabel}
+                  </span>
+                </div>
+
+                <button
+                  type="button"
+                  onClick={handleEnrichLesson}
+                  disabled={enriching}
+                  className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full border border-cyan-400/25 bg-cyan-500/10 hover:bg-cyan-500/20 text-[11px] font-medium text-cyan-300 disabled:opacity-50 whitespace-nowrap"
+                  title="Rewrite this lesson in simpler plain English with step-by-step examples"
+                >
+                  {enriching ? (
+                    <>
+                      <Loader2 className="w-3 h-3 animate-spin" />
+                      <span>Simplifying...</span>
+                    </>
+                  ) : (
+                    <>
+                      <Sparkles className="w-3 h-3" />
+                      <span>Simplify with AI</span>
+                    </>
+                  )}
+                </button>
+              </div>
+
+              {/* Subtle SkillForge Reading Progress Hairline */}
+              <div className="h-[2px] w-full bg-white/[0.04] shrink-0 overflow-hidden">
+                <div
+                  className="h-full bg-gradient-to-r from-cyan-400 to-emerald-400 transition-[width] duration-150"
+                  style={{ width: `${readProgress}%` }}
+                />
+              </div>
+
+              <div
+                ref={instructionsScrollRef}
+                onScroll={(e) => {
+                  const el = e.currentTarget;
+                  const maxScroll = el.scrollHeight - el.clientHeight;
+                  setReadProgress(
+                    maxScroll > 0
+                      ? Math.min(100, Math.round((el.scrollTop / maxScroll) * 100))
+                      : 0
+                  );
+                }}
+                className="flex-1 overflow-y-auto px-6 py-6 space-y-5"
               >
-                <Send className="w-3.5 h-3.5" />
-              </button>
-            </form>
-          </aside>
+                {errorMsg && (
+                  <div
+                    role="alert"
+                    className="p-3.5 rounded-lg border border-red-500/30 bg-red-500/10 text-red-200 text-xs"
+                  >
+                    {errorMsg}
+                  </div>
+                )}
+
+                {(activeModuleGate || lockedModuleNotice) && (
+                  <div
+                    role="status"
+                    aria-label="Module prerequisite gate"
+                    data-testid="locked-module-gate-notice"
+                    className="p-3.5 rounded-lg border border-amber-500/30 bg-amber-500/[0.07] flex items-start justify-between gap-3 text-xs text-amber-100"
+                  >
+                    <div className="flex items-start gap-2">
+                      <Lock className="w-4 h-4 text-amber-300 shrink-0 mt-0.5" />
+                      <div className="space-y-0.5">
+                        <div className="font-semibold text-amber-200">
+                          {lockedModuleNotice
+                            ? `Module Locked: ${lockedModuleNotice.moduleTitle}`
+                            : `Prerequisite Required for ${activeMod.title}`}
+                        </div>
+                        <p className="text-amber-100/90 leading-relaxed">
+                          {lockedModuleNotice?.reason ?? activeModuleGate?.reason}
+                        </p>
+                      </div>
+                    </div>
+                    {lockedModuleNotice && (
+                      <button
+                        type="button"
+                        onClick={() => setLockedModuleNotice(null)}
+                        aria-label="Dismiss locked module notice"
+                        className="p-1 rounded hover:bg-white/10 text-amber-200 shrink-0"
+                      >
+                        <X className="w-3.5 h-3.5" />
+                      </button>
+                    )}
+                  </div>
+                )}
+
+                {renderDometrainInstructions()}
+
+                {(isLastLessonInModule || !nextEntry) && (
+                  <div className="pt-4 border-t border-white/8 flex items-center justify-between gap-3">
+                    <span className="text-xs text-slate-400">
+                      Finished this module?
+                    </span>
+                    <button
+                      type="button"
+                      onClick={() => onOpenAssessment(activeMod.id)}
+                      className="inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-lg bg-blue-600 hover:bg-blue-500 text-white text-xs font-medium"
+                    >
+                      <FileCheck2 className="w-3.5 h-3.5" />
+                      <span>Take Module Quiz</span>
+                    </button>
+                  </div>
+                )}
+              </div>
+            </section>
+
+            {/* Interactive Drag Splitter Handle (drag to resize IDE, double-click to reset) */}
+            {!ideCollapsed && (
+              <div
+                role="separator"
+                aria-orientation="vertical"
+                aria-label="Resize IDE panel"
+                title="Drag to resize IDE panel (double-click to reset)"
+                onPointerDown={() => setIsDraggingSplit(true)}
+                onDoubleClick={() => {
+                  setIdeWidthPercent(54);
+                  try {
+                    window.localStorage.setItem('skillforge:ide-width-pct', '54');
+                  } catch {
+                    // ignore
+                  }
+                }}
+                className="hidden lg:flex w-1.5 shrink-0 cursor-col-resize items-center justify-center bg-white/[0.04] hover:bg-cyan-400/40 active:bg-cyan-400/70 transition-colors group"
+              >
+                <div className="w-0.5 h-8 rounded-full bg-white/20 group-hover:bg-cyan-300 transition-colors" />
+              </div>
+            )}
+
+            {/* Pane 3: Right Resizable / Shrinkable Code & Challenge Workbench */}
+            {ideCollapsed ? (
+              <aside
+                aria-label="Collapsed IDE rail"
+                className="hidden lg:flex w-11 shrink-0 h-full flex-col items-center py-3 gap-3 border-l border-white/8 bg-[#090C12]"
+              >
+                <button
+                  type="button"
+                  onClick={() => setIdeCollapsed(false)}
+                  aria-label="Expand IDE workbench"
+                  title="Expand IDE workbench"
+                  className="p-2 rounded-lg border border-cyan-400/30 bg-cyan-500/10 hover:bg-cyan-500/20 text-cyan-300 transition-colors"
+                >
+                  <PanelRightOpen className="w-4 h-4" />
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setIdeCollapsed(false)}
+                  className="flex flex-col items-center gap-2 text-[10px] font-mono uppercase tracking-widest text-slate-400 hover:text-cyan-300 transition-colors"
+                  style={{ writingMode: 'vertical-rl' }}
+                >
+                  <Code2 className="w-3.5 h-3.5 text-cyan-400" />
+                  <span>Workbench</span>
+                </button>
+              </aside>
+            ) : (
+              <section
+                aria-label="Interactive challenge workbench"
+                ref={practiceSectionRef}
+                style={{ flexBasis: `${ideWidthPercent}%` }}
+                className="lg:flex-none lg:min-w-[280px] h-1/2 lg:h-full flex flex-col bg-[#07090E] min-w-0 overflow-hidden"
+              >
+              <LessonChallengeSection
+                studioMode
+                lessonId={activeLesson.id}
+                lessonTitle={activeLesson.title}
+                lessonExercise={activeLesson.exercises[0]}
+                session={practiceSession}
+                initialLoading={practiceLoadingList}
+                busyAction={practiceBusyAction}
+                error={practiceError}
+                conflictError={practiceConflictError}
+                onStartLessonChallenge={() =>
+                  void handleStartPracticeSession({
+                    source: 'lesson_challenge',
+                  })
+                }
+                onSubmitAnswer={handleSubmitPracticeAnswer}
+                onRequestHint={handleRequestPracticeHint}
+                onRetryChallenge={() =>
+                  void handleNextPracticeExercise(undefined, true)
+                }
+                onNextAdaptiveChallenge={() =>
+                  void handleNextPracticeExercise(undefined, false)
+                }
+                onReloadSession={handleReloadPracticeSession}
+                onDismissError={() => {
+                  setPracticeError(null);
+                  setPracticeConflictError(false);
+                }}
+                onOpenMistakeTutor={() => {
+                  setTutorDrawerTab('explain');
+                  setTutorDrawerOpen(true);
+                  const latestErr = practiceSession
+                    ? [...practiceSession.attempts]
+                        .reverse()
+                        .find((a) => a.evaluation.outcome !== 'correct')
+                    : null;
+                  const mistakePrompt = latestErr
+                    ? `Help me understand my mistake on "${latestErr.exerciseTitle}" (${latestErr.evaluation.outcome}). Feedback: ${latestErr.evaluation.feedbackSummary}`
+                    : `Help me understand common mistakes on "${activeLesson.title}".`;
+                  void handleRequestAdaptiveExplanation(
+                    'understand_mistake',
+                    mistakePrompt
+                  );
+                }}
+              />
+              </section>
+            )}
+          </div>
+        ) : (
+          /* Single-Column Reader Mode (when Split toggled off or lesson has no exercises) */
+          <div className="flex-1 overflow-y-auto px-4 sm:px-8 py-6">
+            <article className="max-w-3xl mx-auto space-y-6">
+              {errorMsg && (
+                <div
+                  role="alert"
+                  className="p-4 rounded-lg border border-red-500/30 bg-red-500/10 text-red-200 text-sm"
+                >
+                  {errorMsg}
+                </div>
+              )}
+
+              <section className="p-6 rounded-xl border border-white/10 bg-[#111622] space-y-6">
+                <div className="flex items-center justify-between gap-2 pb-3 border-b border-white/8">
+                  <span className="text-xs font-medium text-slate-400">
+                    {presentation.formatLabel} · {activeLesson.estimatedMinutes} min
+                  </span>
+                  <button
+                    type="button"
+                    onClick={handleEnrichLesson}
+                    disabled={enriching}
+                    className="inline-flex items-center gap-1.5 text-xs font-medium text-blue-400 hover:text-blue-300 disabled:opacity-50"
+                  >
+                    {enriching ? (
+                      <>
+                        <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                        <span>Simplifying...</span>
+                      </>
+                    ) : (
+                      <>
+                        <Sparkles className="w-3.5 h-3.5" />
+                        <span>Simplify with AI</span>
+                      </>
+                    )}
+                  </button>
+                </div>
+
+                {presentation.layoutMode === 'tabbed' && (
+                  <div
+                    role="tablist"
+                    aria-label="Lesson sections"
+                    className="inline-flex flex-wrap max-w-full items-center gap-1 p-1 rounded-lg bg-[#0B0E14] border border-white/8"
+                  >
+                    <button
+                      type="button"
+                      role="tab"
+                      aria-selected={lessonTab === 'concept'}
+                      onClick={() => setLessonTab('concept')}
+                      className={`px-3.5 py-1.5 rounded-md text-xs font-medium transition-colors ${
+                        lessonTab === 'concept'
+                          ? 'bg-blue-600 text-white'
+                          : 'text-slate-400 hover:text-slate-100'
+                      }`}
+                    >
+                      Concept
+                    </button>
+                    <button
+                      type="button"
+                      role="tab"
+                      aria-selected={lessonTab === 'examples'}
+                      onClick={() => setLessonTab('examples')}
+                      className={`px-3.5 py-1.5 rounded-md text-xs font-medium transition-colors ${
+                        lessonTab === 'examples'
+                          ? 'bg-blue-600 text-white'
+                          : 'text-slate-400 hover:text-slate-100'
+                      }`}
+                    >
+                      {presentation.examplesTabLabel}
+                    </button>
+                    <button
+                      type="button"
+                      role="tab"
+                      aria-selected={lessonTab === 'practice'}
+                      onClick={() => setLessonTab('practice')}
+                      className={`px-3.5 py-1.5 rounded-md text-xs font-medium transition-colors ${
+                        lessonTab === 'practice'
+                          ? 'bg-blue-600 text-white'
+                          : 'text-slate-400 hover:text-slate-100'
+                      }`}
+                    >
+                      Practice ({activeLesson.exercises.length})
+                    </button>
+                  </div>
+                )}
+
+                {presentation.layoutMode === 'continuous' ? (
+                  <>
+                    {renderConceptContent()}
+                    {(presentation.hasCodeExamples ||
+                      presentation.hasDiagram ||
+                      presentation.hasTradeoffs) && (
+                      <div className="pt-6 border-t border-white/8">
+                        {renderExamplesAndFlow()}
+                      </div>
+                    )}
+                    <div className="pt-6 border-t border-white/8">
+                      {renderPracticeAndSummary()}
+                    </div>
+                  </>
+                ) : lessonTab === 'concept' ? (
+                  renderConceptContent()
+                ) : lessonTab === 'examples' ? (
+                  renderExamplesAndFlow()
+                ) : (
+                  renderPracticeAndSummary()
+                )}
+              </section>
+            </article>
+          </div>
         )}
       </div>
+
+      {/* Unified On-Demand AI Tutor Drawer */}
+      <AITutorDrawer
+        open={tutorDrawerOpen}
+        onClose={() => setTutorDrawerOpen(false)}
+        initialTab={tutorDrawerTab}
+        lessonTitle={activeLesson.title}
+        moduleCompetencies={moduleCompetencies}
+        selectedCompetencyId={adaptiveCompId ?? moduleCompetencies[0]?.id}
+        onChangeCompetencyId={setAdaptiveCompId}
+        explanationHistory={explanationHistoryByLesson[activeLesson.id] ?? []}
+        explanationLoading={adaptiveLoading}
+        activeExplanationMode={adaptiveRequestMode}
+        explanationError={adaptiveError}
+        onRequestExplanation={handleRequestAdaptiveExplanation}
+        onDismissExplanationError={() => setAdaptiveError(null)}
+        tutorSession={tutorSession}
+        availableTutorSessions={tutorSessionsForLesson}
+        tutorInitialLoading={tutorLoadingList}
+        tutorBusyAction={tutorBusyAction}
+        tutorError={tutorError}
+        tutorConflictError={tutorConflictError}
+        onStartTutorSession={handleStartTutorSession}
+        onSelectTutorSession={(picked) => {
+          setTutorError(null);
+          setTutorConflictError(false);
+          setTutorSession(picked);
+        }}
+        onSubmitTutorResponse={handleSubmitTutorResponse}
+        onRequestTutorHint={handleRequestTutorHint}
+        onRequestTutorExplanation={handleRequestTutorExplanation}
+        onStartTutorVerification={handleStartTutorVerification}
+        onToggleTutorPause={handleToggleTutorPause}
+        onReloadTutorSession={handleReloadTutorSession}
+        onDismissTutorError={() => {
+          setTutorError(null);
+          setTutorConflictError(false);
+        }}
+        practiceSession={practiceSession}
+        practiceBusy={practiceBusyAction !== null}
+        onRequestChallengeHint={() => void handleRequestPracticeHint(false)}
+      />
     </div>
   );
 }

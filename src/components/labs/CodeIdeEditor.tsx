@@ -1,6 +1,15 @@
 import React, { useMemo, useRef, useState } from 'react';
 import type { LabLanguage } from '../../../shared/types';
 
+export interface CodeTerminalOutput {
+  status: string;
+  passed: boolean;
+  stdout: string;
+  stderr: string;
+  durationMs: number;
+  unavailableReason?: string;
+}
+
 interface CodeIdeEditorProps {
   id?: string;
   fileName: string;
@@ -9,6 +18,25 @@ interface CodeIdeEditorProps {
   onChange: (next: string) => void;
   onRunShortcut?: () => void;
   readOnly?: boolean;
+  /** Optional workbench terminal integration (Dometrain / VS Code style bottom panel) */
+  terminalOutput?: CodeTerminalOutput | null;
+  runningCode?: boolean;
+  onRunCode?: () => void;
+  onClearTerminal?: () => void;
+  starterCode?: string;
+  onResetStarter?: () => void;
+  editorHeightClass?: string;
+  /** Full-bleed Dometrain studio mode: fills parent height without outer card borders */
+  fullHeight?: boolean;
+  onSubmitCode?: () => void;
+  submittingCode?: boolean;
+  submitDisabled?: boolean;
+  submitLabel?: string;
+  extraToolbarActions?: React.ReactNode;
+  testCriteria?: string[];
+  resultTabContent?: React.ReactNode;
+  resultTabBadge?: { label: string; tone: 'pass' | 'partial' | 'fail' } | null;
+  resultVersion?: number;
 }
 
 const KEYWORDS_BY_LANG: Record<LabLanguage, Set<string>> = {
@@ -82,7 +110,11 @@ function highlightCodeHtml(code: string, language: LabLanguage): string {
     }
     const [full, comment, str, , , , num, ident] = match;
     if (comment) {
-      out += `<span class="text-slate-500 italic">${escapeHtml(full)}</span>`;
+      if (/\bTODO\b/i.test(full)) {
+        out += `<span class="text-amber-300/95 bg-amber-500/10 rounded px-0.5 italic">${escapeHtml(full)}</span>`;
+      } else {
+        out += `<span class="text-slate-500 italic">${escapeHtml(full)}</span>`;
+      }
     } else if (str) {
       out += `<span class="text-emerald-300">${escapeHtml(full)}</span>`;
     } else if (num) {
@@ -108,6 +140,388 @@ function highlightCodeHtml(code: string, language: LabLanguage): string {
   return out + (code.endsWith('\n') ? ' ' : '');
 }
 
+interface CompletionItem {
+  label: string;
+  insertText?: string;
+  kind: 'kw' | 'cls' | 'fn' | 'var' | 'prop';
+  detail?: string;
+}
+
+const INTELLISENSE_BY_LANG: Record<LabLanguage, CompletionItem[]> = {
+  python: [
+    { label: 'BaseModel', kind: 'cls', detail: 'pydantic.BaseModel' },
+    { label: 'Field', insertText: 'Field(', kind: 'fn', detail: 'pydantic.Field(default=..., ge=..., le=...)' },
+    { label: 'field_validator', insertText: 'field_validator(', kind: 'fn', detail: 'pydantic v2 validator decorator' },
+    { label: 'model_validator', insertText: 'model_validator(', kind: 'fn', detail: 'pydantic v2 model validator' },
+    { label: 'ValidationError', kind: 'cls', detail: 'pydantic.ValidationError' },
+    { label: 'ConfigDict', insertText: 'ConfigDict(', kind: 'cls', detail: 'pydantic.ConfigDict' },
+    { label: 'FastAPI', insertText: 'FastAPI()', kind: 'cls', detail: 'fastapi.FastAPI app' },
+    { label: 'APIRouter', insertText: 'APIRouter()', kind: 'cls', detail: 'fastapi.APIRouter' },
+    { label: 'Depends', insertText: 'Depends(', kind: 'fn', detail: 'fastapi.Depends' },
+    { label: 'HTTPException', insertText: 'HTTPException(status_code=400, detail="")', kind: 'cls', detail: 'fastapi.HTTPException' },
+    { label: 'BackgroundTasks', kind: 'cls', detail: 'fastapi.BackgroundTasks' },
+    { label: 'StreamingResponse', insertText: 'StreamingResponse(', kind: 'cls', detail: 'fastapi.responses.StreamingResponse' },
+    { label: 'Optional', insertText: 'Optional[', kind: 'cls', detail: 'typing.Optional' },
+    { label: 'List', insertText: 'List[', kind: 'cls', detail: 'typing.List' },
+    { label: 'Dict', insertText: 'Dict[', kind: 'cls', detail: 'typing.Dict' },
+    { label: 'Annotated', insertText: 'Annotated[', kind: 'cls', detail: 'typing.Annotated' },
+    { label: 'OrderedDict', insertText: 'OrderedDict()', kind: 'cls', detail: 'collections.OrderedDict' },
+    { label: 'from pydantic import BaseModel, Field', kind: 'kw', detail: 'import Pydantic core' },
+    { label: 'from fastapi import FastAPI, Depends, HTTPException', kind: 'kw', detail: 'import FastAPI core' },
+    { label: 'from typing import List, Optional, Dict', kind: 'kw', detail: 'import typing helpers' },
+    { label: 'async def', insertText: 'async def ', kind: 'kw', detail: 'async function' },
+    { label: 'def', insertText: 'def ', kind: 'kw', detail: 'function definition' },
+    { label: 'class', insertText: 'class ', kind: 'kw', detail: 'class definition' },
+    { label: 'return', insertText: 'return ', kind: 'kw', detail: 'return statement' },
+    { label: 'raise ValueError', insertText: 'raise ValueError("")', kind: 'fn', detail: 'raise ValueError' },
+    { label: 'isinstance', insertText: 'isinstance(', kind: 'fn', detail: 'type check' },
+    { label: 'enumerate', insertText: 'enumerate(', kind: 'fn', detail: 'indexed iteration' },
+    { label: 'range', insertText: 'range(', kind: 'fn', detail: 'integer range' },
+    { label: 'len', insertText: 'len(', kind: 'fn', detail: 'sequence length' },
+    { label: 'move_to_end', insertText: 'move_to_end(', kind: 'prop', detail: 'OrderedDict.move_to_end(key)' },
+    { label: 'popitem', insertText: 'popitem(last=False)', kind: 'prop', detail: 'OrderedDict.popitem' },
+    { label: 'model_dump', insertText: 'model_dump()', kind: 'prop', detail: 'Pydantic v2 dict export' },
+    { label: 'model_validate', insertText: 'model_validate(', kind: 'prop', detail: 'Pydantic v2 validation' },
+  ],
+  javascript: [
+    { label: 'function', insertText: 'function ', kind: 'kw', detail: 'function declaration' },
+    { label: 'const', insertText: 'const ', kind: 'kw', detail: 'constant binding' },
+    { label: 'let', insertText: 'let ', kind: 'kw', detail: 'mutable binding' },
+    { label: 'return', insertText: 'return ', kind: 'kw', detail: 'return statement' },
+    { label: 'async', insertText: 'async ', kind: 'kw', detail: 'async function' },
+    { label: 'await', insertText: 'await ', kind: 'kw', detail: 'await promise' },
+    { label: 'Math.min', insertText: 'Math.min(', kind: 'fn', detail: 'minimum value' },
+    { label: 'Math.max', insertText: 'Math.max(', kind: 'fn', detail: 'maximum value' },
+    { label: 'Number', insertText: 'Number(', kind: 'fn', detail: 'number conversion' },
+    { label: 'Promise', kind: 'cls', detail: 'Promise constructor' },
+    { label: 'Map', insertText: 'new Map()', kind: 'cls', detail: 'Map collection' },
+    { label: 'Set', insertText: 'new Set()', kind: 'cls', detail: 'Set collection' },
+    { label: 'JSON.stringify', insertText: 'JSON.stringify(', kind: 'fn', detail: 'serialize JSON' },
+    { label: 'JSON.parse', insertText: 'JSON.parse(', kind: 'fn', detail: 'parse JSON' },
+    { label: 'module.exports', insertText: 'module.exports = { ', kind: 'kw', detail: 'CommonJS export' },
+    { label: 'toFixed', insertText: 'toFixed(', kind: 'prop', detail: 'Number.toFixed(digits)' },
+    { label: 'filter', insertText: 'filter((item) => )', kind: 'prop', detail: 'Array.prototype.filter' },
+    { label: 'map', insertText: 'map((item) => )', kind: 'prop', detail: 'Array.prototype.map' },
+    { label: 'reduce', insertText: 'reduce((acc, item) => , 0)', kind: 'prop', detail: 'Array.prototype.reduce' },
+    { label: 'trim', insertText: 'trim()', kind: 'prop', detail: 'String.prototype.trim' },
+  ],
+  typescript: [
+    { label: 'interface', insertText: 'interface ', kind: 'kw', detail: 'TypeScript interface' },
+    { label: 'type', insertText: 'type ', kind: 'kw', detail: 'TypeScript type alias' },
+    { label: 'export', insertText: 'export ', kind: 'kw', detail: 'ES module export' },
+    { label: 'private readonly', insertText: 'private readonly ', kind: 'kw', detail: 'class member' },
+    { label: 'Record', insertText: 'Record<string, unknown>', kind: 'cls', detail: 'TS Record utility' },
+    { label: 'Partial', insertText: 'Partial<', kind: 'cls', detail: 'TS Partial utility' },
+    { label: 'Promise', insertText: 'Promise<', kind: 'cls', detail: 'async Promise type' },
+    { label: 'function', insertText: 'function ', kind: 'kw', detail: 'function declaration' },
+    { label: 'const', insertText: 'const ', kind: 'kw', detail: 'constant binding' },
+    { label: 'return', insertText: 'return ', kind: 'kw', detail: 'return statement' },
+    { label: 'throw new Error', insertText: 'throw new Error("")', kind: 'fn', detail: 'throw Error' },
+    { label: 'Math.min', insertText: 'Math.min(', kind: 'fn', detail: 'minimum value' },
+    { label: 'Math.max', insertText: 'Math.max(', kind: 'fn', detail: 'maximum value' },
+    { label: 'toFixed', insertText: 'toFixed(', kind: 'prop', detail: 'Number.toFixed(digits)' },
+  ],
+  csharp: [
+    { label: 'IServiceScopeFactory', kind: 'cls', detail: 'DI scope factory' },
+    { label: 'CreateAsyncScope', insertText: 'CreateAsyncScope()', kind: 'prop', detail: 'create AsyncServiceScope' },
+    { label: 'GetRequiredService', insertText: 'GetRequiredService<', kind: 'prop', detail: 'resolve DI service' },
+    { label: 'CancellationToken', kind: 'cls', detail: 'System.Threading.CancellationToken' },
+    { label: 'BackgroundService', kind: 'cls', detail: 'Microsoft.Extensions.Hosting' },
+    { label: 'await using var', insertText: 'await using var ', kind: 'kw', detail: 'async disposable scope' },
+  ],
+  go: [
+    { label: 'context.Context', kind: 'cls', detail: 'Go context interface' },
+    { label: 'sync.WaitGroup', kind: 'cls', detail: 'Go WaitGroup' },
+    { label: 'make(chan', insertText: 'make(chan ', kind: 'fn', detail: 'create channel' },
+    { label: 'defer wg.Done()', kind: 'kw', detail: 'signal worker done' },
+    { label: 'ctx.Done()', kind: 'prop', detail: 'context cancellation channel' },
+  ],
+};
+
+const AUTO_CLOSE_PAIRS: Record<string, string> = {
+  '(': ')',
+  '[': ']',
+  '{': '}',
+  '"': '"',
+  "'": "'",
+};
+
+export interface CodeDiagnostic {
+  line: number;
+  severity: 'error' | 'warning';
+  message: string;
+}
+
+const PYTHON_TYPING_EXPORTS = new Set([
+  'Any', 'Annotated', 'Callable', 'ClassVar', 'Concatenate', 'Dict', 'Final',
+  'FrozenSet', 'Generic', 'Iterable', 'Iterator', 'List', 'Literal', 'Mapping',
+  'MutableMapping', 'MutableSequence', 'NamedTuple', 'NewType', 'NoReturn',
+  'Optional', 'ParamSpec', 'Protocol', 'Self', 'Sequence', 'Set', 'Tuple',
+  'Type', 'TypeAlias', 'TypeGuard', 'TypeVar', 'TypedDict', 'Union', 'cast',
+  'overload',
+]);
+
+function analyzeCodeDiagnostics(
+  code: string,
+  language: LabLanguage
+): CodeDiagnostic[] {
+  if (!code.trim()) return [];
+  const diagnostics: CodeDiagnostic[] = [];
+  const lines = code.split('\n');
+
+  // 1. Bracket/parenthesis balance check across all languages
+  const stack: Array<{ ch: string; line: number }> = [];
+  const matchOpen: Record<string, string> = { ')': '(', ']': '[', '}': '{' };
+  for (let i = 0; i < lines.length; i++) {
+    const lineText = lines[i];
+    let inSingle = false;
+    let inDouble = false;
+    let escaped = false;
+    for (let j = 0; j < lineText.length; j++) {
+      const ch = lineText[j];
+      if (escaped) {
+        escaped = false;
+        continue;
+      }
+      if (ch === '\\') {
+        escaped = true;
+        continue;
+      }
+      if (!inDouble && ch === "'") {
+        inSingle = !inSingle;
+        continue;
+      }
+      if (!inSingle && ch === '"') {
+        inDouble = !inDouble;
+        continue;
+      }
+      if (inSingle || inDouble) continue;
+      if (language === 'python' && ch === '#') break;
+      if (language !== 'python' && ch === '/' && lineText[j + 1] === '/') break;
+      if (ch === '(' || ch === '[' || ch === '{') {
+        stack.push({ ch, line: i + 1 });
+      } else if (ch === ')' || ch === ']' || ch === '}') {
+        const top = stack[stack.length - 1];
+        if (!top || top.ch !== matchOpen[ch]) {
+          diagnostics.push({
+            line: i + 1,
+            severity: 'error',
+            message: `Unexpected closing "${ch}"`,
+          });
+        } else {
+          stack.pop();
+        }
+      }
+    }
+    if (inSingle || inDouble) {
+      diagnostics.push({
+        line: i + 1,
+        severity: 'error',
+        message: 'Unclosed string literal',
+      });
+    }
+  }
+  for (const unclosed of stack) {
+    diagnostics.push({
+      line: unclosed.line,
+      severity: 'error',
+      message: `Unclosed "${unclosed.ch}"`,
+    });
+  }
+
+  // 2. Python-specific live checks (imports, colons, typing, Pydantic Field bounds)
+  if (language === 'python') {
+    for (let i = 0; i < lines.length; i++) {
+      const raw = lines[i];
+      const trimmed = raw.replace(/#.*$/, '').trim();
+      if (!trimmed) continue;
+
+      if (/^from\s+[A-Za-z0-9_.]+\s+(?!import\b)[A-Za-z_]/.test(trimmed)) {
+        diagnostics.push({
+          line: i + 1,
+          severity: 'error',
+          message: 'SyntaxError: missing "import" keyword in "from ... import ..." statement',
+        });
+      }
+
+      const typingMatch = trimmed.match(/^from\s+typing\s+import\s+(.+)$/);
+      if (typingMatch) {
+        const names = typingMatch[1]
+          .replace(/[()]/g, '')
+          .split(',')
+          .map((n) => n.trim().split(/\s+as\s+/)[0].trim())
+          .filter(Boolean);
+        for (const name of names) {
+          if (name !== '*' && !PYTHON_TYPING_EXPORTS.has(name)) {
+            diagnostics.push({
+              line: i + 1,
+              severity: 'error',
+              message: `ImportError: "${name}" does not exist in Python's "typing" module`,
+            });
+          }
+        }
+      }
+
+      if (
+        /^(async\s+def|def|class|if|elif|else|for|while|try|except|finally|with)\b/.test(
+          trimmed
+        ) &&
+        !trimmed.endsWith(':') &&
+        !trimmed.endsWith('\\') &&
+        !trimmed.endsWith('(') &&
+        !trimmed.endsWith(',')
+      ) {
+        diagnostics.push({
+          line: i + 1,
+          severity: 'error',
+          message: 'SyntaxError: expected ":" at end of block header',
+        });
+      }
+
+      // Pydantic Field(ge=..., le=...) inverted range check
+      const geMatch = trimmed.match(/\bge\s*=\s*(-?\d+(?:\.\d+)?)/);
+      const leMatch = trimmed.match(/\ble\s*=\s*(-?\d+(?:\.\d+)?)/);
+      if (geMatch && leMatch && Number(geMatch[1]) > Number(leMatch[1])) {
+        diagnostics.push({
+          line: i + 1,
+          severity: 'warning',
+          message: `Inverted bounds: ge=${geMatch[1]} is greater than le=${leMatch[1]} (no value can satisfy both)`,
+        });
+      }
+      const gtMatch = trimmed.match(/\bgt\s*=\s*(-?\d+(?:\.\d+)?)/);
+      const ltMatch = trimmed.match(/\blt\s*=\s*(-?\d+(?:\.\d+)?)/);
+      if (gtMatch && ltMatch && Number(gtMatch[1]) >= Number(ltMatch[1])) {
+        diagnostics.push({
+          line: i + 1,
+          severity: 'warning',
+          message: `Inverted bounds: gt=${gtMatch[1]} must be less than lt=${ltMatch[1]}`,
+        });
+      }
+
+      // Common pydantic import typos (e.g. BaseModelodel)
+      const pydanticMatch = trimmed.match(/^from\s+pydantic\s+import\s+(.+)$/);
+      if (pydanticMatch) {
+        const knownPydantic = new Set([
+          'BaseModel', 'Field', 'ValidationError', 'ConfigDict', 'EmailStr',
+          'HttpUrl', 'AnyUrl', 'SecretStr', 'StrictInt', 'StrictStr',
+          'PositiveInt', 'NegativeInt', 'NonNegativeInt', 'conint', 'constr',
+          'field_validator', 'model_validator', 'validator', 'root_validator',
+          'computed_field', 'TypeAdapter', 'BaseSettings',
+        ]);
+        const importedNames = pydanticMatch[1]
+          .replace(/[()]/g, '')
+          .split(',')
+          .map((n) => n.trim().split(/\s+as\s+/)[0].trim())
+          .filter(Boolean);
+        for (const name of importedNames) {
+          if (name !== '*' && !knownPydantic.has(name)) {
+            const suggestion = /basemodel/i.test(name)
+              ? ' — did you mean "BaseModel"?'
+              : /validation/i.test(name)
+                ? ' — did you mean "ValidationError"?'
+                : /field/i.test(name)
+                  ? ' — did you mean "Field"?'
+                  : '';
+            diagnostics.push({
+              line: i + 1,
+              severity: 'error',
+              message: `ImportError: "${name}" is not a standard pydantic export${suggestion}`,
+            });
+          }
+        }
+      }
+
+      // Invalid trailing "for ..." outside a comprehension (e.g., top_k: int = Field(...) for top_k)
+      if (
+        /^[^#]*=\s*[^[\]{}]+\)\s+for\s+[A-Za-z_][A-Za-z0-9_]*\s*$/.test(trimmed)
+      ) {
+        diagnostics.push({
+          line: i + 1,
+          severity: 'error',
+          message:
+            'SyntaxError: unexpected "for ..." after assignment expression (remove trailing "for ...")',
+        });
+      }
+    }
+
+    // Check for undefined PascalCase types in type annotations (e.g. List[Filter])
+    const definedOrImported = new Set<string>([
+      'Any', 'Dict', 'List', 'Optional', 'Set', 'Tuple', 'Union', 'Literal',
+      'Sequence', 'Mapping', 'Callable', 'Iterable', 'Annotated', 'Final',
+      'Exception', 'ValueError', 'TypeError', 'KeyError', 'RuntimeError',
+      'NotImplementedError', 'None', 'True', 'False', 'BaseModel', 'Field',
+      'ValidationError',
+    ]);
+    for (const raw of lines) {
+      const t = raw.replace(/#.*$/, '').trim();
+      const cls = t.match(/^class\s+([A-Za-z_][A-Za-z0-9_]*)\b/);
+      if (cls) definedOrImported.add(cls[1]);
+      const impFrom = t.match(/^from\s+[A-Za-z0-9_.]+\s+import\s+(.+)$/);
+      if (impFrom) {
+        for (const part of impFrom[1].replace(/[()]/g, '').split(',')) {
+          const alias = part.trim().split(/\s+as\s+/).pop()?.trim();
+          if (alias) definedOrImported.add(alias);
+        }
+      }
+      const impPlain = t.match(/^import\s+(.+)$/);
+      if (impPlain) {
+        for (const part of impPlain[1].split(',')) {
+          const alias = part.trim().split(/\s+as\s+/).pop()?.trim();
+          if (alias) definedOrImported.add(alias);
+        }
+      }
+    }
+    for (let i = 0; i < lines.length; i++) {
+      const t = lines[i].replace(/#.*$/, '').trim();
+      if (!t || t.startsWith('from ') || t.startsWith('import ')) continue;
+      const bracketTypes = t.match(/\[([A-Z][A-Za-z0-9_]*)\]/g) ?? [];
+      for (const match of bracketTypes) {
+        const typeName = match.slice(1, -1);
+        if (!definedOrImported.has(typeName)) {
+          diagnostics.push({
+            line: i + 1,
+            severity: 'error',
+            message: `NameError: "${typeName}" is not defined or imported (define class ${typeName} or use a built-in type like str)`,
+          });
+        }
+      }
+    }
+  }
+
+  return diagnostics.slice(0, 8);
+}
+
+function extractFileIdentifiers(code: string): string[] {
+  const seen = new Set<string>();
+  const matches = code.match(/\b[A-Za-z_][A-Za-z0-9_]{2,}\b/g);
+  if (matches) {
+    for (const m of matches) seen.add(m);
+  }
+  return Array.from(seen);
+}
+
+interface CodeTodoItem {
+  line: number;
+  text: string;
+}
+
+function extractTodoItems(code: string, language: LabLanguage): CodeTodoItem[] {
+  const lines = code.split('\n');
+  const items: CodeTodoItem[] = [];
+  const pattern =
+    language === 'python'
+      ? /#\s*TODO\b[:\s-]*(.*)$/i
+      : /\/\/\s*TODO\b[:\s-]*(.*)$/i;
+  lines.forEach((raw, idx) => {
+    const m = raw.match(pattern);
+    if (m) {
+      const cleaned = m[1].trim() || 'Implement this step';
+      items.push({ line: idx + 1, text: cleaned });
+    }
+  });
+  return items;
+}
+
 export const CodeIdeEditor: React.FC<CodeIdeEditorProps> = ({
   id = 'lab-code-editor',
   fileName,
@@ -116,17 +530,164 @@ export const CodeIdeEditor: React.FC<CodeIdeEditorProps> = ({
   onChange,
   onRunShortcut,
   readOnly = false,
+  terminalOutput = null,
+  runningCode = false,
+  onRunCode,
+  onClearTerminal,
+  starterCode,
+  onResetStarter,
+  editorHeightClass = 'h-[300px] lg:h-[340px]',
+  fullHeight = false,
+  onSubmitCode,
+  submittingCode = false,
+  submitDisabled = false,
+  submitLabel = 'Submit',
+  extraToolbarActions,
+  testCriteria = [],
+  resultTabContent,
+  resultTabBadge = null,
+  resultVersion = 0,
 }) => {
   const textareaRef = useRef<HTMLTextAreaElement | null>(null);
   const preRef = useRef<HTMLPreElement | null>(null);
   const gutterRef = useRef<HTMLDivElement | null>(null);
   const [cursor, setCursor] = useState({ line: 1, col: 1 });
+  const [suggestions, setSuggestions] = useState<CompletionItem[]>([]);
+  const [selectedIdx, setSelectedIdx] = useState(0);
+  const [wordStartOffset, setWordStartOffset] = useState(0);
+  const [panelTab, setPanelTab] = useState<
+    'cases' | 'todos' | 'problems' | 'terminal' | 'result'
+  >(() =>
+    testCriteria.length > 0
+      ? 'cases'
+      : /\bTODO\b/i.test(value)
+        ? 'todos'
+        : 'problems'
+  );
+  const [consoleCollapsed, setConsoleCollapsed] = useState(false);
+
+  // Auto-switch bottom workbench panel to Terminal whenever a new run finishes
+  React.useEffect(() => {
+    if (terminalOutput || runningCode) {
+      setPanelTab('terminal');
+      setConsoleCollapsed(false);
+    }
+  }, [terminalOutput, runningCode]);
+
+  // Auto-switch to Result tab whenever a new submission result arrives
+  React.useEffect(() => {
+    if (resultVersion > 0 && resultTabContent) {
+      setPanelTab('result');
+      setConsoleCollapsed(false);
+    }
+  }, [resultVersion]);
 
   const lines = useMemo(() => value.split('\n'), [value]);
   const highlightedHtml = useMemo(
     () => highlightCodeHtml(value, language),
     [value, language]
   );
+  const todoItems = useMemo(
+    () => extractTodoItems(value, language),
+    [value, language]
+  );
+  const diagnostics = useMemo(
+    () => analyzeCodeDiagnostics(value, language),
+    [value, language]
+  );
+  const jumpToLine = (lineNum: number) => {
+    const ta = textareaRef.current;
+    if (!ta) return;
+    const lineOffsets = value.split('\n');
+    let offset = 0;
+    for (let k = 0; k < Math.min(lineNum - 1, lineOffsets.length); k++) {
+      offset += lineOffsets[k].length + 1;
+    }
+    ta.focus();
+    ta.selectionStart = ta.selectionEnd = offset;
+    setCursor({ line: lineNum, col: 1 });
+  };
+  const diagnosticByLine = useMemo(() => {
+    const map = new Map<number, CodeDiagnostic>();
+    for (const d of diagnostics) {
+      const existing = map.get(d.line);
+      if (!existing || (existing.severity !== 'error' && d.severity === 'error')) {
+        map.set(d.line, d);
+      }
+    }
+    return map;
+  }, [diagnostics]);
+
+  const computeCompletions = (
+    text: string,
+    caretPos: number,
+    forceOpen = false
+  ) => {
+    if (readOnly) {
+      setSuggestions([]);
+      return;
+    }
+    const before = text.slice(0, caretPos);
+    const wordMatch = before.match(/[A-Za-z_][A-Za-z0-9_]*$/);
+    const prefix = wordMatch ? wordMatch[0] : '';
+    const dotTriggered = !prefix && before.endsWith('.');
+
+    if (!forceOpen && !dotTriggered && prefix.length < 2) {
+      setSuggestions([]);
+      return;
+    }
+
+    const startOffset = caretPos - prefix.length;
+    const lowerPrefix = prefix.toLowerCase();
+
+    const staticItems = INTELLISENSE_BY_LANG[language] ?? [];
+    const kwItems: CompletionItem[] = Array.from(
+      KEYWORDS_BY_LANG[language] ?? []
+    ).map((kw) => ({ label: kw, kind: 'kw' }));
+    const fileItems: CompletionItem[] = extractFileIdentifiers(text)
+      .filter((ident) => ident !== prefix)
+      .map((ident) => ({ label: ident, kind: 'var', detail: 'in file' }));
+
+    const mergedMap = new Map<string, CompletionItem>();
+    for (const item of [...staticItems, ...kwItems, ...fileItems]) {
+      if (!mergedMap.has(item.label)) {
+        mergedMap.set(item.label, item);
+      }
+    }
+
+    const filtered = Array.from(mergedMap.values())
+      .filter((item) => {
+        if (dotTriggered) return item.kind === 'prop' || item.kind === 'fn';
+        if (!lowerPrefix) return true;
+        const lowerLabel = item.label.toLowerCase();
+        return lowerLabel.startsWith(lowerPrefix) && lowerLabel !== lowerPrefix;
+      })
+      .slice(0, 8);
+
+    setWordStartOffset(startOffset);
+    setSuggestions(filtered);
+    setSelectedIdx(0);
+  };
+
+  const applyCompletion = (item: CompletionItem) => {
+    const ta = textareaRef.current;
+    if (!ta) return;
+    const endPos = ta.selectionEnd ?? ta.selectionStart ?? value.length;
+    const insert = item.insertText ?? item.label;
+    const next = value.slice(0, wordStartOffset) + insert + value.slice(endPos);
+    onChange(next);
+    setSuggestions([]);
+    const nextPos = wordStartOffset + insert.length;
+    requestAnimationFrame(() => {
+      ta.focus();
+      ta.selectionStart = ta.selectionEnd = nextPos;
+      const before = next.slice(0, nextPos);
+      setCursor({
+        line: before.split('\n').length,
+        col: nextPos - before.lastIndexOf('\n'),
+      });
+    });
+  };
 
   const syncScroll = () => {
     const ta = textareaRef.current;
@@ -154,14 +715,70 @@ export const CodeIdeEditor: React.FC<CodeIdeEditorProps> = ({
   const handleKeyDown = (e: React.KeyboardEvent<HTMLTextAreaElement>) => {
     if ((e.ctrlKey || e.metaKey) && e.key === 'Enter') {
       e.preventDefault();
+      setSuggestions([]);
       onRunShortcut?.();
       return;
+    }
+
+    if ((e.ctrlKey || e.metaKey) && e.code === 'Space') {
+      e.preventDefault();
+      computeCompletions(value, e.currentTarget.selectionStart ?? 0, true);
+      return;
+    }
+
+    if (suggestions.length > 0) {
+      if (e.key === 'ArrowDown') {
+        e.preventDefault();
+        setSelectedIdx((i) => (i + 1) % suggestions.length);
+        return;
+      }
+      if (e.key === 'ArrowUp') {
+        e.preventDefault();
+        setSelectedIdx((i) => (i - 1 + suggestions.length) % suggestions.length);
+        return;
+      }
+      if (e.key === 'Tab' || e.key === 'Enter') {
+        e.preventDefault();
+        applyCompletion(suggestions[selectedIdx] ?? suggestions[0]);
+        return;
+      }
+      if (e.key === 'Escape') {
+        e.preventDefault();
+        setSuggestions([]);
+        return;
+      }
     }
 
     if (readOnly) return;
     const ta = e.currentTarget;
     const start = ta.selectionStart;
     const end = ta.selectionEnd;
+
+    // Auto-close brackets and quotes
+    if (
+      !e.ctrlKey &&
+      !e.metaKey &&
+      !e.altKey &&
+      e.key in AUTO_CLOSE_PAIRS &&
+      start === end
+    ) {
+      const closing = AUTO_CLOSE_PAIRS[e.key];
+      const nextChar = value[start];
+      if ((e.key === '"' || e.key === "'") && nextChar === e.key) {
+        e.preventDefault();
+        requestAnimationFrame(() => {
+          ta.selectionStart = ta.selectionEnd = start + 1;
+        });
+        return;
+      }
+      e.preventDefault();
+      const next = value.slice(0, start) + e.key + closing + value.slice(end);
+      onChange(next);
+      requestAnimationFrame(() => {
+        ta.selectionStart = ta.selectionEnd = start + 1;
+      });
+      return;
+    }
 
     if (e.key === 'Tab') {
       e.preventDefault();
@@ -216,25 +833,145 @@ export const CodeIdeEditor: React.FC<CodeIdeEditorProps> = ({
     }
   };
 
+  const showWorkbenchConsole = Boolean(
+    onRunCode ||
+      terminalOutput ||
+      diagnostics.length > 0 ||
+      todoItems.length > 0 ||
+      testCriteria.length > 0 ||
+      resultTabContent
+  );
+  const errorCount = diagnostics.filter((d) => d.severity === 'error').length;
+  const warningCount = diagnostics.length - errorCount;
+  const canResetStarter = Boolean(
+    onResetStarter && starterCode && starterCode.trim() && value !== starterCode && !readOnly
+  );
+
   return (
-    <div className="flex flex-col bg-[#090C11]">
-      <div className="relative flex h-[360px] lg:h-[420px] overflow-hidden font-mono text-[13px] leading-6">
+    <div
+      className={
+        fullHeight
+          ? 'h-full flex flex-col bg-[#07090E] overflow-hidden'
+          : 'flex flex-col rounded-xl border border-white/12 bg-[#07090E] overflow-hidden'
+      }
+    >
+      {/* Top Workbench Tab Bar */}
+      <div className="h-11 shrink-0 px-3 border-b border-white/8 bg-[#0B0E15] flex items-center justify-between gap-2">
+        <div className="flex items-center gap-2 min-w-0">
+          <span className="px-2.5 py-1 rounded-md bg-[#07090E] border border-white/10 text-xs font-mono text-slate-100 whitespace-nowrap">
+            {fileName}
+          </span>
+          <span className="text-[10px] font-mono uppercase px-1.5 py-0.5 rounded-full bg-cyan-500/12 border border-cyan-400/20 text-cyan-300 shrink-0">
+            {language}
+          </span>
+          {todoItems.length > 0 && (
+            <button
+              type="button"
+              onClick={() => {
+                setPanelTab('todos');
+                jumpToLine(todoItems[0].line);
+              }}
+              className="hidden sm:inline-flex text-[11px] font-mono px-1.5 py-0.5 rounded bg-amber-500/15 text-amber-300 hover:bg-amber-500/25 transition-colors whitespace-nowrap"
+              title="Jump to next TODO"
+            >
+              ☐ {todoItems.length} TODO{todoItems.length === 1 ? '' : 's'}
+            </button>
+          )}
+          {errorCount > 0 && (
+            <button
+              type="button"
+              onClick={() => setPanelTab('problems')}
+              className="text-[11px] font-mono text-red-300 hover:underline whitespace-nowrap"
+            >
+              ● {errorCount} error{errorCount === 1 ? '' : 's'}
+            </button>
+          )}
+          {warningCount > 0 && (
+            <button
+              type="button"
+              onClick={() => setPanelTab('problems')}
+              className="text-[11px] font-mono text-amber-300 hover:underline whitespace-nowrap"
+            >
+              ▲ {warningCount}
+            </button>
+          )}
+        </div>
+
+        <div className="flex items-center gap-1.5 shrink-0">
+          {extraToolbarActions}
+          {canResetStarter && (
+            <button
+              type="button"
+              onClick={onResetStarter}
+              className="inline-flex items-center justify-center px-2 py-1 rounded-md border border-white/10 bg-white/[0.03] hover:bg-white/[0.08] text-slate-300 text-xs font-medium transition-colors"
+              title="Reset editor back to starter template"
+            >
+              ↺
+            </button>
+          )}
+          {onRunCode && !readOnly && (
+            <button
+              type="button"
+              disabled={runningCode || !value.trim()}
+              onClick={onRunCode}
+              className="inline-flex items-center gap-1 px-2.5 py-1 rounded-md bg-emerald-600 hover:bg-emerald-500 disabled:opacity-45 text-white text-xs font-medium transition-colors whitespace-nowrap"
+            >
+              <span>{runningCode ? 'Running...' : '▶ Run'}</span>
+            </button>
+          )}
+          {onSubmitCode && (
+            <button
+              type="button"
+              disabled={submitDisabled || submittingCode}
+              onClick={onSubmitCode}
+              className="inline-flex items-center gap-1 px-3 py-1 rounded-md bg-blue-600 hover:bg-blue-500 disabled:opacity-45 text-white text-xs font-medium transition-colors whitespace-nowrap"
+            >
+              <span>{submittingCode ? 'Checking...' : submitLabel}</span>
+            </button>
+          )}
+        </div>
+      </div>
+
+      {/* Main Code Canvas */}
+      <div
+        className={`relative flex ${
+          fullHeight ? 'flex-1 min-h-[200px]' : editorHeightClass
+        } overflow-hidden font-mono text-[13px] leading-6`}
+      >
         {/* Line numbers gutter */}
         <div
           ref={gutterRef}
           aria-hidden="true"
           className="select-none overflow-hidden bg-[#0c1018] border-r border-white/8 text-right px-3 py-3 text-slate-600 shrink-0 min-w-[3.25rem]"
         >
-          {lines.map((_, idx) => (
-            <div
-              key={idx}
-              className={
-                idx + 1 === cursor.line ? 'text-slate-300 font-medium' : ''
-              }
-            >
-              {idx + 1}
-            </div>
-          ))}
+          {lines.map((_, idx) => {
+            const lineNum = idx + 1;
+            const diag = diagnosticByLine.get(lineNum);
+            return (
+              <div
+                key={idx}
+                title={diag?.message}
+                className={`flex items-center justify-end gap-1 ${
+                  diag?.severity === 'error'
+                    ? 'text-red-400 font-semibold'
+                    : diag?.severity === 'warning'
+                      ? 'text-amber-400 font-medium'
+                      : lineNum === cursor.line
+                        ? 'text-slate-300 font-medium'
+                        : ''
+                }`}
+              >
+                {diag && (
+                  <span
+                    className={`w-1.5 h-1.5 rounded-full shrink-0 ${
+                      diag.severity === 'error' ? 'bg-red-400' : 'bg-amber-400'
+                    }`}
+                  />
+                )}
+                <span>{lineNum}</span>
+              </div>
+            );
+          })}
         </div>
 
         {/* Highlighted code overlay + interactive textarea */}
@@ -253,10 +990,21 @@ export const CodeIdeEditor: React.FC<CodeIdeEditorProps> = ({
             id={id}
             value={value}
             readOnly={readOnly}
-            onChange={(e) => onChange(e.target.value)}
+            onChange={(e) => {
+              const nextVal = e.target.value;
+              const nextPos = e.target.selectionStart ?? nextVal.length;
+              onChange(nextVal);
+              computeCompletions(nextVal, nextPos);
+            }}
+            onBlur={() => {
+              setTimeout(() => setSuggestions([]), 120);
+            }}
             onScroll={syncScroll}
             onKeyDown={handleKeyDown}
-            onClick={updateCursor}
+            onClick={() => {
+              updateCursor();
+              setSuggestions([]);
+            }}
             onKeyUp={updateCursor}
             spellCheck={false}
             autoCapitalize="off"
@@ -264,8 +1012,337 @@ export const CodeIdeEditor: React.FC<CodeIdeEditorProps> = ({
             autoCorrect="off"
             className="absolute inset-0 w-full h-full resize-none bg-transparent p-3 text-transparent caret-blue-400 selection:bg-blue-500/30 font-mono text-[13px] leading-6 whitespace-pre overflow-auto focus:outline-none"
           />
+
+          {/* IntelliSense Autocomplete Popup */}
+          {suggestions.length > 0 && !readOnly && (
+            <div
+              role="listbox"
+              aria-label="Code completions"
+              style={{
+                top: `${Math.min(
+                  210,
+                  Math.max(
+                    32,
+                    cursor.line * 24 - (textareaRef.current?.scrollTop ?? 0) + 14
+                  )
+                )}px`,
+                left: `${Math.min(260, Math.max(12, cursor.col * 7.8))}px`,
+              }}
+              className="absolute z-30 w-72 max-w-[90%] rounded-lg border border-blue-500/35 bg-[#121826] shadow-2xl overflow-hidden py-1"
+            >
+              {suggestions.map((item, idx) => (
+                <button
+                  key={`${item.label}-${idx}`}
+                  type="button"
+                  role="option"
+                  aria-selected={idx === selectedIdx}
+                  onMouseDown={(e) => {
+                    e.preventDefault();
+                    applyCompletion(item);
+                  }}
+                  className={`w-full text-left px-2.5 py-1.5 text-xs flex items-center justify-between gap-2 transition-colors ${
+                    idx === selectedIdx
+                      ? 'bg-blue-600/30 text-white'
+                      : 'text-slate-300 hover:bg-white/[0.06]'
+                  }`}
+                >
+                  <span className="flex items-center gap-2 min-w-0">
+                    <span
+                      className={`text-[10px] px-1 rounded font-mono uppercase shrink-0 ${
+                        item.kind === 'cls'
+                          ? 'bg-amber-500/20 text-amber-300'
+                          : item.kind === 'fn'
+                            ? 'bg-sky-500/20 text-sky-300'
+                            : item.kind === 'kw'
+                              ? 'bg-violet-500/20 text-violet-300'
+                              : item.kind === 'prop'
+                                ? 'bg-emerald-500/20 text-emerald-300'
+                                : 'bg-white/10 text-slate-300'
+                      }`}
+                    >
+                      {item.kind}
+                    </span>
+                    <span className="truncate font-mono">{item.label}</span>
+                  </span>
+                  {item.detail && (
+                    <span className="text-[10px] text-slate-400 truncate max-w-[110px]">
+                      {item.detail}
+                    </span>
+                  )}
+                </button>
+              ))}
+            </div>
+          )}
         </div>
       </div>
+
+      {/* SkillForge Bottom Workbench Console (collapsible) */}
+      {showWorkbenchConsole && (
+        <div
+          className={`border-t border-white/10 bg-[#080B12] flex flex-col transition-[height] duration-150 ${
+            fullHeight
+              ? consoleCollapsed
+                ? 'h-9 shrink-0'
+                : 'h-[235px] shrink-0'
+              : ''
+          }`}
+        >
+          <div className="h-9 px-3 border-b border-white/8 bg-[#0B0E15] flex items-center justify-between gap-2 shrink-0">
+            <div className="flex items-center gap-1 overflow-x-auto" role="tablist">
+              {testCriteria.length > 0 && (
+                <button
+                  type="button"
+                  role="tab"
+                  aria-selected={panelTab === 'cases' && !consoleCollapsed}
+                  onClick={() => {
+                    setPanelTab('cases');
+                    setConsoleCollapsed(false);
+                  }}
+                  className={`px-2.5 py-2 text-[11px] font-medium border-b-2 transition-colors whitespace-nowrap ${
+                    panelTab === 'cases' && !consoleCollapsed
+                      ? 'border-cyan-400 text-white'
+                      : 'border-transparent text-slate-400 hover:text-slate-200'
+                  }`}
+                >
+                  Checks ({testCriteria.length})
+                </button>
+              )}
+              {resultTabContent && (
+                <button
+                  type="button"
+                  role="tab"
+                  aria-selected={panelTab === 'result' && !consoleCollapsed}
+                  onClick={() => {
+                    setPanelTab('result');
+                    setConsoleCollapsed(false);
+                  }}
+                  className={`px-2.5 py-2 text-[11px] font-medium border-b-2 transition-colors inline-flex items-center gap-1.5 whitespace-nowrap ${
+                    panelTab === 'result' && !consoleCollapsed
+                      ? 'border-cyan-400 text-white'
+                      : 'border-transparent text-slate-400 hover:text-slate-200'
+                  }`}
+                >
+                  <span>Results</span>
+                  {resultTabBadge && (
+                    <span
+                      className={`px-1.5 py-0.5 rounded-full text-[10px] ${
+                        resultTabBadge.tone === 'pass'
+                          ? 'bg-emerald-500/20 text-emerald-300'
+                          : resultTabBadge.tone === 'partial'
+                            ? 'bg-amber-500/20 text-amber-300'
+                            : 'bg-red-500/20 text-red-300'
+                      }`}
+                    >
+                      {resultTabBadge.label}
+                    </span>
+                  )}
+                </button>
+              )}
+              {onRunCode && (
+                <button
+                  type="button"
+                  role="tab"
+                  aria-selected={panelTab === 'terminal' && !consoleCollapsed}
+                  onClick={() => {
+                    setPanelTab('terminal');
+                    setConsoleCollapsed(false);
+                  }}
+                  className={`px-2.5 py-2 text-[11px] font-medium border-b-2 transition-colors inline-flex items-center gap-1.5 whitespace-nowrap ${
+                    panelTab === 'terminal' && !consoleCollapsed
+                      ? 'border-cyan-400 text-white'
+                      : 'border-transparent text-slate-400 hover:text-slate-200'
+                  }`}
+                >
+                  <span>Console</span>
+                  {terminalOutput && (
+                    <span
+                      className={`w-1.5 h-1.5 rounded-full ${
+                        terminalOutput.passed ? 'bg-emerald-400' : 'bg-red-400'
+                      }`}
+                    />
+                  )}
+                </button>
+              )}
+              {(todoItems.length > 0 ||
+                (starterCode && /\bTODO\b/i.test(starterCode))) && (
+                <button
+                  type="button"
+                  role="tab"
+                  aria-selected={panelTab === 'todos' && !consoleCollapsed}
+                  onClick={() => {
+                    setPanelTab('todos');
+                    setConsoleCollapsed(false);
+                  }}
+                  className={`px-2.5 py-2 text-[11px] font-medium border-b-2 transition-colors whitespace-nowrap ${
+                    panelTab === 'todos' && !consoleCollapsed
+                      ? 'border-cyan-400 text-white'
+                      : 'border-transparent text-slate-400 hover:text-slate-200'
+                  }`}
+                >
+                  TODOs ({todoItems.length})
+                </button>
+              )}
+              <button
+                type="button"
+                role="tab"
+                aria-selected={panelTab === 'problems' && !consoleCollapsed}
+                onClick={() => {
+                  setPanelTab('problems');
+                  setConsoleCollapsed(false);
+                }}
+                className={`px-2.5 py-2 text-[11px] font-medium border-b-2 transition-colors whitespace-nowrap ${
+                  panelTab === 'problems' && !consoleCollapsed
+                    ? 'border-cyan-400 text-white'
+                    : 'border-transparent text-slate-400 hover:text-slate-200'
+                }`}
+              >
+                Problems ({diagnostics.length})
+              </button>
+            </div>
+
+            <div className="flex items-center gap-2 shrink-0">
+              {!consoleCollapsed &&
+                panelTab === 'terminal' &&
+                terminalOutput &&
+                onClearTerminal && (
+                  <button
+                    type="button"
+                    onClick={onClearTerminal}
+                    className="text-[11px] text-slate-500 hover:text-slate-200"
+                  >
+                    Clear
+                  </button>
+                )}
+              <button
+                type="button"
+                onClick={() => setConsoleCollapsed((v) => !v)}
+                aria-label={consoleCollapsed ? 'Expand console' : 'Shrink console'}
+                title={consoleCollapsed ? 'Expand console' : 'Minimize console'}
+                className="px-1.5 py-0.5 rounded text-[11px] font-mono text-slate-400 hover:text-white hover:bg-white/[0.06]"
+              >
+                {consoleCollapsed ? '▴' : '▾'}
+              </button>
+            </div>
+          </div>
+
+          {!consoleCollapsed && (
+          <div
+            className={`p-3 overflow-y-auto text-xs space-y-2 ${
+              fullHeight ? 'flex-1 min-h-0' : 'min-h-[92px] max-h-48'
+            }`}
+          >
+            {panelTab === 'cases' ? (
+              <div className="space-y-1.5">
+                {testCriteria.map((criterion, idx) => (
+                  <div
+                    key={idx}
+                    className="flex items-center gap-3 px-3 py-2 rounded-lg border border-white/8 bg-[#101624] text-slate-200"
+                  >
+                    <span className="w-5 h-5 rounded bg-white/[0.06] border border-white/10 flex items-center justify-center text-[10px] font-mono text-slate-400 shrink-0">
+                      {idx + 1}
+                    </span>
+                    <span className="text-xs leading-snug">{criterion}</span>
+                  </div>
+                ))}
+              </div>
+            ) : panelTab === 'result' && resultTabContent ? (
+              <div>{resultTabContent}</div>
+            ) : panelTab === 'todos' ? (
+              todoItems.length === 0 ? (
+                <div className="text-emerald-300/90 text-[11px] font-mono">
+                  ✓ All TODO steps implemented — click ▶ Run or Submit to verify your solution.
+                </div>
+              ) : (
+                todoItems.map((todo, idx) => (
+                  <button
+                    key={`${todo.line}-${idx}`}
+                    type="button"
+                    onClick={() => jumpToLine(todo.line)}
+                    className="w-full text-left flex items-start gap-2 px-2.5 py-1.5 rounded-lg border border-amber-500/15 bg-amber-500/[0.04] hover:bg-amber-500/[0.09] text-amber-200 font-mono"
+                  >
+                    <span className="shrink-0 font-semibold text-amber-400">
+                      ☐ Ln {todo.line}
+                    </span>
+                    <span className="leading-relaxed">{todo.text}</span>
+                  </button>
+                ))
+              )
+            ) : panelTab === 'problems' ? (
+              diagnostics.length === 0 ? (
+                <div className="text-emerald-300/90 text-[11px] font-mono">
+                  ✓ No live syntax or static issues detected.
+                </div>
+              ) : (
+                diagnostics.map((d, idx) => (
+                  <button
+                    key={`${d.line}-${idx}`}
+                    type="button"
+                    onClick={() => jumpToLine(d.line)}
+                    className={`w-full text-left flex items-start gap-2 px-2.5 py-1.5 rounded-lg hover:bg-white/[0.04] font-mono ${
+                      d.severity === 'error' ? 'text-red-300' : 'text-amber-300'
+                    }`}
+                  >
+                    <span className="shrink-0 font-semibold">
+                      {d.severity === 'error' ? '✕' : '▲'} Ln {d.line}
+                    </span>
+                    <span className="leading-relaxed">{d.message}</span>
+                  </button>
+                ))
+              )
+            ) : runningCode ? (
+              <div className="text-slate-400 text-[11px] font-mono">
+                $ {language === 'python' ? `python ${fileName}` : `node ${fileName}`} — executing in sandbox...
+              </div>
+            ) : !terminalOutput ? (
+              <div className="text-slate-500 text-[11px] font-mono">
+                Click <strong className="text-slate-300">▶ Run</strong> to execute {fileName} in the sandbox and inspect stdout / stderr.
+              </div>
+            ) : (
+              <div className="space-y-2 font-mono">
+                <div className="flex items-center gap-2 text-[11px] text-slate-400">
+                  <span>
+                    $ {language === 'python' ? `python ${fileName}` : `node ${fileName}`}
+                  </span>
+                  <span
+                    className={`px-1.5 py-0.5 rounded text-[10px] ${
+                      terminalOutput.passed
+                        ? 'bg-emerald-500/15 text-emerald-300'
+                        : 'bg-red-500/15 text-red-300'
+                    }`}
+                  >
+                    {terminalOutput.passed
+                      ? `exited 0 (${terminalOutput.durationMs}ms)`
+                      : `${terminalOutput.status} (${terminalOutput.durationMs}ms)`}
+                  </span>
+                </div>
+                {terminalOutput.unavailableReason && (
+                  <div className="text-amber-300 whitespace-pre-wrap">
+                    {terminalOutput.unavailableReason}
+                  </div>
+                )}
+                {terminalOutput.stdout && (
+                  <pre className="text-slate-200 whitespace-pre-wrap overflow-x-auto">
+                    {terminalOutput.stdout}
+                  </pre>
+                )}
+                {terminalOutput.stderr && (
+                  <pre className="text-red-300 whitespace-pre-wrap overflow-x-auto">
+                    {terminalOutput.stderr}
+                  </pre>
+                )}
+                {!terminalOutput.stdout &&
+                  !terminalOutput.stderr &&
+                  !terminalOutput.unavailableReason && (
+                    <div className="text-emerald-300">
+                      ✓ Executed cleanly with zero syntax or runtime errors.
+                    </div>
+                  )}
+              </div>
+            )}
+          </div>
+          )}
+        </div>
+      )}
 
       {/* IDE Status Bar */}
       <div className="px-3.5 py-1.5 border-t border-white/8 bg-[#0c1018] flex flex-wrap items-center justify-between gap-2 text-[11px] font-mono text-slate-400">
@@ -277,7 +1354,7 @@ export const CodeIdeEditor: React.FC<CodeIdeEditorProps> = ({
           </span>
         </div>
         <div className="text-slate-500">
-          Tab: indent · Ctrl+Enter: run tests
+          Ctrl+Space: IntelliSense · Tab: indent · Ctrl+Enter: submit
         </div>
       </div>
     </div>

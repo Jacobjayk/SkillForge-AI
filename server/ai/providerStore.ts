@@ -3,6 +3,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import type {
   AIEffectiveTaskRoute,
+  AIFallbackChainConfig,
   AIModelRoutingConfig,
   AIModelRoutingOverviewResponse,
   AIModelRouteTarget,
@@ -14,6 +15,10 @@ import type {
 } from '../../shared/types';
 import { resolveDefaultDataDir } from '../data/repository';
 import { isProductionEnvironment } from '../middleware/auth';
+import {
+  createDefaultFallbackChainConfig,
+  normalizeFallbackChainConfig,
+} from './fallbackChain';
 import { getModelForRole } from './modelConfig';
 import {
   AI_TASK_CATALOG,
@@ -474,6 +479,7 @@ function normalizeRoutingConfig(
   return {
     defaultTarget: normalizeRouteTarget(raw.defaultTarget),
     taskOverrides,
+    fallbackChain: normalizeFallbackChainConfig(raw.fallbackChain),
     updatedAt:
       typeof raw.updatedAt === 'string' && raw.updatedAt.trim()
         ? raw.updatedAt
@@ -493,6 +499,7 @@ export function updateUserAIModelRouting(params: {
   userId: string;
   defaultTarget?: AIModelRouteTarget | null;
   taskOverrides?: Partial<Record<AITaskRouteKey, AIModelRouteTarget | null>>;
+  fallbackChain?: Partial<AIFallbackChainConfig> | null;
   env?: NodeJS.ProcessEnv;
 }): AIModelRoutingConfig {
   const env = params.env ?? process.env;
@@ -543,14 +550,95 @@ export function updateUserAIModelRouting(params: {
     }
   }
 
+  let nextFallback = current.fallbackChain ?? createDefaultFallbackChainConfig();
+  if (params.fallbackChain !== undefined) {
+    if (params.fallbackChain === null) {
+      nextFallback = createDefaultFallbackChainConfig();
+    } else {
+      const merged = normalizeFallbackChainConfig({
+        ...nextFallback,
+        ...params.fallbackChain,
+      });
+      if (params.fallbackChain.enabled === true && !merged.consentAcknowledged) {
+        throw new AIProviderError({
+          statusCode: 400,
+          code: 'PROVIDER_NOT_CONFIGURED',
+          message:
+            'Explicit user consent (`consentAcknowledged: true`) is required before enabling fallback chains.',
+        });
+      }
+      for (const fbTarget of merged.targets) {
+        validateReferencedConfig(fbTarget, 'Fallback chain target');
+      }
+      nextFallback = merged;
+    }
+  }
+
   const saved: AIModelRoutingConfig = {
     defaultTarget: nextDefault,
     taskOverrides: nextOverrides,
+    fallbackChain: nextFallback,
     updatedAt: new Date().toISOString(),
   };
   store.routing = saved;
   writeUserStore(store, env);
   return saved;
+}
+
+/**
+ * Resolves the user's opted-in fallback provider configs for a task, excluding
+ * duplicates of the primary target and any target incompatible with the task.
+ * Returns an empty list if fallback is disabled or consent was not acknowledged.
+ */
+export function resolveFallbackConfigsForTask(params: {
+  userId?: string;
+  primary: ResolvedProviderConfig;
+  task?: AITaskRouteKey | null;
+  env?: NodeJS.ProcessEnv;
+}): {
+  fallbackChain: AIFallbackChainConfig;
+  fallbackConfigs: ResolvedProviderConfig[];
+} {
+  const env = params.env ?? process.env;
+  const disabled = createDefaultFallbackChainConfig();
+  if (!params.userId) {
+    return { fallbackChain: disabled, fallbackConfigs: [] };
+  }
+  const store = readUserStore(params.userId, env);
+  const routing = normalizeRoutingConfig(store.routing);
+  const chain = routing.fallbackChain ?? disabled;
+  if (!chain.enabled || !chain.consentAcknowledged || chain.targets.length === 0) {
+    return { fallbackChain: chain, fallbackConfigs: [] };
+  }
+
+  const seenKeys = new Set<string>([
+    `${params.primary.configId ?? params.primary.provider}::${params.primary.model}`,
+  ]);
+  const fallbackConfigs: ResolvedProviderConfig[] = [];
+
+  for (const target of chain.targets) {
+    const cfg = store.configs.find((c) => c.id === target.configId);
+    if (!cfg) continue;
+    const resolved = decryptStoredConfig(cfg, target.model, env);
+    const dedupKey = `${resolved.configId ?? resolved.provider}::${resolved.model}`;
+    if (seenKeys.has(dedupKey)) continue;
+    seenKeys.add(dedupKey);
+
+    if (params.task) {
+      const caps = getCapabilitiesForProvider(resolved.provider, resolved.model);
+      const compat = validateModelForTask({
+        task: params.task,
+        provider: resolved.provider,
+        model: resolved.model,
+        capabilities: caps,
+      });
+      if (!compat.compatible) continue;
+    }
+
+    fallbackConfigs.push(resolved);
+  }
+
+  return { fallbackChain: chain, fallbackConfigs };
 }
 
 export function resetUserAIModelTaskOverride(

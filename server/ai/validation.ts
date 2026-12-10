@@ -26,10 +26,53 @@ export function formatZodValidationErrors(error: z.ZodError): string {
     .join('; ');
 }
 
+function snakeToCamelKey(key: string): string {
+  return key.replace(/_([a-z0-9])/gi, (_, ch: string) => ch.toUpperCase());
+}
+
 /**
- * Executes a structured Gemini call with bounded retries, JSON parsing, Zod schema
- * validation, and optional semantic validation. Never silently converts invalid
- * AI output into fabricated educational content.
+ * Recursively normalizes snake_case keys to camelCase while preserving any
+ * explicitly provided camelCase keys. Makes all structured-output services
+ * resilient to OpenAI-compatible / open-weight models that drift to snake_case.
+ */
+export function normalizeCamelCaseKeys(value: unknown): unknown {
+  if (Array.isArray(value)) {
+    return value.map((item) => normalizeCamelCaseKeys(item));
+  }
+  if (!value || typeof value !== 'object') {
+    return value;
+  }
+  const input = value as Record<string, unknown>;
+  const out: Record<string, unknown> = {};
+  for (const [k, v] of Object.entries(input)) {
+    const normalizedVal = normalizeCamelCaseKeys(v);
+    out[k] = normalizedVal;
+    if (k.includes('_')) {
+      const camel = snakeToCamelKey(k);
+      if (!(camel in input) && !(camel in out)) {
+        out[camel] = normalizedVal;
+      }
+    }
+  }
+  return out;
+}
+
+function unwrapSingleKeyEnvelope(value: unknown): unknown | null {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return null;
+  const keys = Object.keys(value as Record<string, unknown>);
+  if (keys.length !== 1) return null;
+  const inner = (value as Record<string, unknown>)[keys[0]];
+  if (inner && typeof inner === 'object' && !Array.isArray(inner)) {
+    return inner;
+  }
+  return null;
+}
+
+/**
+ * Executes a structured AI call with bounded retries, JSON parsing, snake_case
+ * + envelope normalization, Zod schema validation, and optional semantic
+ * validation. Never silently converts completely invalid AI output into
+ * fabricated educational content.
  */
 export async function executeWithZodValidation<T>(params: {
   operationName: string;
@@ -49,7 +92,7 @@ export async function executeWithZodValidation<T>(params: {
       rawJson = safeJsonParse<unknown>(response.text, params.operationName);
     } catch (err) {
       lastReason = err instanceof Error ? err.message : String(err);
-      correctionHint = `Previous output was not valid JSON (${lastReason}). Return strictly valid JSON matching the schema.`;
+      correctionHint = `Previous output was not valid JSON (${lastReason}). Return ONLY a single valid JSON object matching the schema, with no markdown fences or extra text.`;
       if (attempt === maxAttempts) {
         if (err instanceof GeminiServiceError) throw err;
         throw new GeminiServiceError(
@@ -61,10 +104,22 @@ export async function executeWithZodValidation<T>(params: {
       continue;
     }
 
-    const parsed = params.schema.safeParse(rawJson);
+    const normalized = normalizeCamelCaseKeys(rawJson);
+    let parsed = params.schema.safeParse(normalized);
+    if (!parsed.success) {
+      const unwrapped = unwrapSingleKeyEnvelope(rawJson);
+      if (unwrapped) {
+        const retryUnwrapped = params.schema.safeParse(
+          normalizeCamelCaseKeys(unwrapped)
+        );
+        if (retryUnwrapped.success) {
+          parsed = retryUnwrapped;
+        }
+      }
+    }
     if (!parsed.success) {
       lastReason = formatZodValidationErrors(parsed.error);
-      correctionHint = `Previous JSON failed schema validation (${lastReason}). Fix every listed field and return valid JSON.`;
+      correctionHint = `Previous JSON failed schema validation (${lastReason}). Return a flat JSON object using the exact camelCase property names from the schema and fix every listed field.`;
       if (attempt === maxAttempts) {
         throw new GeminiServiceError(
           `${params.operationName} returned invalid structured output: ${lastReason}`,

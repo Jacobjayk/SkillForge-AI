@@ -89,7 +89,11 @@ import {
   buildInitialScheduleForCompetency,
   computeNextReviewSchedule,
 } from '../../src/utils/retention';
-import { createSeedState, type DatabaseState } from './seedData';
+import {
+  createInitialWorkspaceState,
+  createSeedState,
+  type DatabaseState,
+} from './seedData';
 
 export interface HumanReviewActionResult {
   review: HumanReviewRecord;
@@ -954,13 +958,13 @@ export class FileLearningRepository implements LearningRepository {
     }
     const seedOverride = this.seedOverrideForFile(filePath);
     if (!fs.existsSync(filePath)) {
-      const seed = createSeedState(seedOverride);
+      const seed = createInitialWorkspaceState(seedOverride);
       fs.writeFileSync(filePath, JSON.stringify(seed, null, 2), 'utf-8');
       return seed;
     }
     const raw = fs.readFileSync(filePath, 'utf-8');
     const parsed = JSON.parse(raw) as DatabaseState;
-    const seed = createSeedState(seedOverride);
+    const seed = createInitialWorkspaceState(seedOverride);
 
     // Non-destructive schema upgrade for existing local workspaces (preserves historical evidence as-is)
     parsed.reviewSchedules ??= seed.reviewSchedules;
@@ -3041,7 +3045,7 @@ export class FileLearningRepository implements LearningRepository {
     let callerUid = 'user-primary';
     await this.mutate((db) => {
       callerUid = db.user.id;
-      const seed = createSeedState(this.seedOverrideForFile(this.dbFile));
+      const seed = createInitialWorkspaceState(this.seedOverrideForFile(this.dbFile));
       Object.assign(db, seed);
       db.knowledgeNodes = [];
       db.misconceptions = [];

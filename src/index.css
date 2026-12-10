@@ -22,6 +22,11 @@
   code, pre, kbd, samp {
     font-family: var(--font-mono);
   }
+
+  button:not(:disabled),
+  [role="button"]:not([aria-disabled="true"]) {
+    cursor: pointer;
+  }
 }
 
 .tabular-nums {

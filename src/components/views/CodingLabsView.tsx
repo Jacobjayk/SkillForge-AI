@@ -30,6 +30,7 @@ import { CodeIdeEditor } from '../labs/CodeIdeEditor';
 interface CodingLabsViewProps {
   workspace: WorkspaceSnapshot;
   onWorkspaceRefresh: () => Promise<void>;
+  onOpenLesson?: (pathId: string, moduleId: string, lessonId: string) => void;
 }
 
 interface ArchNode {
@@ -47,6 +48,7 @@ interface ArchEdge {
 export function CodingLabsView({
   workspace,
   onWorkspaceRefresh,
+  onOpenLesson,
 }: CodingLabsViewProps) {
   const [studioTab, setStudioTab] = useState<'coding' | 'system_design'>(
     'coding'
@@ -314,6 +316,26 @@ export function CodingLabsView({
     }
   };
 
+  const activePathChallenges = activePath
+    ? activePath.milestones.flatMap((ms) =>
+        ms.modules.flatMap((mod) =>
+          mod.lessons
+            .filter((les) => les.exercises.length > 0)
+            .map((les) => ({
+              pathId: activePath.id,
+              moduleId: mod.id,
+              moduleTitle: mod.title,
+              lessonId: les.id,
+              lessonTitle: les.title,
+              challengeTitle: les.exercises[0].title,
+              completed: workspace.progressRecords.some(
+                (r) => r.lessonId === les.id && r.completed
+              ),
+            }))
+        )
+      )
+    : [];
+
   return (
     <div className="space-y-6">
       <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4">
@@ -322,7 +344,7 @@ export function CodingLabsView({
             Coding Labs
           </h1>
           <p className="text-sm text-slate-400 mt-1">
-            Write and run solutions against automated tests.
+            Practice course challenges and standalone automated sandbox drills.
           </p>
         </div>
 
@@ -378,14 +400,58 @@ export function CodingLabsView({
           </div>
         ) : (
           <div className="space-y-4">
-            {/* Compact Challenge Selector Bar */}
+            {/* Active Course Challenges (from the learner's current learning path) */}
+            {activePath && activePathChallenges.length > 0 && onOpenLesson && (
+              <div className="p-4 rounded-xl border border-white/10 bg-[#111622] space-y-3">
+                <div className="flex items-center justify-between gap-2">
+                  <div>
+                    <h2 className="font-display text-sm font-semibold text-white">
+                      Challenges from {activePath.title}
+                    </h2>
+                    <p className="text-xs text-slate-400">
+                      Open any lesson&apos;s interactive challenge directly in Classroom.
+                    </p>
+                  </div>
+                  <span className="text-[11px] font-mono text-slate-400">
+                    {activePathChallenges.length} challenge
+                    {activePathChallenges.length === 1 ? '' : 's'}
+                  </span>
+                </div>
+                <div className="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-3 gap-2">
+                  {activePathChallenges.slice(0, 6).map((item) => (
+                    <button
+                      key={item.lessonId}
+                      type="button"
+                      onClick={() =>
+                        onOpenLesson(item.pathId, item.moduleId, item.lessonId)
+                      }
+                      className="text-left p-3 rounded-lg border border-white/8 bg-[#0B0E14] hover:border-blue-500/40 hover:bg-blue-500/[0.05] transition-colors space-y-1"
+                    >
+                      <div className="flex items-center justify-between gap-2">
+                        <span className="text-xs font-medium text-white truncate">
+                          {item.challengeTitle}
+                        </span>
+                        {item.completed && (
+                          <CheckCircle2 className="w-3.5 h-3.5 text-emerald-400 shrink-0" />
+                        )}
+                      </div>
+                      <div className="text-[11px] text-slate-400 truncate">
+                        {item.lessonTitle}
+                      </div>
+                    </button>
+                  ))}
+                </div>
+              </div>
+            )}
+
+            {/* Compact Standalone Sandbox Drill Selector Bar */}
             <div className="p-3 rounded-xl border border-white/10 bg-[#111622] flex flex-wrap items-center justify-between gap-3">
               <div className="flex flex-wrap items-center gap-2.5 min-w-0 flex-1">
                 <label
                   htmlFor="lab-challenge-selector"
                   className="text-xs font-medium text-slate-400 whitespace-nowrap"
                 >
-                  Challenge
+                  Sandbox Drill
                 </label>
                 <select
                   id="lab-challenge-selector"

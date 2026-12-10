@@ -8,6 +8,7 @@ import type {
   AIProviderConfigPublic,
   AIProvidersOverviewResponse,
   AIProviderType,
+  AIFallbackChainConfig,
   AIModelCompatibilityResult,
   AIModelRoutingOverviewResponse,
   AIModelRouteTarget,
@@ -951,12 +952,33 @@ export const apiClient = {
 
   // --- Stage 5: Practical Sandboxed Coding Labs ---
 
+  getGamification(): Promise<import('../../shared/types').GamificationSummaryResponse> {
+    return request('/api/gamification');
+  },
+
   getLabExercises(): Promise<{
     exercises: LabExercise[];
     runtimes: Record<LabLanguage, boolean>;
     recentSubmissions: LabSubmission[];
   }> {
     return request('/api/labs/exercises');
+  },
+
+  quickRunCode(payload: {
+    language: LabLanguage;
+    code: string;
+  }): Promise<{
+    status: string;
+    passed: boolean;
+    stdout: string;
+    stderr: string;
+    durationMs: number;
+    unavailableReason?: string;
+  }> {
+    return request('/api/labs/quick-run', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    });
   },
 
   runLabSubmission(payload: {
@@ -1135,6 +1157,21 @@ export const apiClient = {
     });
   },
 
+  fetchAIProviderModels(payload: {
+    configId?: string;
+    provider?: AIProviderType;
+    apiKey?: string;
+    baseUrl?: string;
+  }): Promise<{
+    models: { id: string; label: string }[];
+    source: 'live_endpoint';
+  }> {
+    return request('/api/ai/providers/models', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    });
+  },
+
   // --- Phase 5.0: AI Usage, Cost Tracking & Resource Guardrails ---
 
   getAIUsage(): Promise<AIUsageDashboardResponse> {
@@ -1159,6 +1196,7 @@ export const apiClient = {
   updateAIModelRouting(payload: {
     defaultTarget?: AIModelRouteTarget | null;
     taskOverrides?: Partial<Record<AITaskRouteKey, AIModelRouteTarget | null>>;
+    fallbackChain?: Partial<AIFallbackChainConfig> | null;
   }): Promise<AIModelRoutingOverviewResponse> {
     return request<AIModelRoutingOverviewResponse>('/api/ai/routing', {
       method: 'PUT',

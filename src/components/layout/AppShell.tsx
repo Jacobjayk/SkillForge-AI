@@ -15,6 +15,7 @@ import {
   Plus,
   Settings,
   TerminalSquare,
+  Trophy,
   X,
 } from 'lucide-react';
 import type { NavSection, User } from '../../../shared/types';
@@ -74,6 +75,7 @@ function buildNavGroups(isReviewer: boolean): NavGroup[] {
       groupLabel: 'Growth',
       items: [
         { id: 'progress', label: 'Progress', icon: Award },
+        { id: 'achievements', label: 'Achievements', icon: Trophy },
         { id: 'mentor', label: 'AI Mentor', icon: MessageSquareCode },
         { id: 'settings', label: 'Settings', icon: Settings },
       ],
@@ -223,12 +225,22 @@ export function AppShell({
     </div>
   );
 
+  const isClassroomStudio = activeSection === 'classroom';
+
   return (
-    <div className="min-h-screen bg-[#0B0E14] text-slate-100 flex">
-      {/* Desktop sidebar */}
-      <aside className="hidden lg:block w-60 shrink-0 sticky top-0 h-screen">
-        {sidebarContent}
-      </aside>
+    <div
+      className={
+        isClassroomStudio
+          ? 'h-screen overflow-hidden bg-[#0B0E14] text-slate-100 flex'
+          : 'min-h-screen bg-[#0B0E14] text-slate-100 flex'
+      }
+    >
+      {/* Desktop sidebar (hidden in full-bleed Classroom Studio) */}
+      {!isClassroomStudio && (
+        <aside className="hidden lg:block w-60 shrink-0 sticky top-0 h-screen">
+          {sidebarContent}
+        </aside>
+      )}
 
       {/* Mobile slide-over drawer */}
       {mobileMenuOpen && (
@@ -259,60 +271,70 @@ export function AppShell({
 
       {/* Main viewport */}
       <div className="flex-1 min-w-0 flex flex-col">
-        <header className="sticky top-0 z-30 h-16 bg-[#0B0E14]/95 backdrop-blur border-b border-white/8 px-4 sm:px-8 flex items-center justify-between gap-4 sm:gap-8">
-          <div className="flex items-center gap-3 min-w-0">
-            <button
-              type="button"
-              onClick={() => setMobileMenuOpen(true)}
-              aria-label="Open navigation menu"
-              className="lg:hidden p-2 -ml-2 rounded-lg text-slate-300 hover:text-white hover:bg-white/[0.06] shrink-0"
-            >
-              <Menu className="w-5 h-5" />
-            </button>
-            <div className="flex items-center gap-2 text-sm min-w-0">
-              <span className="font-display font-semibold text-slate-100 whitespace-nowrap shrink-0">
-                {activeNav?.label}
-              </span>
-              {activePathTitle && (
-                <>
-                  <span
-                    className="text-slate-600 hidden sm:inline"
-                    aria-hidden="true"
-                  >
-                    /
-                  </span>
-                  <span className="text-slate-400 truncate hidden sm:inline max-w-md">
-                    {activePathTitle}
-                  </span>
-                </>
-              )}
-            </div>
-          </div>
-
-          <div className="flex items-center gap-2.5 shrink-0">
-            {dueReviewCount > 0 && (
+        {!isClassroomStudio && (
+          <header className="sticky top-0 z-30 h-16 bg-[#0B0E14]/95 backdrop-blur border-b border-white/8 px-4 sm:px-8 flex items-center justify-between gap-4 sm:gap-8">
+            <div className="flex items-center gap-3 min-w-0">
               <button
                 type="button"
-                onClick={onOpenRetentionReview}
-                className="inline-flex items-center gap-1.5 px-3 py-2 rounded-lg border border-amber-500/30 bg-amber-500/10 hover:bg-amber-500/15 text-amber-200 text-xs font-medium whitespace-nowrap shrink-0"
+                onClick={() => setMobileMenuOpen(true)}
+                aria-label="Open navigation menu"
+                className="lg:hidden p-2 -ml-2 rounded-lg text-slate-300 hover:text-white hover:bg-white/[0.06] shrink-0"
               >
-                <Brain className="w-3.5 h-3.5 text-amber-300" />
-                <span className="tabular-nums">{dueReviewCount} Due</span>
+                <Menu className="w-5 h-5" />
               </button>
-            )}
+              <div className="flex items-center gap-2 text-sm min-w-0">
+                <span className="font-display font-semibold text-slate-100 whitespace-nowrap shrink-0">
+                  {activeNav?.label}
+                </span>
+                {activePathTitle &&
+                  (activeSection === 'assessments' ||
+                    activeSection === 'retention') && (
+                    <>
+                      <span
+                        className="text-slate-600 hidden sm:inline"
+                        aria-hidden="true"
+                      >
+                        /
+                      </span>
+                      <span className="text-slate-400 truncate hidden sm:inline max-w-md">
+                        {activePathTitle}
+                      </span>
+                    </>
+                  )}
+              </div>
+            </div>
 
-            <button
-              type="button"
-              onClick={onStartJourney}
-              className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-lg bg-blue-600 hover:bg-blue-500 text-white text-xs sm:text-sm font-medium transition-colors whitespace-nowrap shrink-0"
-            >
-              <Plus className="w-4 h-4" aria-hidden="true" />
-              <span>New Path</span>
-            </button>
-          </div>
-        </header>
+            <div className="flex items-center gap-2.5 shrink-0">
+              {dueReviewCount > 0 && (
+                <button
+                  type="button"
+                  onClick={onOpenRetentionReview}
+                  className="inline-flex items-center gap-1.5 px-3 py-2 rounded-lg border border-amber-500/30 bg-amber-500/10 hover:bg-amber-500/15 text-amber-200 text-xs font-medium whitespace-nowrap shrink-0"
+                >
+                  <Brain className="w-3.5 h-3.5 text-amber-300" />
+                  <span className="tabular-nums">{dueReviewCount} Due</span>
+                </button>
+              )}
 
-        <main className="flex-1 w-full max-w-[1200px] mx-auto px-4 sm:px-8 py-8">
+              <button
+                type="button"
+                onClick={onStartJourney}
+                className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-lg bg-blue-600 hover:bg-blue-500 text-white text-xs sm:text-sm font-medium transition-colors whitespace-nowrap shrink-0"
+              >
+                <Plus className="w-4 h-4" aria-hidden="true" />
+                <span>New Path</span>
+              </button>
+            </div>
+          </header>
+        )}
+
+        <main
+          className={
+            isClassroomStudio
+              ? 'flex-1 min-h-0 w-full flex flex-col overflow-hidden'
+              : 'flex-1 w-full max-w-[1200px] mx-auto px-4 sm:px-8 py-8'
+          }
+        >
           {children}
         </main>
       </div>

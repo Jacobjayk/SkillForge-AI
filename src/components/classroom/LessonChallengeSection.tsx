@@ -1,0 +1,1260 @@
+import { useEffect, useState } from 'react';
+import {
+  AlertTriangle,
+  CheckCircle2,
+  Code2,
+  HelpCircle,
+  History,
+  Lightbulb,
+  Loader2,
+  Play,
+  RefreshCw,
+  Send,
+  ShieldCheck,
+  Sparkles,
+  Terminal,
+  X,
+  XCircle,
+} from 'lucide-react';
+import type {
+  Exercise,
+  PracticeAttemptRecord,
+  PracticeSessionPublic,
+  PracticeSubmissionPayload,
+} from '../../../shared/types';
+import {
+  formatPracticeAssistanceLabel,
+  formatPracticeFormatLabel,
+  formatPracticeOutcomeLabel,
+  formatVerificationMethodLabel,
+  getPracticeActionState,
+  isCodePracticeFormat,
+  isObjectivePracticeFormat,
+} from '../../utils/adaptivePracticeUi';
+import { apiClient } from '../../services/apiClient';
+import { CodeIdeEditor } from '../labs/CodeIdeEditor';
+import { renderInline } from '../common/RichText';
+import type { PracticeBusyAction } from './AdaptivePracticePanel';
+
+interface LessonChallengeSectionProps {
+  lessonId: string;
+  lessonTitle: string;
+  lessonExercise?: Exercise;
+  session: PracticeSessionPublic | null;
+  initialLoading: boolean;
+  busyAction: PracticeBusyAction;
+  error: string | null;
+  conflictError: boolean;
+  onStartLessonChallenge: () => void;
+  onSubmitAnswer: (payload: PracticeSubmissionPayload) => Promise<boolean>;
+  onRequestHint: (requestWorkedSolution?: boolean) => void;
+  onRetryChallenge: () => void;
+  onNextAdaptiveChallenge: () => void;
+  onReloadSession: () => void;
+  onDismissError: () => void;
+  onOpenMistakeTutor: () => void;
+  /** Full-bleed Dometrain Studio mode: pure full-height IDE + bottom Test Cases/Results/Console */
+  studioMode?: boolean;
+}
+
+function getDraftStorageKey(lessonId: string, exerciseId: string): string {
+  return `skillforge:challenge-draft:${lessonId}:${exerciseId}`;
+}
+
+interface SavedDraft {
+  text?: string;
+  code?: string;
+  numeric?: string;
+  options?: string[];
+}
+
+function loadDraft(key: string): SavedDraft | null {
+  try {
+    const raw = window.localStorage.getItem(key);
+    if (!raw) return null;
+    return JSON.parse(raw) as SavedDraft;
+  } catch {
+    return null;
+  }
+}
+
+function saveDraft(key: string, draft: SavedDraft): void {
+  try {
+    window.localStorage.setItem(key, JSON.stringify(draft));
+  } catch {
+    // ignore storage quota errors
+  }
+}
+
+function clearDraft(key: string): void {
+  try {
+    window.localStorage.removeItem(key);
+  } catch {
+    // ignore
+  }
+}
+
+export function LessonChallengeSection({
+  lessonId,
+  lessonTitle,
+  lessonExercise,
+  session,
+  initialLoading,
+  busyAction,
+  error,
+  conflictError,
+  onStartLessonChallenge,
+  onSubmitAnswer,
+  onRequestHint,
+  onRetryChallenge,
+  onNextAdaptiveChallenge,
+  onReloadSession,
+  onDismissError,
+  onOpenMistakeTutor,
+  studioMode = false,
+}: LessonChallengeSectionProps) {
+  const [selectedOptionIds, setSelectedOptionIds] = useState<string[]>([]);
+  const [numericDraft, setNumericDraft] = useState('');
+  const [textDraft, setTextDraft] = useState('');
+  const [codeDraft, setCodeDraft] = useState('');
+  const [selectedHistoryId, setSelectedHistoryId] = useState<string | null>(null);
+  const [historyOpen, setHistoryOpen] = useState(false);
+  const [preferCodeEditor, setPreferCodeEditor] = useState<boolean | null>(null);
+  const [quickRunning, setQuickRunning] = useState(false);
+  const [terminalOutput, setTerminalOutput] = useState<{
+    status: string;
+    passed: boolean;
+    stdout: string;
+    stderr: string;
+    durationMs: number;
+    unavailableReason?: string;
+  } | null>(null);
+
+  const exercise = session?.currentExercise ?? null;
+  const actions = getPracticeActionState(session);
+  const busy = busyAction !== null;
+  const draftKey = exercise ? getDraftStorageKey(lessonId, exercise.id) : null;
+
+  // Restore saved draft when switching lessons/challenges, or pre-fill from
+  // the previous attempt when retrying the same challenge so learners can
+  // refine what they wrote instead of starting from scratch.
+  useEffect(() => {
+    setSelectedHistoryId(null);
+    if (!exercise || !draftKey) {
+      setSelectedOptionIds([]);
+      setNumericDraft('');
+      setTextDraft('');
+      setCodeDraft('');
+      return;
+    }
+    const saved = loadDraft(draftKey);
+    if (saved) {
+      setSelectedOptionIds(saved.options ?? []);
+      setNumericDraft(saved.numeric ?? '');
+      setTextDraft(
+        saved.text && saved.text.trim().length > 0
+          ? saved.text
+          : exercise.starterCode ?? ''
+      );
+      setCodeDraft(
+        saved.code && saved.code.trim().length > 0
+          ? saved.code
+          : exercise.starterCode ?? ''
+      );
+      return;
+    }
+
+    const baseId = exercise.id.replace(/-retry-\d+$/, '');
+    const isRetryOfSameChallenge = /-retry-\d+$/.test(exercise.id);
+    const prevSameChallengeAttempt =
+      isRetryOfSameChallenge && session
+        ? [...session.attempts]
+            .reverse()
+            .find((a) => a.exerciseId.replace(/-retry-\d+$/, '') === baseId)
+        : undefined;
+
+    if (prevSameChallengeAttempt) {
+      setSelectedOptionIds(
+        prevSameChallengeAttempt.submission.selectedOptionIds ?? []
+      );
+      setNumericDraft(
+        prevSameChallengeAttempt.submission.numericResponse ?? ''
+      );
+      setTextDraft(prevSameChallengeAttempt.submission.textResponse ?? '');
+      setCodeDraft(
+        prevSameChallengeAttempt.submission.codeResponse ??
+          exercise.starterCode ??
+          ''
+      );
+      return;
+    }
+
+    setSelectedOptionIds([]);
+    setNumericDraft('');
+    setTextDraft(exercise.starterCode ?? '');
+    setCodeDraft(exercise.starterCode ?? '');
+  }, [draftKey, exercise?.id, exercise?.starterCode]);
+
+  // Persist draft automatically while editing
+  useEffect(() => {
+    if (!draftKey || !exercise || session?.currentExerciseSubmitted) return;
+    const hasContent =
+      selectedOptionIds.length > 0 ||
+      numericDraft.trim().length > 0 ||
+      textDraft.trim().length > 0 ||
+      (codeDraft.trim().length > 0 && codeDraft !== (exercise.starterCode ?? ''));
+    if (hasContent) {
+      saveDraft(draftKey, {
+        options: selectedOptionIds,
+        numeric: numericDraft,
+        text: textDraft,
+        code: codeDraft,
+      });
+    }
+  }, [
+    draftKey,
+    exercise,
+    session?.currentExerciseSubmitted,
+    selectedOptionIds,
+    numericDraft,
+    textDraft,
+    codeDraft,
+  ]);
+
+  const currentAttempt: PracticeAttemptRecord | null =
+    session && exercise && session.currentExerciseSubmitted
+      ? [...session.attempts]
+          .reverse()
+          .find((a) => a.exerciseId === exercise.id) ??
+        session.attempts[session.attempts.length - 1] ??
+        null
+      : null;
+
+  const viewedAttempt =
+    (selectedHistoryId
+      ? session?.attempts.find((a) => a.id === selectedHistoryId)
+      : null) ?? currentAttempt;
+
+  const defaultToCodeEditor =
+    exercise !== null &&
+    !isObjectivePracticeFormat(exercise.format) &&
+    exercise.format !== 'numerical' &&
+    !isCodePracticeFormat(exercise.format) &&
+    session?.instructionalFormat === 'coding_and_debugging';
+  const useCodeEditorForText =
+    preferCodeEditor !== null ? preferCodeEditor : defaultToCodeEditor;
+
+  const inferredEditorLanguage: import('../../../shared/types').LabLanguage = (() => {
+    const rawLang = (exercise?.codeLanguage ?? lessonExercise?.language ?? '').toLowerCase();
+    if (rawLang === 'typescript' || rawLang === 'ts') return 'typescript';
+    if (rawLang === 'javascript' || rawLang === 'js') return 'javascript';
+    if (rawLang === 'python' || rawLang === 'py') return 'python';
+    const ctx = `${session?.subject ?? ''} ${lessonTitle} ${exercise?.prompt ?? ''}`.toLowerCase();
+    if (/\b(typescript|tsx)\b/.test(ctx)) return 'typescript';
+    if (/\b(javascript|node|react|express)\b/.test(ctx)) return 'javascript';
+    return 'python';
+  })();
+
+  const canSubmit = (() => {
+    if (!exercise || !actions.canSubmit || busy) return false;
+    if (isObjectivePracticeFormat(exercise.format)) {
+      return selectedOptionIds.length > 0;
+    }
+    if (exercise.format === 'numerical') {
+      return numericDraft.trim().length > 0;
+    }
+    if (isCodePracticeFormat(exercise.format)) {
+      return codeDraft.trim().length > 0;
+    }
+    return textDraft.trim().length > 0;
+  })();
+
+  const handleToggleOption = (optionId: string) => {
+    if (!exercise || !actions.canSubmit || busy) return;
+    if (exercise.format === 'multiple_choice') {
+      setSelectedOptionIds([optionId]);
+    } else {
+      setSelectedOptionIds((prev) =>
+        prev.includes(optionId)
+          ? prev.filter((id) => id !== optionId)
+          : [...prev, optionId]
+      );
+    }
+  };
+
+  const isCodeEditorVisible =
+    exercise !== null &&
+    (isCodePracticeFormat(exercise.format) || useCodeEditorForText);
+
+  const handleQuickRunCode = async () => {
+    if (!exercise || quickRunning) return;
+    const code = isCodePracticeFormat(exercise.format) ? codeDraft : textDraft;
+    if (!code.trim()) return;
+    const lang = isCodePracticeFormat(exercise.format)
+      ? exercise.codeLanguage ?? inferredEditorLanguage
+      : inferredEditorLanguage;
+    setQuickRunning(true);
+    try {
+      const out = await apiClient.quickRunCode({ language: lang, code });
+      setTerminalOutput(out);
+    } catch (err) {
+      setTerminalOutput({
+        status: 'error',
+        passed: false,
+        stdout: '',
+        stderr:
+          err instanceof Error ? err.message : 'Failed to run code in sandbox.',
+        durationMs: 0,
+      });
+    } finally {
+      setQuickRunning(false);
+    }
+  };
+
+  const handleSubmit = async () => {
+    if (!exercise || !canSubmit) return;
+    const payload: PracticeSubmissionPayload = isObjectivePracticeFormat(
+      exercise.format
+    )
+      ? { selectedOptionIds }
+      : exercise.format === 'numerical'
+        ? { numericResponse: numericDraft.trim() }
+        : isCodePracticeFormat(exercise.format)
+          ? { codeResponse: codeDraft }
+          : { textResponse: textDraft.trim() };
+
+    const ok = await onSubmitAnswer(payload);
+    if (ok && draftKey) {
+      clearDraft(draftKey);
+    }
+  };
+
+  const challengeStatus = (() => {
+    if (!session || session.attempts.length === 0) return 'not_started';
+    const hasPass = session.attempts.some(
+      (a) => a.evaluation.outcome === 'correct'
+    );
+    if (hasPass) return 'passed';
+    const hasPartial = session.attempts.some(
+      (a) => a.evaluation.outcome === 'partially_correct'
+    );
+    return hasPartial ? 'in_progress' : 'attempted';
+  })();
+
+  const renderEvaluationFeedback = () =>
+    viewedAttempt && exercise ? (
+      <div
+        data-testid="lesson-challenge-feedback"
+        className={`p-3.5 rounded-lg border space-y-2.5 text-xs ${
+          viewedAttempt.evaluation.outcome === 'correct'
+            ? 'border-emerald-500/35 bg-emerald-500/[0.07]'
+            : viewedAttempt.evaluation.outcome === 'partially_correct'
+              ? 'border-amber-500/35 bg-amber-500/[0.07]'
+              : viewedAttempt.evaluation.outcome === 'ambiguous'
+                ? 'border-blue-500/35 bg-blue-500/[0.07]'
+                : 'border-red-500/35 bg-red-500/[0.07]'
+        }`}
+      >
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <div className="flex items-center gap-2 font-semibold text-sm">
+            {viewedAttempt.evaluation.outcome === 'correct' ? (
+              <CheckCircle2 className="w-4 h-4 text-emerald-400" />
+            ) : viewedAttempt.evaluation.outcome === 'partially_correct' ? (
+              <AlertTriangle className="w-4 h-4 text-amber-400" />
+            ) : viewedAttempt.evaluation.outcome === 'ambiguous' ? (
+              <HelpCircle className="w-4 h-4 text-blue-400" />
+            ) : (
+              <XCircle className="w-4 h-4 text-red-400" />
+            )}
+            <span className="text-white">
+              {formatPracticeOutcomeLabel(viewedAttempt.evaluation.outcome)} (
+              {Math.round(viewedAttempt.evaluation.scorePercent)}%)
+            </span>
+          </div>
+
+          <div className="flex flex-wrap items-center gap-1.5 text-[11px]">
+            <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded bg-black/30 text-slate-300">
+              {viewedAttempt.evaluation.verificationMethod ===
+              'sandbox_execution' ? (
+                <Terminal className="w-3 h-3 text-emerald-400" />
+              ) : (
+                <ShieldCheck className="w-3 h-3 text-blue-400" />
+              )}
+              {formatVerificationMethodLabel(
+                viewedAttempt.evaluation.verificationMethod
+              )}
+            </span>
+            <span className="px-2 py-0.5 rounded bg-black/30 text-slate-300">
+              {formatPracticeAssistanceLabel(viewedAttempt.assistanceLevel)}
+            </span>
+          </div>
+        </div>
+
+        <p className="text-slate-200 leading-relaxed">
+          {viewedAttempt.evaluation.feedbackSummary}
+        </p>
+
+        {viewedAttempt.evaluation.reasoningGaps.length > 0 && (
+          <div className="space-y-1">
+            <div className="text-[11px] font-medium text-amber-200">
+              What to improve:
+            </div>
+            <ul className="list-disc pl-4 space-y-0.5 text-slate-300">
+              {viewedAttempt.evaluation.reasoningGaps.map((gap, idx) => (
+                <li key={idx}>{gap}</li>
+              ))}
+            </ul>
+          </div>
+        )}
+
+        {viewedAttempt.evaluation.suggestedNextSteps.length > 0 && (
+          <div className="space-y-1">
+            <div className="text-[11px] font-medium text-blue-200">
+              Helpful tips:
+            </div>
+            <ul className="list-disc pl-4 space-y-0.5 text-slate-300">
+              {viewedAttempt.evaluation.suggestedNextSteps.map((tip, idx) => (
+                <li key={idx}>{tip}</li>
+              ))}
+            </ul>
+          </div>
+        )}
+
+        {viewedAttempt.evaluation.sandboxSummary && (
+          <div className="p-2.5 rounded bg-[#0B0E14] border border-white/10 text-[11px] font-mono text-slate-300 space-y-1">
+            <div>
+              Sandbox ({viewedAttempt.evaluation.sandboxSummary.language}):{' '}
+              {viewedAttempt.evaluation.sandboxSummary.passedTests}/
+              {viewedAttempt.evaluation.sandboxSummary.totalTests} tests passed (
+              {viewedAttempt.evaluation.sandboxSummary.durationMs}ms)
+            </div>
+            {viewedAttempt.evaluation.sandboxSummary.stdout && (
+              <pre className="overflow-x-auto whitespace-pre-wrap text-slate-400">
+                {viewedAttempt.evaluation.sandboxSummary.stdout}
+              </pre>
+            )}
+            {viewedAttempt.evaluation.sandboxSummary.stderr && (
+              <pre className="overflow-x-auto whitespace-pre-wrap text-red-300">
+                {viewedAttempt.evaluation.sandboxSummary.stderr}
+              </pre>
+            )}
+          </div>
+        )}
+
+        <div className="flex flex-wrap items-center gap-3 pt-1">
+          {viewedAttempt.evaluation.outcome !== 'correct' && (
+            <button
+              type="button"
+              onClick={onOpenMistakeTutor}
+              className="inline-flex items-center gap-1.5 text-xs font-medium text-blue-300 hover:text-blue-200 underline"
+            >
+              <Sparkles className="w-3.5 h-3.5" />
+              <span>Help me understand my mistake in AI Tutor</span>
+            </button>
+          )}
+          {studioMode && session?.currentExerciseSubmitted && (
+            <button
+              type="button"
+              disabled={busy}
+              onClick={onNextAdaptiveChallenge}
+              className="inline-flex items-center gap-1 text-xs font-medium text-slate-300 hover:text-white underline"
+            >
+              Try Another Challenge
+            </button>
+          )}
+        </div>
+
+        {exercise.workedSolution && (
+          <details className="pt-2 border-t border-white/10">
+            <summary className="cursor-pointer text-xs font-medium text-slate-300 hover:text-white">
+              View Reference Solution &amp; Explanation
+            </summary>
+            <div className="mt-2 space-y-2 text-xs text-slate-300">
+              <pre className="p-2.5 rounded bg-[#0B0E14] border border-white/10 font-mono whitespace-pre-wrap overflow-x-auto">
+                {exercise.workedSolution.referenceSolution}
+              </pre>
+              <p className="text-slate-400">
+                {exercise.workedSolution.explanation}
+              </p>
+            </div>
+          </details>
+        )}
+      </div>
+    ) : null;
+
+  // Dometrain Full-Height Studio Mode for Code Challenges:
+  // Pure edge-to-edge Code IDE + Bottom Test Cases / Test Results / Console / TODOs / Problems
+  if (studioMode && session && exercise && isCodeEditorVisible) {
+    const activeLang = isCodePracticeFormat(exercise.format)
+      ? exercise.codeLanguage ?? inferredEditorLanguage
+      : inferredEditorLanguage;
+    const activeValue = isCodePracticeFormat(exercise.format)
+      ? codeDraft
+      : textDraft;
+    const setActiveValue = isCodePracticeFormat(exercise.format)
+      ? setCodeDraft
+      : setTextDraft;
+    const cleanCriteria = exercise.instructions.filter(
+      (i) => !/^partial credit:/i.test(i.trim())
+    );
+    const resultBadge = viewedAttempt
+      ? {
+          label: `${Math.round(viewedAttempt.evaluation.scorePercent)}%`,
+          tone:
+            viewedAttempt.evaluation.outcome === 'correct'
+              ? ('pass' as const)
+              : viewedAttempt.evaluation.outcome === 'partially_correct'
+                ? ('partial' as const)
+                : ('fail' as const),
+        }
+      : null;
+
+    return (
+      <section
+        aria-label="Lesson Challenge"
+        data-testid="lesson-challenge-section"
+        className="h-full flex flex-col overflow-hidden bg-[#090C11]"
+      >
+        {error && (
+          <div
+            role="alert"
+            className="px-3.5 py-2 border-b border-red-500/30 bg-red-500/10 text-xs text-red-200 flex items-center justify-between gap-3 shrink-0"
+          >
+            <div className="flex items-center gap-2 min-w-0">
+              <AlertTriangle className="w-3.5 h-3.5 text-red-400 shrink-0" />
+              <span className="truncate">{error}</span>
+              {conflictError && (
+                <button
+                  type="button"
+                  onClick={onReloadSession}
+                  className="underline text-red-100 hover:text-white shrink-0"
+                >
+                  Reload
+                </button>
+              )}
+            </div>
+            <button
+              type="button"
+              onClick={onDismissError}
+              aria-label="Dismiss challenge error"
+              className="text-red-300 hover:text-white shrink-0"
+            >
+              <X className="w-3.5 h-3.5" />
+            </button>
+          </div>
+        )}
+
+        {exercise.revealedHints.length > 0 && (
+          <div className="px-3.5 py-2 border-b border-amber-500/20 bg-amber-500/[0.06] text-xs text-amber-100 space-y-1 max-h-24 overflow-y-auto shrink-0">
+            {exercise.revealedHints.map((h) => (
+              <div key={h.level}>
+                <span className="font-semibold text-amber-300">
+                  Hint {h.level}:{' '}
+                </span>
+                {h.guidance}
+              </div>
+            ))}
+          </div>
+        )}
+
+        <div className="flex-1 min-h-0">
+          <CodeIdeEditor
+            id="lesson-challenge-code-editor"
+            fullHeight
+            fileName={
+              activeLang === 'python'
+                ? 'solution.py'
+                : activeLang === 'typescript'
+                  ? 'solution.ts'
+                  : 'solution.js'
+            }
+            language={activeLang}
+            value={activeValue}
+            onChange={setActiveValue}
+            onRunShortcut={() => {
+              if (canSubmit) void handleSubmit();
+            }}
+            readOnly={!actions.canSubmit || busy}
+            terminalOutput={terminalOutput}
+            runningCode={quickRunning}
+            onRunCode={() => void handleQuickRunCode()}
+            onClearTerminal={() => setTerminalOutput(null)}
+            starterCode={exercise.starterCode}
+            onResetStarter={() => {
+              const starter = exercise.starterCode ?? '';
+              setActiveValue(starter);
+              setTerminalOutput(null);
+              if (draftKey) clearDraft(draftKey);
+            }}
+            onSubmitCode={() => {
+              if (actions.canSubmit) {
+                void handleSubmit();
+              } else if (session.currentExerciseSubmitted) {
+                onRetryChallenge();
+              }
+            }}
+            submittingCode={busyAction === 'submit' || busyAction === 'next'}
+            submitDisabled={actions.canSubmit ? !canSubmit || busy : busy}
+            submitLabel={actions.canSubmit ? 'Submit' : 'Retry'}
+            testCriteria={cleanCriteria}
+            resultTabContent={renderEvaluationFeedback()}
+            resultTabBadge={resultBadge}
+            resultVersion={session.attempts.length}
+            extraToolbarActions={
+              <>
+                {actions.canRequestHint && (
+                  <button
+                    type="button"
+                    disabled={busy}
+                    onClick={() => onRequestHint(false)}
+                    className="inline-flex items-center gap-1 px-2 py-1 rounded-md border border-white/10 bg-white/[0.03] hover:bg-white/[0.08] disabled:opacity-45 text-[11px] font-medium text-amber-300"
+                    title="Reveal next hint"
+                  >
+                    <Lightbulb className="w-3 h-3" />
+                    <span className="hidden sm:inline">
+                      Hint ({exercise.revealedHints.length + 1}/
+                      {exercise.totalHintsAvailable})
+                    </span>
+                  </button>
+                )}
+                {!isCodePracticeFormat(exercise.format) && (
+                  <button
+                    type="button"
+                    onClick={() => setPreferCodeEditor(false)}
+                    className="hidden sm:inline-flex items-center gap-1 px-2 py-1 rounded-md border border-white/10 bg-white/[0.03] hover:bg-white/[0.08] text-[11px] text-slate-300"
+                    title="Switch to plain text editor"
+                  >
+                    Plain Text
+                  </button>
+                )}
+              </>
+            }
+          />
+        </div>
+      </section>
+    );
+  }
+
+  return (
+    <section
+      aria-label="Lesson Challenge"
+      data-testid="lesson-challenge-section"
+      className={studioMode ? 'h-full overflow-y-auto p-6 space-y-5 bg-[#0A0E17]' : 'space-y-4'}
+    >
+      {/* Header Row */}
+      <div className="flex flex-wrap items-center justify-between gap-2">
+        <div className="flex items-center gap-2">
+          <h2 className="font-display text-base font-semibold text-white">
+            Lesson Challenge
+          </h2>
+          {challengeStatus === 'passed' && (
+            <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-emerald-500/15 border border-emerald-500/30 text-[11px] font-medium text-emerald-300">
+              <CheckCircle2 className="w-3 h-3" />
+              Verified
+            </span>
+          )}
+          {challengeStatus === 'in_progress' && (
+            <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-amber-500/15 border border-amber-500/30 text-[11px] font-medium text-amber-300">
+              Partial Credit
+            </span>
+          )}
+          {exercise && (
+            <span className="px-2 py-0.5 rounded-full bg-white/[0.05] border border-white/10 text-[11px] text-slate-300">
+              {formatPracticeFormatLabel(exercise.format)}
+            </span>
+          )}
+        </div>
+
+        {session && session.attempts.length > 0 && (
+          <button
+            type="button"
+            onClick={() => setHistoryOpen((v) => !v)}
+            className="inline-flex items-center gap-1.5 text-xs text-slate-400 hover:text-slate-200"
+          >
+            <History className="w-3.5 h-3.5" />
+            <span>
+              Attempts ({session.attempts.length})
+            </span>
+          </button>
+        )}
+      </div>
+
+      {/* Error Banner */}
+      {error && (
+        <div
+          role="alert"
+          className="p-3.5 rounded-lg border border-red-500/30 bg-red-500/10 text-xs text-red-200 flex items-start justify-between gap-3"
+        >
+          <div className="space-y-1.5">
+            <div className="flex items-center gap-1.5 font-medium">
+              <AlertTriangle className="w-3.5 h-3.5 text-red-400 shrink-0" />
+              <span>{error}</span>
+            </div>
+            {conflictError && (
+              <button
+                type="button"
+                onClick={onReloadSession}
+                className="inline-flex items-center gap-1 text-xs underline text-red-100 hover:text-white"
+              >
+                <RefreshCw className="w-3 h-3" />
+                Reload latest session state
+              </button>
+            )}
+          </div>
+          <button
+            type="button"
+            onClick={onDismissError}
+            aria-label="Dismiss challenge error"
+            className="text-red-300 hover:text-white"
+          >
+            <X className="w-3.5 h-3.5" />
+          </button>
+        </div>
+      )}
+
+      {/* Initial Loading State */}
+      {initialLoading && !session ? (
+        <div className="p-5 rounded-xl border border-white/10 bg-[#0D111A] flex items-center gap-2.5 text-xs text-slate-400">
+          <Loader2 className="w-4 h-4 animate-spin text-blue-400" />
+          <span>Loading lesson challenge...</span>
+        </div>
+      ) : !session || !exercise ? (
+        /* Pre-start Card showing lesson challenge preview + Start CTA */
+        <div className="p-5 rounded-xl border border-white/10 bg-[#0D111A] space-y-4">
+          <div className="space-y-1.5">
+            <h3 className="text-sm font-semibold text-white">
+              {lessonExercise?.title ?? `Apply ${lessonTitle}`}
+            </h3>
+            <p className="text-sm text-slate-300 leading-relaxed max-w-[68ch]">
+              {lessonExercise
+                ? renderInline(lessonExercise.prompt)
+                : `Complete an interactive challenge on the platform to test your understanding of "${lessonTitle}".`}
+            </p>
+          </div>
+
+          {lessonExercise && lessonExercise.acceptanceCriteria.length > 0 && (
+            <ul className="list-disc pl-5 text-xs text-slate-400 space-y-1">
+              {lessonExercise.acceptanceCriteria.map((ac, idx) => (
+                <li key={idx}>{renderInline(ac)}</li>
+              ))}
+            </ul>
+          )}
+
+          <div className="flex flex-wrap items-center gap-3 pt-1">
+            <button
+              type="button"
+              disabled={busy}
+              onClick={onStartLessonChallenge}
+              data-testid="start-lesson-challenge-btn"
+              className="inline-flex items-center gap-2 px-4 py-2 rounded-lg bg-blue-600 hover:bg-blue-500 disabled:opacity-50 text-xs font-medium text-white transition-colors"
+            >
+              {busyAction === 'start' ? (
+                <>
+                  <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                  <span>Starting Challenge...</span>
+                </>
+              ) : (
+                <>
+                  <Play className="w-3.5 h-3.5" />
+                  <span>Start Challenge</span>
+                </>
+              )}
+            </button>
+            <span className="text-[11px] text-slate-400">
+              Complete on-platform to verify understanding and build mastery evidence.
+            </span>
+          </div>
+        </div>
+      ) : (
+        /* Active Interactive Challenge */
+        <div className="p-5 rounded-xl border border-white/10 bg-[#0D111A] space-y-5">
+          {/* Prompt & Instructions */}
+          <div className="space-y-2.5">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <h3 className="text-sm font-semibold text-white">
+                {exercise.title}
+              </h3>
+              {session.currentAssistanceLevel !== 'independent' && (
+                <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-amber-500/15 border border-amber-500/30 text-[11px] text-amber-200">
+                  <Lightbulb className="w-3 h-3" />
+                  Assistance: {formatPracticeAssistanceLabel(session.currentAssistanceLevel)}
+                </span>
+              )}
+            </div>
+
+            <p className="text-sm text-slate-200 leading-relaxed max-w-[68ch]">
+              {renderInline(exercise.prompt)}
+            </p>
+
+            {exercise.instructions.length > 0 && (
+              <ul className="list-disc pl-5 text-xs text-slate-400 space-y-1">
+                {exercise.instructions.map((inst, idx) => (
+                  <li key={idx}>{renderInline(inst)}</li>
+                ))}
+              </ul>
+            )}
+          </div>
+
+          {/* Format-Specific Answer Editor */}
+          <div className="space-y-3">
+            {isObjectivePracticeFormat(exercise.format) && exercise.options ? (
+              <div
+                role={
+                  exercise.format === 'multiple_choice' ? 'radiogroup' : 'group'
+                }
+                aria-label="Challenge answer options"
+                className="space-y-2"
+              >
+                {exercise.options.map((opt) => {
+                  const selected = selectedOptionIds.includes(opt.id);
+                  return (
+                    <button
+                      key={opt.id}
+                      type="button"
+                      disabled={!actions.canSubmit || busy}
+                      onClick={() => handleToggleOption(opt.id)}
+                      className={`w-full text-left p-3 rounded-lg border text-xs transition-colors flex items-start gap-2.5 ${
+                        selected
+                          ? 'border-blue-500/60 bg-blue-500/15 text-white'
+                          : 'border-white/10 bg-[#111622] hover:border-white/25 text-slate-200'
+                      } disabled:opacity-60`}
+                    >
+                      <span
+                        className={`mt-0.5 w-4 h-4 shrink-0 flex items-center justify-center border text-[10px] font-mono ${
+                          exercise.format === 'multiple_choice'
+                            ? 'rounded-full'
+                            : 'rounded'
+                        } ${
+                          selected
+                            ? 'border-blue-400 bg-blue-500 text-white'
+                            : 'border-white/25 text-slate-400'
+                        }`}
+                      >
+                        {opt.id.toUpperCase()}
+                      </span>
+                      <span className="leading-relaxed">{opt.label}</span>
+                    </button>
+                  );
+                })}
+              </div>
+            ) : exercise.format === 'numerical' ? (
+              <div className="flex items-center gap-2 max-w-xs">
+                <label htmlFor="challenge-numeric-input" className="sr-only">
+                  Numerical answer
+                </label>
+                <input
+                  id="challenge-numeric-input"
+                  type="text"
+                  inputMode="decimal"
+                  value={numericDraft}
+                  disabled={!actions.canSubmit || busy}
+                  onChange={(e) => setNumericDraft(e.target.value)}
+                  placeholder="Enter numerical value..."
+                  className="flex-1 rounded-lg bg-[#111622] border border-white/12 px-3 py-2 text-sm font-mono text-slate-100 placeholder:text-slate-500 focus:border-blue-500 focus:outline-none disabled:opacity-60"
+                />
+                {exercise.numericUnit && (
+                  <span className="text-xs font-mono text-slate-400">
+                    {exercise.numericUnit}
+                  </span>
+                )}
+              </div>
+            ) : isCodePracticeFormat(exercise.format) ? (
+              <div className="space-y-2">
+                <div className="flex items-center justify-between text-xs text-slate-400">
+                  <span className="inline-flex items-center gap-1.5">
+                    <Code2 className="w-3.5 h-3.5 text-blue-400" />
+                    Code Workbench ({exercise.codeLanguage ?? 'javascript'})
+                  </span>
+                  <span className="text-[11px] text-slate-500">
+                    Draft auto-saved
+                  </span>
+                </div>
+                <CodeIdeEditor
+                  id="lesson-challenge-code-editor"
+                  fileName={
+                    exercise.codeLanguage === 'python'
+                      ? 'solution.py'
+                      : exercise.codeLanguage === 'typescript'
+                        ? 'solution.ts'
+                        : 'solution.js'
+                  }
+                  language={exercise.codeLanguage ?? 'javascript'}
+                  value={codeDraft}
+                  onChange={setCodeDraft}
+                  onRunShortcut={() => {
+                    if (canSubmit) void handleSubmit();
+                  }}
+                  readOnly={!actions.canSubmit || busy}
+                  terminalOutput={terminalOutput}
+                  runningCode={quickRunning}
+                  onRunCode={() => void handleQuickRunCode()}
+                  onClearTerminal={() => setTerminalOutput(null)}
+                  starterCode={exercise.starterCode}
+                  onResetStarter={() => {
+                    const starter = exercise.starterCode ?? '';
+                    setCodeDraft(starter);
+                    setTerminalOutput(null);
+                    if (draftKey) clearDraft(draftKey);
+                  }}
+                  editorHeightClass="h-[260px]"
+                />
+              </div>
+            ) : (
+              <div className="space-y-2">
+                <div className="flex items-center justify-between gap-2 text-xs text-slate-400">
+                  <div className="flex items-center gap-2">
+                    <label htmlFor="lesson-challenge-text-input">
+                      {useCodeEditorForText
+                        ? `Code Workbench (${inferredEditorLanguage})`
+                        : 'Your Answer'}
+                    </label>
+                    <button
+                      type="button"
+                      onClick={() =>
+                        setPreferCodeEditor(!useCodeEditorForText)
+                      }
+                      className="inline-flex items-center gap-1 px-2 py-0.5 rounded border border-white/12 bg-white/[0.04] hover:bg-white/[0.08] text-[11px] text-slate-300"
+                    >
+                      <Code2 className="w-3 h-3 text-blue-400" />
+                      <span>
+                        {useCodeEditorForText ? 'Plain Text' : 'Code IDE'}
+                      </span>
+                    </button>
+                  </div>
+                  <span className="text-[11px] text-slate-500">
+                    Draft auto-saved
+                  </span>
+                </div>
+                {useCodeEditorForText ? (
+                  <CodeIdeEditor
+                    id="lesson-challenge-text-input"
+                    fileName={
+                      inferredEditorLanguage === 'python'
+                        ? 'solution.py'
+                        : inferredEditorLanguage === 'typescript'
+                          ? 'solution.ts'
+                          : 'solution.js'
+                    }
+                    language={inferredEditorLanguage}
+                    value={textDraft}
+                    onChange={setTextDraft}
+                    onRunShortcut={() => {
+                      if (canSubmit) void handleSubmit();
+                    }}
+                    readOnly={!actions.canSubmit || busy}
+                    terminalOutput={terminalOutput}
+                    runningCode={quickRunning}
+                    onRunCode={() => void handleQuickRunCode()}
+                    onClearTerminal={() => setTerminalOutput(null)}
+                    starterCode={exercise.starterCode}
+                    onResetStarter={() => {
+                      const starter = exercise.starterCode ?? '';
+                      setTextDraft(starter);
+                      setTerminalOutput(null);
+                      if (draftKey) clearDraft(draftKey);
+                    }}
+                    editorHeightClass="h-[260px]"
+                  />
+                ) : (
+                  <textarea
+                    id="lesson-challenge-text-input"
+                    rows={
+                      exercise.format === 'configuration_analysis' ||
+                      exercise.format === 'extended_written' ||
+                      exercise.format === 'architecture_decision'
+                        ? 7
+                        : 5
+                    }
+                    value={textDraft}
+                    disabled={!actions.canSubmit || busy}
+                    onChange={(e) => setTextDraft(e.target.value)}
+                    placeholder={
+                      exercise.format === 'configuration_analysis'
+                        ? 'Write the commands, YAML/config, or analysis here...'
+                        : 'Write your solution, reasoning, and verification steps...'
+                    }
+                    className={`w-full rounded-lg bg-[#111622] border border-white/12 px-3.5 py-2.5 text-sm text-slate-100 placeholder:text-slate-500 focus:border-blue-500 focus:outline-none disabled:opacity-60 ${
+                      exercise.format === 'configuration_analysis'
+                        ? 'font-mono text-xs'
+                        : ''
+                    }`}
+                  />
+                )}
+              </div>
+            )}
+          </div>
+
+          {/* Progressive Hints */}
+          {exercise.revealedHints.length > 0 && (
+            <div className="space-y-2">
+              {exercise.revealedHints.map((h) => (
+                <div
+                  key={h.level}
+                  className="p-3 rounded-lg border border-amber-500/25 bg-amber-500/[0.06] text-xs text-amber-100"
+                >
+                  <span className="font-medium text-amber-300">
+                    Hint {h.level}:{' '}
+                  </span>
+                  {h.guidance}
+                </div>
+              ))}
+            </div>
+          )}
+
+          {/* Action Bar */}
+          <div className="flex flex-wrap items-center justify-between gap-3 pt-1">
+            <div className="flex flex-wrap items-center gap-2">
+              {actions.canSubmit && (
+                <button
+                  type="button"
+                  disabled={!canSubmit || busy}
+                  onClick={() => void handleSubmit()}
+                  data-testid="submit-lesson-challenge-btn"
+                  className="inline-flex items-center gap-2 px-4 py-2 rounded-lg bg-blue-600 hover:bg-blue-500 disabled:opacity-45 text-xs font-medium text-white transition-colors"
+                >
+                  {busyAction === 'submit' ? (
+                    <>
+                      <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                      <span>Evaluating...</span>
+                    </>
+                  ) : (
+                    <>
+                      <Send className="w-3.5 h-3.5" />
+                      <span>Check Answer</span>
+                    </>
+                  )}
+                </button>
+              )}
+
+              {actions.canRequestHint && (
+                <button
+                  type="button"
+                  disabled={busy}
+                  onClick={() => onRequestHint(false)}
+                  className="inline-flex items-center gap-1.5 px-3 py-2 rounded-lg border border-white/12 bg-white/[0.03] hover:bg-white/[0.07] disabled:opacity-45 text-xs font-medium text-slate-200"
+                >
+                  {busyAction === 'hint' ? (
+                    <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                  ) : (
+                    <Lightbulb className="w-3.5 h-3.5 text-amber-400" />
+                  )}
+                  <span>
+                    Hint ({exercise.revealedHints.length + 1}/
+                    {exercise.totalHintsAvailable})
+                  </span>
+                </button>
+              )}
+
+              {session.currentExerciseSubmitted && (
+                <>
+                  <button
+                    type="button"
+                    disabled={busy}
+                    onClick={onRetryChallenge}
+                    data-testid="retry-lesson-challenge-btn"
+                    className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-lg bg-blue-600 hover:bg-blue-500 disabled:opacity-45 text-xs font-medium text-white"
+                  >
+                    {busyAction === 'next' ? (
+                      <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                    ) : (
+                      <RefreshCw className="w-3.5 h-3.5" />
+                    )}
+                    <span>Retry Challenge</span>
+                  </button>
+
+                  <button
+                    type="button"
+                    disabled={busy}
+                    onClick={onNextAdaptiveChallenge}
+                    className="inline-flex items-center gap-1.5 px-3 py-2 rounded-lg border border-white/12 bg-white/[0.03] hover:bg-white/[0.07] disabled:opacity-45 text-xs font-medium text-slate-200"
+                  >
+                    <Sparkles className="w-3.5 h-3.5 text-blue-400" />
+                    <span>Try Another Challenge</span>
+                  </button>
+                </>
+              )}
+            </div>
+          </div>
+
+          {/* Evaluation Feedback */}
+          {viewedAttempt && (
+            <div
+              data-testid="lesson-challenge-feedback"
+              className={`p-4 rounded-xl border space-y-3 text-xs ${
+                viewedAttempt.evaluation.outcome === 'correct'
+                  ? 'border-emerald-500/35 bg-emerald-500/[0.07]'
+                  : viewedAttempt.evaluation.outcome === 'partially_correct'
+                    ? 'border-amber-500/35 bg-amber-500/[0.07]'
+                    : viewedAttempt.evaluation.outcome === 'ambiguous'
+                      ? 'border-blue-500/35 bg-blue-500/[0.07]'
+                      : 'border-red-500/35 bg-red-500/[0.07]'
+              }`}
+            >
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div className="flex items-center gap-2 font-semibold text-sm">
+                  {viewedAttempt.evaluation.outcome === 'correct' ? (
+                    <CheckCircle2 className="w-4 h-4 text-emerald-400" />
+                  ) : viewedAttempt.evaluation.outcome === 'partially_correct' ? (
+                    <AlertTriangle className="w-4 h-4 text-amber-400" />
+                  ) : viewedAttempt.evaluation.outcome === 'ambiguous' ? (
+                    <HelpCircle className="w-4 h-4 text-blue-400" />
+                  ) : (
+                    <XCircle className="w-4 h-4 text-red-400" />
+                  )}
+                  <span className="text-white">
+                    {formatPracticeOutcomeLabel(viewedAttempt.evaluation.outcome)} (
+                    {Math.round(viewedAttempt.evaluation.scorePercent)}%)
+                  </span>
+                </div>
+
+                <div className="flex flex-wrap items-center gap-1.5 text-[11px]">
+                  <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded bg-black/30 text-slate-300">
+                    {viewedAttempt.evaluation.verificationMethod ===
+                    'sandbox_execution' ? (
+                      <Terminal className="w-3 h-3 text-emerald-400" />
+                    ) : (
+                      <ShieldCheck className="w-3 h-3 text-blue-400" />
+                    )}
+                    {formatVerificationMethodLabel(
+                      viewedAttempt.evaluation.verificationMethod
+                    )}
+                  </span>
+                  <span className="px-2 py-0.5 rounded bg-black/30 text-slate-300">
+                    {formatPracticeAssistanceLabel(
+                      viewedAttempt.assistanceLevel
+                    )}
+                  </span>
+                </div>
+              </div>
+
+              <p className="text-slate-200 leading-relaxed">
+                {viewedAttempt.evaluation.feedbackSummary}
+              </p>
+
+              {viewedAttempt.evaluation.reasoningGaps.length > 0 && (
+                <div className="space-y-1">
+                  <div className="text-[11px] font-medium text-amber-200">
+                    What to improve:
+                  </div>
+                  <ul className="list-disc pl-4 space-y-0.5 text-slate-300">
+                    {viewedAttempt.evaluation.reasoningGaps.map((gap, idx) => (
+                      <li key={idx}>{gap}</li>
+                    ))}
+                  </ul>
+                </div>
+              )}
+
+              {viewedAttempt.evaluation.suggestedNextSteps.length > 0 && (
+                <div className="space-y-1">
+                  <div className="text-[11px] font-medium text-blue-200">
+                    Helpful tips:
+                  </div>
+                  <ul className="list-disc pl-4 space-y-0.5 text-slate-300">
+                    {viewedAttempt.evaluation.suggestedNextSteps.map(
+                      (tip, idx) => (
+                        <li key={idx}>{tip}</li>
+                      )
+                    )}
+                  </ul>
+                </div>
+              )}
+
+              {viewedAttempt.evaluation.verificationMethod ===
+                'ai_advisory_unexecuted' && (
+                <div className="text-[11px] text-amber-200 bg-amber-500/10 border border-amber-500/25 rounded-md px-2.5 py-1.5">
+                  Static AI review only — code was not executed in a runtime sandbox.
+                </div>
+              )}
+
+              {viewedAttempt.evaluation.outcome === 'ambiguous' && (
+                <div className="text-[11px] text-blue-200 bg-blue-500/10 border border-blue-500/25 rounded-md px-2.5 py-1.5">
+                  This response was flagged as uncertain and routed for human review before mastery credit is applied.
+                </div>
+              )}
+
+              {viewedAttempt.evaluation.sandboxSummary && (
+                <div className="p-2.5 rounded-lg bg-[#0B0E14] border border-white/10 text-[11px] font-mono text-slate-300 space-y-1">
+                  <div>
+                    Sandbox ({viewedAttempt.evaluation.sandboxSummary.language}):{' '}
+                    {viewedAttempt.evaluation.sandboxSummary.passedTests}/
+                    {viewedAttempt.evaluation.sandboxSummary.totalTests} tests passed (
+                    {viewedAttempt.evaluation.sandboxSummary.durationMs}ms)
+                  </div>
+                  {viewedAttempt.evaluation.sandboxSummary.stdout && (
+                    <pre className="overflow-x-auto whitespace-pre-wrap text-slate-400">
+                      {viewedAttempt.evaluation.sandboxSummary.stdout}
+                    </pre>
+                  )}
+                  {viewedAttempt.evaluation.sandboxSummary.stderr && (
+                    <pre className="overflow-x-auto whitespace-pre-wrap text-red-300">
+                      {viewedAttempt.evaluation.sandboxSummary.stderr}
+                    </pre>
+                  )}
+                </div>
+              )}
+
+              {viewedAttempt.evaluation.outcome !== 'correct' && (
+                <button
+                  type="button"
+                  onClick={onOpenMistakeTutor}
+                  className="inline-flex items-center gap-1.5 text-xs font-medium text-blue-300 hover:text-blue-200 underline"
+                >
+                  <Sparkles className="w-3.5 h-3.5" />
+                  <span>Help me understand my mistake in AI Tutor</span>
+                </button>
+              )}
+
+              {exercise.workedSolution && (
+                <details className="pt-2 border-t border-white/10">
+                  <summary className="cursor-pointer text-xs font-medium text-slate-300 hover:text-white">
+                    View Reference Solution &amp; Explanation
+                  </summary>
+                  <div className="mt-2 space-y-2 text-xs text-slate-300">
+                    <pre className="p-2.5 rounded-lg bg-[#0B0E14] border border-white/10 font-mono whitespace-pre-wrap overflow-x-auto">
+                      {exercise.workedSolution.referenceSolution}
+                    </pre>
+                    <p className="text-slate-400">
+                      {exercise.workedSolution.explanation}
+                    </p>
+                  </div>
+                </details>
+              )}
+            </div>
+          )}
+
+          {/* Previous Attempt History */}
+          {historyOpen && session.attempts.length > 0 && (
+            <div className="pt-3 border-t border-white/10 space-y-2">
+              <div className="text-xs font-medium text-slate-400">
+                Attempt History
+              </div>
+              <div className="space-y-1.5">
+                {[...session.attempts].reverse().map((att, idx) => (
+                  <button
+                    key={att.id}
+                    type="button"
+                    onClick={() => setSelectedHistoryId(att.id)}
+                    className={`w-full text-left px-3 py-2 rounded-lg border text-xs flex items-center justify-between gap-2 transition-colors ${
+                      viewedAttempt?.id === att.id
+                        ? 'border-blue-500/40 bg-blue-500/10 text-white'
+                        : 'border-white/8 bg-[#111622] hover:bg-white/[0.04] text-slate-300'
+                    }`}
+                  >
+                    <span className="truncate">
+                      Attempt #{session.attempts.length - idx} ·{' '}
+                      {formatPracticeOutcomeLabel(att.evaluation.outcome)} (
+                      {Math.round(att.evaluation.scorePercent)}%)
+                    </span>
+                    <span className="text-[11px] text-slate-400 shrink-0">
+                      {formatPracticeAssistanceLabel(att.assistanceLevel)}
+                    </span>
+                  </button>
+                ))}
+              </div>
+            </div>
+          )}
+        </div>
+      )}
+    </section>
+  );
+}

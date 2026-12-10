@@ -104,7 +104,10 @@ import {
   type HumanReviewActionResult,
   type LearningRepository,
 } from './repository';
-import { createSeedState, type DatabaseState } from './seedData';
+import {
+  createInitialWorkspaceState,
+  type DatabaseState,
+} from './seedData';
 
 export interface FirestoreDocSnapLike {
   exists: boolean;
@@ -268,7 +271,7 @@ export class FirestoreLearningRepository implements LearningRepository {
     const ref = this.workspaceDocRef();
     const snap = await ref.get();
     if (!snap.exists) {
-      const seed = createSeedState({
+      const seed = createInitialWorkspaceState({
         id: this.userId,
         email: this.email,
         displayName: this.displayName,
@@ -296,7 +299,7 @@ export class FirestoreLearningRepository implements LearningRepository {
       const snap = await tx.get(ref);
       const db: DatabaseState = snap.exists
         ? (snap.data() as DatabaseState)
-        : createSeedState({
+        : createInitialWorkspaceState({
             id: this.userId,
             email: this.email,
             displayName: this.displayName,
@@ -2128,7 +2131,7 @@ export class FirestoreLearningRepository implements LearningRepository {
 
       const learnerDb: DatabaseState = wsSnap.exists
         ? (wsSnap.data() as DatabaseState)
-        : createSeedState({
+        : createInitialWorkspaceState({
             id: learnerUserId,
             email: input.learnerEmail ?? this.email,
             displayName: input.learnerDisplayName ?? this.displayName,
@@ -2746,7 +2749,7 @@ export class FirestoreLearningRepository implements LearningRepository {
   }
 
   async resetToSeed(): Promise<WorkspaceSnapshot> {
-    const seed = createSeedState({
+    const seed = createInitialWorkspaceState({
       id: this.userId,
       email: this.email,
       displayName: this.displayName,

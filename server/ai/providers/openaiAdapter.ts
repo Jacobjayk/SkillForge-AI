@@ -166,6 +166,7 @@ export class OpenAIProviderAdapter implements AIProviderAdapter {
     const body: Record<string, unknown> = {
       model: targetModel,
       messages,
+      stream: false,
     };
 
     if (request.jsonMode && caps.structuredOutputs) {
@@ -208,7 +209,7 @@ export class OpenAIProviderAdapter implements AIProviderAdapter {
         });
       }
 
-      const res = await this.fetchImpl(`${this.baseUrl}/chat/completions`, {
+      let res = await this.fetchImpl(`${this.baseUrl}/chat/completions`, {
         method: 'POST',
         headers,
         body: JSON.stringify(body),
@@ -226,6 +227,37 @@ export class OpenAIProviderAdapter implements AIProviderAdapter {
         });
       }
 
+      // Groq & some OpenAI-compatible gateways reject strict `response_format: { type: 'json_object' }`
+      // with HTTP 400 ("Failed to generate JSON" / `json_validate_failed`) when reasoning models emit
+      // `<think>` blocks or prose around JSON. Retry once without `response_format` so our prompt
+      // schema + `safeJsonParse` balanced JSON extractor can parse it cleanly.
+      if (res.status === 400 && body.response_format) {
+        const firstErrText = await res.text().catch(() => '');
+        if (
+          /failed to generate json|json_validate_failed|response_format/i.test(
+            firstErrText
+          )
+        ) {
+          const retryBody = { ...body };
+          delete retryBody.response_format;
+          res = await this.fetchImpl(`${this.baseUrl}/chat/completions`, {
+            method: 'POST',
+            headers,
+            body: JSON.stringify(retryBody),
+            redirect: 'manual',
+            signal: controller.signal,
+          });
+        } else {
+          throw normalizeHttpProviderError({
+            provider: this.provider,
+            status: res.status,
+            bodyText: firstErrText,
+            model: targetModel,
+            apiKey: this.apiKey,
+          });
+        }
+      }
+
       if (!res.ok) {
         const errText = await res.text().catch(() => '');
         throw normalizeHttpProviderError({
@@ -237,7 +269,171 @@ export class OpenAIProviderAdapter implements AIProviderAdapter {
         });
       }
 
-      const data = (await res.json()) as {
+      const rawText = await res.text();
+      const contentType = (res.headers.get('content-type') || '').toLowerCase();
+      const trimmedRaw = rawText.trim();
+
+      // Some OpenAI-compatible routers/combos (e.g. Omniroute) reply with SSE
+      // (`data: {...}\n\ndata: [DONE]`) even when `stream: false` is sent.
+      if (
+        contentType.includes('text/event-stream') ||
+        trimmedRaw.startsWith('data:')
+      ) {
+        let assembledText = '';
+        let resolvedModel = targetModel;
+        let usage: AIResponse['usage'] | undefined;
+        let sawDone = false;
+        let sawFinishReason = false;
+        let parsedFrameCount = 0;
+        let malformedFrameCount = 0;
+        const toolCallMap = new Map<
+          number,
+          { name: string; argsText: string }
+        >();
+
+        for (const line of rawText.split(/\r?\n/)) {
+          const trimmed = line.trim();
+          if (!trimmed || trimmed.startsWith(':')) continue;
+          if (!trimmed.startsWith('data:')) continue;
+          const payload = trimmed.slice(5).trim();
+          if (!payload) continue;
+          if (payload === '[DONE]') {
+            sawDone = true;
+            break;
+          }
+          let chunk: {
+            error?: { message?: string; type?: string; code?: string };
+            model?: string;
+            choices?: Array<{
+              finish_reason?: string | null;
+              delta?: {
+                content?: string | null;
+                tool_calls?: Array<{
+                  index?: number;
+                  function?: { name?: string; arguments?: string };
+                }>;
+              };
+              message?: { content?: string | null };
+            }>;
+            usage?: {
+              prompt_tokens?: number;
+              completion_tokens?: number;
+              total_tokens?: number;
+              cost?: number;
+            };
+          };
+          try {
+            chunk = JSON.parse(payload);
+          } catch {
+            malformedFrameCount++;
+            continue;
+          }
+
+          if (chunk.error) {
+            throw new AIProviderError({
+              provider: this.provider,
+              statusCode: 502,
+              code: 'UPSTREAM_ERROR',
+              retryable: true,
+              message: redactSecretText(
+                `${this.provider} stream error: ${chunk.error.message || chunk.error.code || 'Upstream provider error'}`,
+                [this.apiKey]
+              ),
+              secretsToRedact: [this.apiKey],
+            });
+          }
+
+          parsedFrameCount++;
+          if (chunk.model) resolvedModel = chunk.model;
+          const choice = chunk.choices?.[0];
+          if (choice?.finish_reason) {
+            sawFinishReason = true;
+          }
+          if (typeof choice?.delta?.content === 'string') {
+            assembledText += choice.delta.content;
+          } else if (typeof choice?.message?.content === 'string') {
+            assembledText += choice.message.content;
+          }
+          if (Array.isArray(choice?.delta?.tool_calls)) {
+            for (const tc of choice.delta.tool_calls) {
+              const idx = tc.index ?? 0;
+              const entry = toolCallMap.get(idx) ?? { name: '', argsText: '' };
+              if (tc.function?.name) entry.name += tc.function.name;
+              if (tc.function?.arguments) entry.argsText += tc.function.arguments;
+              toolCallMap.set(idx, entry);
+            }
+          }
+          if (chunk.usage) {
+            usage = {
+              promptTokens: chunk.usage.prompt_tokens,
+              completionTokens: chunk.usage.completion_tokens,
+              totalTokens: chunk.usage.total_tokens,
+              ...(typeof chunk.usage.cost === 'number' &&
+              Number.isFinite(chunk.usage.cost)
+                ? { providerReportedCostUsd: chunk.usage.cost }
+                : {}),
+            };
+          }
+        }
+
+        if (parsedFrameCount === 0) {
+          throw new AIProviderError({
+            provider: this.provider,
+            statusCode: 502,
+            code: malformedFrameCount > 0 ? 'INVALID_JSON' : 'EMPTY_RESPONSE',
+            retryable: true,
+            message:
+              malformedFrameCount > 0
+                ? `${this.provider} returned malformed SSE frames that could not be parsed as JSON.`
+                : `${this.provider} returned an empty SSE stream.`,
+          });
+        }
+
+        if (!sawDone && !sawFinishReason) {
+          throw new AIProviderError({
+            provider: this.provider,
+            statusCode: 502,
+            code: 'UPSTREAM_ERROR',
+            retryable: true,
+            message: `${this.provider} SSE stream terminated early without [DONE] or finish_reason (partial response rejected).`,
+          });
+        }
+
+        const toolCalls: AIToolCall[] = Array.from(toolCallMap.values())
+          .filter((tc) => tc.name)
+          .map((tc) => {
+            let parsedArgs: Record<string, unknown> = {};
+            try {
+              parsedArgs = JSON.parse(tc.argsText || '{}') as Record<
+                string,
+                unknown
+              >;
+            } catch {
+              parsedArgs = {};
+            }
+            return { name: tc.name, args: parsedArgs };
+          });
+
+        if (!assembledText.trim() && toolCalls.length === 0) {
+          throw new AIProviderError({
+            provider: this.provider,
+            statusCode: 502,
+            code: 'EMPTY_RESPONSE',
+            retryable: true,
+            message: `${this.provider} SSE stream completed with empty content.`,
+          });
+        }
+
+        return {
+          text: assembledText,
+          provider: this.provider,
+          model: resolvedModel,
+          ...(toolCalls.length > 0 ? { toolCalls } : {}),
+          ...(usage ? { usage } : {}),
+        };
+      }
+
+      const data = JSON.parse(rawText) as {
         model?: string;
         choices?: Array<{
           message?: {
@@ -318,16 +514,52 @@ export class OpenAIProviderAdapter implements AIProviderAdapter {
         model: this.model,
         prompt: 'Return the exact JSON object {"status":"ok"} and nothing else.',
         jsonMode: true,
-        maxTokens: 32,
+        maxTokens: 256,
         timeoutMs: 20_000,
       });
+      const stripped = res.text
+        .trim()
+        .replace(/^```json\s*/i, '')
+        .replace(/^```\s*/i, '')
+        .replace(/```$/i, '')
+        .trim();
+      let jsonVerified = false;
+      try {
+        const parsed = JSON.parse(stripped) as { status?: unknown };
+        jsonVerified =
+          typeof parsed === 'object' &&
+          parsed !== null &&
+          String(parsed.status ?? '').toLowerCase() === 'ok';
+      } catch {
+        jsonVerified = false;
+      }
+
+      if (!jsonVerified) {
+        return {
+          ok: false,
+          provider: this.provider,
+          model: res.model || this.model,
+          latencyMs: Date.now() - t0,
+          capabilities: this.getCapabilities(),
+          message: `Endpoint responded, but did not return valid {"status":"ok"} JSON (received: "${stripped.slice(0, 80)}"). Structured outputs may be unreliable on this model.`,
+          errorCode: 'INVALID_JSON',
+        };
+      }
+
+      const isInsecurePublicHttp =
+        this.baseUrl.startsWith('http://') &&
+        !/^http:\/\/(localhost|127\.0\.0\.1|\[::1\])(?::|\/|$)/i.test(this.baseUrl);
+      const securityNote = isInsecurePublicHttp
+        ? ' Warning: endpoint uses unencrypted HTTP on a non-loopback address — use HTTPS before sending real keys or sensitive data.'
+        : '';
+
       return {
-        ok: Boolean(res.text.trim()),
+        ok: true,
         provider: this.provider,
         model: res.model || this.model,
         latencyMs: Date.now() - t0,
         capabilities: this.getCapabilities(),
-        message: `Connected to ${this.provider} (${res.model || this.model}).`,
+        message: `Connected to ${this.provider} (${res.model || this.model}) and verified structured JSON output.${securityNote}`,
       };
     } catch (err) {
       const e = err instanceof AIProviderError ? err : null;

@@ -60,6 +60,89 @@ export interface DatabaseState {
   aiUsageQuota?: AIUsageQuotaConfig;
 }
 
+export function isAutomatedTestRuntime(
+  env: NodeJS.ProcessEnv = process.env
+): boolean {
+  if (env.SKILLFORGE_SEED_DEMO === 'true') return true;
+  if (env.SKILLFORGE_EMPTY_START === 'true') return false;
+  if (env.NODE_ENV === 'test') return true;
+  if (
+    process.argv.some((a) => a === '--test' || a.endsWith('.test.ts')) ||
+    process.execArgv.some((a) => a === '--test')
+  ) {
+    return true;
+  }
+  return false;
+}
+
+/**
+ * Clean, empty workspace for new learners starting from scratch (no pre-loaded C# demo course).
+ */
+export function createEmptyState(overrideUser?: Partial<User>): DatabaseState {
+  const now = new Date().toISOString();
+  const userId = overrideUser?.id || 'user-primary';
+
+  return {
+    user: {
+      id: userId,
+      email: overrideUser?.email || 'learner@skillforge.local',
+      displayName: overrideUser?.displayName || 'Learner',
+      createdAt: now,
+      updatedAt: now,
+    },
+    profile: {
+      id: `profile-${userId}`,
+      userId,
+      experienceLevel: 'intermediate',
+      primaryRole: 'Learner',
+      weeklyHoursAvailable: 6,
+      preferredApproach: 'hands_on_first',
+      currentStreakDays: 0,
+      lastActiveDate: now.slice(0, 10),
+      createdAt: now,
+      updatedAt: now,
+    },
+    goals: [],
+    learningPaths: [],
+    competencies: [],
+    competencyEvidence: [],
+    assessments: [],
+    assessmentResults: [],
+    progressRecords: [],
+    knowledgeGaps: [],
+    bookmarks: [],
+    conversations: [],
+    reviewSchedules: [],
+    reviewAttempts: [],
+    labSubmissions: [],
+    referenceChunks: [],
+    knowledgeNodes: [],
+    misconceptions: [],
+    teachingInteractions: [],
+    tutoringSessions: [],
+    practiceSessions: [],
+    assessmentBlueprints: [],
+    adaptiveAssessmentSessions: [],
+    humanReviews: [],
+    humanReviewAuditEvents: [],
+    retentionRevisionSessions: [],
+    aiUsageRecords: [],
+  };
+}
+
+/**
+ * Returns the initial workspace state: empty for real learners starting from scratch,
+ * or the seeded fixture when running automated test suites.
+ */
+export function createInitialWorkspaceState(
+  overrideUser?: Partial<User>,
+  env: NodeJS.ProcessEnv = process.env
+): DatabaseState {
+  return isAutomatedTestRuntime(env)
+    ? createSeedState(overrideUser)
+    : createEmptyState(overrideUser);
+}
+
 export function createSeedState(overrideUser?: Partial<User>): DatabaseState {
   const now = '2026-11-16T10:30:00.000Z';
   const userId = overrideUser?.id || 'user-primary';

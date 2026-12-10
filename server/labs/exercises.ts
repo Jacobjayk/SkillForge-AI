@@ -141,6 +141,8 @@ export function detectAvailableRuntimes(): Record<LabLanguage, boolean> {
 
 export interface LabExerciseInternal extends LabExercise {
   harnessCode: string;
+  /** Server-only reference solution used for automated harness verification; never sent to clients. */
+  referenceFiles?: import('../../shared/types').LabFile[];
 }
 
 export const BUILTIN_LAB_EXERCISES: LabExerciseInternal[] = [
@@ -159,6 +161,28 @@ export const BUILTIN_LAB_EXERCISES: LabExerciseInternal[] = [
       'Return `{ allowed: boolean, remaining: number }` for every call.',
     ],
     starterFiles: [
+      {
+        name: 'rateLimiter.js',
+        language: 'javascript',
+        content: `function createTokenBucket(capacity, refillPerSec) {
+  // TODO: Track current token count (starting at capacity) and lastRefillMs
+
+  return {
+    allow(nowMs) {
+      // TODO:
+      // 1. Compute non-negative elapsed seconds since lastRefillMs
+      // 2. Refill tokens proportionally and clamp to capacity
+      // 3. If tokens < 1, return { allowed: false, remaining }
+      // 4. Otherwise consume 1 token and return { allowed: true, remaining }
+      throw new Error('Not implemented');
+    },
+  };
+}
+
+module.exports = { createTokenBucket };`,
+      },
+    ],
+    referenceFiles: [
       {
         name: 'rateLimiter.js',
         language: 'javascript',
@@ -253,6 +277,54 @@ const tests = [
       'After `resetTimeoutMs`, transition to `half_open`, permit a trial call, and close on success or reopen on failure.',
     ],
     starterFiles: [
+      {
+        name: 'circuitBreaker.ts',
+        language: 'typescript',
+        content: `export type BreakerState = 'closed' | 'open' | 'half_open';
+
+export class CircuitOpenError extends Error {
+  constructor() {
+    super('Circuit breaker is open');
+    this.name = 'CircuitOpenError';
+  }
+}
+
+export class CircuitBreaker {
+  private state: BreakerState = 'closed';
+  private failures = 0;
+  private openedAtMs = 0;
+  private readonly failureThreshold: number;
+  private readonly resetTimeoutMs: number;
+  private readonly nowFn: () => number;
+
+  constructor(
+    failureThreshold: number,
+    resetTimeoutMs: number,
+    nowFn: () => number
+  ) {
+    this.failureThreshold = failureThreshold;
+    this.resetTimeoutMs = resetTimeoutMs;
+    this.nowFn = nowFn;
+  }
+
+  getState(): BreakerState {
+    // TODO: Return 'half_open' if currently 'open' and resetTimeoutMs has elapsed
+    return this.state;
+  }
+
+  execute<T>(fn: () => T): T {
+    // TODO:
+    // 1. If open, throw new CircuitOpenError() without invoking fn
+    // 2. Run fn(); on success reset failures and close circuit
+    // 3. On error, increment failures and open circuit if half_open or threshold reached
+    void fn;
+    throw new Error('Not implemented');
+  }
+}
+`,
+      },
+    ],
+    referenceFiles: [
       {
         name: 'circuitBreaker.ts',
         language: 'typescript',
@@ -406,6 +478,30 @@ class LRUCache:
         self._store: OrderedDict[str, int] = OrderedDict()
 
     def get(self, key: str) -> int:
+        # TODO: Return -1 if missing; otherwise mark key as most-recently-used and return value
+        raise NotImplementedError
+
+    def put(self, key: str, value: int) -> None:
+        # TODO: Update existing key's value & recency, or insert and evict LRU entry if at capacity
+        raise NotImplementedError
+`,
+      },
+    ],
+    referenceFiles: [
+      {
+        name: 'lru_cache.py',
+        language: 'python',
+        content: `from collections import OrderedDict
+
+
+class LRUCache:
+    def __init__(self, capacity: int) -> None:
+        if capacity <= 0:
+            raise ValueError("capacity must be positive")
+        self.capacity = capacity
+        self._store: OrderedDict[str, int] = OrderedDict()
+
+    def get(self, key: str) -> int:
         if key not in self._store:
             return -1
         self._store.move_to_end(key)
@@ -494,9 +590,9 @@ TESTS = [
 
     protected override async Task ExecuteAsync(CancellationToken ct)
     {
-        await using var scope = _scopeFactory.CreateAsyncScope();
-        var repo = scope.ServiceProvider.GetRequiredService<IScopedOrderRepo>();
-        await repo.DispatchPendingAsync(ct);
+        // TODO: Create an explicit AsyncServiceScope, resolve IScopedOrderRepo,
+        // and call DispatchPendingAsync(ct) safely without captive dependencies.
+        throw new NotImplementedException();
     }
 }`,
       },
@@ -534,31 +630,14 @@ import (
 func RunPool(ctx context.Context, workerCount int, jobs <-chan int, fn func(int) int) <-chan int {
   results := make(chan int)
   var wg sync.WaitGroup
-  for i := 0; i < workerCount; i++ {
-    wg.Add(1)
-    go func() {
-      defer wg.Done()
-      for {
-        select {
-        case <-ctx.Done():
-          return
-        case job, ok := <-jobs:
-          if !ok {
-            return
-          }
-          select {
-          case <-ctx.Done():
-            return
-          case results <- fn(job):
-          }
-        }
-      }
-    }()
-  }
-  go func() {
-    wg.Wait()
-    close(results)
-  }()
+  // TODO: Spawn workerCount goroutines reading from jobs, respecting ctx.Done(),
+  // sending fn(job) to results, and closing results once wg.Wait() completes.
+  _ = workerCount
+  _ = jobs
+  _ = fn
+  _ = ctx
+  _ = wg
+  close(results)
   return results
 }
 `,
@@ -575,10 +654,12 @@ func RunPool(ctx context.Context, workerCount int, jobs <-chan int, fn func(int)
 
 export function getPublicLabExercises(): LabExercise[] {
   const runtimes = detectAvailableRuntimes();
-  return BUILTIN_LAB_EXERCISES.map(({ harnessCode: _h, ...ex }) => ({
-    ...ex,
-    runtimeSupported: runtimes[ex.language],
-  }));
+  return BUILTIN_LAB_EXERCISES.map(
+    ({ harnessCode: _h, referenceFiles: _r, ...ex }) => ({
+      ...ex,
+      runtimeSupported: runtimes[ex.language],
+    })
+  );
 }
 
 export function findExerciseById(id: string): LabExerciseInternal | undefined {

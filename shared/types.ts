@@ -171,6 +171,22 @@ export interface Exercise {
   acceptanceCriteria: string[];
   hints: string[];
   verificationMode: 'deterministic_js' | 'ai_rubric' | 'sandbox_execution';
+  /** Structured interactive challenge metadata (optional for legacy lessons) */
+  responseFormat?: PracticeExerciseFormat;
+  evaluationStrategy?:
+    | 'deterministic_objective'
+    | 'deterministic_numerical'
+    | 'sandbox_execution'
+    | 'ai_rubric';
+  options?: PracticeExerciseOption[];
+  /** Hidden server-side answer keys — stripped before client delivery */
+  correctOptionIds?: string[];
+  expectedNumericValue?: number;
+  numericTolerance?: number;
+  numericUnit?: string;
+  partialCreditRules?: string;
+  sandboxTestCode?: string;
+  referenceSolution?: string;
 }
 
 export interface LessonDiagramNode {
@@ -684,8 +700,53 @@ export type NavSection =
   | 'retention'
   | 'reviews'
   | 'progress'
+  | 'achievements'
   | 'mentor'
   | 'settings';
+
+export type AchievementCategory =
+  | 'milestones'
+  | 'practice'
+  | 'mastery'
+  | 'consistency';
+
+export interface AchievementBadge {
+  id: string;
+  title: string;
+  description: string;
+  category: AchievementCategory;
+  xpReward: number;
+  progress: number;
+  target: number;
+  unlocked: boolean;
+}
+
+export interface LeaderboardEntry {
+  rank: number;
+  userId: string;
+  displayName: string;
+  level: number;
+  xp: number;
+  verifiedSkills: number;
+  completedLessons: number;
+  streakDays: number;
+  achievementsUnlocked: number;
+  isCurrentUser: boolean;
+}
+
+export interface GamificationSummaryResponse {
+  xp: number;
+  level: number;
+  xpIntoLevel: number;
+  xpForNextLevel: number;
+  streakDays: number;
+  unlockedCount: number;
+  totalAchievements: number;
+  achievements: AchievementBadge[];
+  leaderboard: LeaderboardEntry[];
+  leaderboardScope: 'local_workspaces';
+  currentUserRank: number;
+}
 
 // ============================================================================
 // Phase 4.0A — Pure Adaptive Knowledge Model & Teaching Orchestrator Types
@@ -1059,7 +1120,9 @@ export type TeachingStrategyId =
 export type ExplanationRequestMode =
   | 'help_understand'
   | 'explain_differently'
-  | 'practical_example';
+  | 'practical_example'
+  | 'simplify_concept'
+  | 'understand_mistake';
 
 export interface AdaptiveContextPrerequisiteSummary {
   competencyId: string;
@@ -1770,12 +1833,16 @@ export interface StartPracticeSessionRequest {
   lessonId: string;
   competencyId?: string;
   preferredMode?: PracticeMode;
+  /** 'lesson_challenge' builds from the lesson's embedded interactive challenge; 'adaptive' generates a fresh adaptive item */
+  source?: 'lesson_challenge' | 'adaptive';
   forceNew?: boolean;
   clientRequestId?: string;
 }
 
 export interface NextPracticeExerciseRequest {
   preferredMode?: PracticeMode;
+  /** When true, retries the current lesson challenge cleanly while preserving prior attempts in session history */
+  retryCurrent?: boolean;
   expectedVersion?: number;
   clientRequestId?: string;
 }
@@ -3009,6 +3076,12 @@ export interface AIUsageRecord {
   costSource: AICostSource;
   errorCode?: string | null;
   errorSummary?: string | null;
+  requestedProvider?: AIProviderType | null;
+  requestedModel?: string | null;
+  fallbackUsed?: boolean;
+  fallbackReason?: string | null;
+  attemptNumber?: number | null;
+  ambiguousOutcome?: boolean;
   createdAt: string;
 }
 
@@ -3104,9 +3177,19 @@ export interface AIModelRouteTarget {
   model?: string;
 }
 
+export interface AIFallbackChainConfig {
+  enabled: boolean;
+  consentAcknowledged: boolean;
+  targets: AIModelRouteTarget[];
+  maxAttempts: number;
+  totalDeadlineMs: number;
+  cooldownMs: number;
+}
+
 export interface AIModelRoutingConfig {
   defaultTarget: AIModelRouteTarget | null;
   taskOverrides: Partial<Record<AITaskRouteKey, AIModelRouteTarget>>;
+  fallbackChain?: AIFallbackChainConfig;
   updatedAt: string;
 }
 

@@ -60,7 +60,15 @@ export function resolveRepositoryForLearner(
   const dataDir = resolveDefaultDataDir(env);
 
   if (effectiveLearner.authMode === 'firebase_authenticated') {
-    if (!isProd && env.USE_LOCAL_UID_FALLBACK === 'true') {
+    const hasCloudFirestoreEnv = Boolean(
+      env.GOOGLE_APPLICATION_CREDENTIALS?.trim() ||
+        env.FIRESTORE_EMULATOR_HOST?.trim() ||
+        env.K_SERVICE?.trim()
+    );
+    const shouldUseLocalPerUidFile =
+      !isProd && (env.USE_LOCAL_UID_FALLBACK === 'true' || !hasCloudFirestoreEnv);
+
+    if (shouldUseLocalPerUidFile) {
       const safe = sanitizeUid(effectiveLearner.uid);
       const cacheKey = `${dataDir}::${safe}`;
       let repo = userFileRepos.get(cacheKey);

@@ -1,5 +1,6 @@
 import { Router, type NextFunction, type Request, type Response } from 'express';
 import { z } from 'zod';
+import { buildGamificationSummary } from '../gamification/gamificationService';
 import type {
   AdaptiveAssessmentActionResponse,
   AdaptiveAssessmentSession,
@@ -75,6 +76,7 @@ import {
 import {
   classifyPracticeAssistance,
   mapPracticeAttemptToEvidenceSpec,
+  buildPracticeExerciseFromLessonExercise,
   sanitizePracticeSessionForClient,
   selectAdaptivePractice,
 } from '../adaptive/practiceSelector';
@@ -106,13 +108,16 @@ import {
   listUserAIProviderConfigs,
   recordUserAIProviderTestResult,
   resetUserAIModelTaskOverride,
+  resolveFallbackConfigsForTask,
   resolveProviderConfigForTask,
   resolveSavedProviderConfigById,
   updateUserAIModelRouting,
   updateUserAIProviderConfig,
 } from '../ai/providerStore';
+import { FallbackChainAdapter } from '../ai/fallbackChain';
 import {
   createProviderAdapter,
+  fetchProviderModels,
   getCapabilitiesForProvider,
   PROVIDER_CATALOG,
 } from '../ai/providers/registry';
@@ -215,6 +220,7 @@ import {
 import {
   detectContainerCapabilities,
   executeLabInSandbox,
+  executePracticeCodeInSandbox,
 } from '../labs/sandboxRunner';
 import {
   createAuthMiddleware,
@@ -379,12 +385,14 @@ const StartPracticeSchema = z.object({
   lessonId: z.string().trim().min(1),
   competencyId: z.string().trim().min(1).optional(),
   preferredMode: PracticeModeSchema.optional(),
+  source: z.enum(['lesson_challenge', 'adaptive']).optional(),
   forceNew: z.boolean().optional(),
   clientRequestId: z.string().trim().min(1).max(128).optional(),
 });
 
 const NextPracticeSchema = z.object({
   preferredMode: PracticeModeSchema.optional(),
+  retryCurrent: z.boolean().optional(),
   expectedVersion: z.number().int().min(1).optional(),
   clientRequestId: z.string().trim().min(1).max(128).optional(),
 });
@@ -788,12 +796,61 @@ export function createApiRouter(options?: ApiRouterOptions): Router {
     try {
       const resolved = resolveProviderConfigForTask(req.learner?.uid, taskRoute);
       if (resolved) {
-        const adapter = createProviderAdapter(resolved, {
+        const primaryAdapter = createProviderAdapter(resolved, {
           fetchImpl: options?.aiProviderFetch,
         });
+        const { fallbackChain, fallbackConfigs } = resolveFallbackConfigsForTask({
+          userId: req.learner?.uid,
+          primary: resolved,
+          task: taskRoute,
+        });
+
         res.setHeader('X-AI-Provider', resolved.provider);
         res.setHeader('X-AI-Model', resolved.model);
-        runWithActiveAIProvider(adapter, () => next(), uid, usageHooks);
+        res.setHeader('X-AI-Requested-Provider', resolved.provider);
+        res.setHeader('X-AI-Requested-Model', resolved.model);
+        res.setHeader('X-AI-Fallback-Used', 'false');
+
+        const activeAdapter =
+          fallbackChain.enabled && fallbackConfigs.length > 0
+            ? new FallbackChainAdapter({
+                userId: uid,
+                members: [
+                  {
+                    configKey: resolved.configId ?? `${resolved.provider}:${resolved.model}`,
+                    adapter: primaryAdapter,
+                  },
+                  ...fallbackConfigs.map((fb) => ({
+                    configKey: fb.configId ?? `${fb.provider}:${fb.model}`,
+                    adapter: createProviderAdapter(fb, {
+                      fetchImpl: options?.aiProviderFetch,
+                    }),
+                  })),
+                ],
+                maxAttempts: fallbackChain.maxAttempts,
+                totalDeadlineMs: fallbackChain.totalDeadlineMs,
+                cooldownMs: fallbackChain.cooldownMs,
+                onExecutionSettled: (report) => {
+                  if (!res.headersSent) {
+                    res.setHeader('X-AI-Provider', report.actualProvider);
+                    res.setHeader('X-AI-Model', report.actualModel);
+                    res.setHeader(
+                      'X-AI-Fallback-Used',
+                      report.fallbackUsed ? 'true' : 'false'
+                    );
+                    res.setHeader('X-AI-Attempts', String(report.attempts));
+                    if (report.fallbackReason) {
+                      res.setHeader(
+                        'X-AI-Fallback-Reason',
+                        report.fallbackReason.slice(0, 120)
+                      );
+                    }
+                  }
+                },
+              })
+            : primaryAdapter;
+
+        runWithActiveAIProvider(activeAdapter, () => next(), uid, usageHooks);
         return;
       }
     } catch (err) {
@@ -1003,6 +1060,58 @@ export function createApiRouter(options?: ApiRouterOptions): Router {
     })
   );
 
+  const FetchProviderModelsSchema = z.object({
+    configId: z.string().trim().min(1).max(128).optional(),
+    provider: AIProviderTypeSchema.optional(),
+    apiKey: z.string().max(512).optional(),
+    baseUrl: z.string().trim().max(500).optional(),
+  });
+
+  apiRouter.post(
+    '/ai/providers/models',
+    asyncHandler(async (req, res) => {
+      const parsed = FetchProviderModelsSchema.safeParse(req.body ?? {});
+      if (!parsed.success) {
+        res.status(400).json({
+          error: 'Invalid model discovery payload.',
+          details: parsed.error.issues.map(
+            (i) => `${i.path.join('.')}: ${i.message}`
+          ),
+        });
+        return;
+      }
+
+      const uid = req.learner?.uid ?? 'user-primary';
+      const repo = getRepositoryForRequest(req);
+      const quota = await repo.getAIUsageQuota();
+      assertConnectionTestRateLimit(uid, quota.connectionTestsPerMinute);
+
+      const saved = parsed.data.configId
+        ? resolveSavedProviderConfigById(uid, parsed.data.configId)
+        : null;
+
+      if (parsed.data.configId && !saved) {
+        res.status(404).json({ error: 'AI provider configuration not found.' });
+        return;
+      }
+
+      const provider = parsed.data.provider ?? saved?.provider;
+      if (!provider) {
+        res.status(400).json({ error: 'Provider is required to load models.' });
+        return;
+      }
+
+      const result = await fetchProviderModels({
+        provider,
+        apiKey: parsed.data.apiKey?.trim() || saved?.apiKey,
+        baseUrl: parsed.data.baseUrl?.trim() || saved?.baseUrl,
+        fetchImpl: options?.aiProviderFetch,
+      });
+
+      res.json(result);
+    })
+  );
+
   // --- Phase 5.0: AI Usage, Cost Tracking & Resource Guardrails ---
 
   const UpdateAIUsageQuotaSchema = z.object({
@@ -1057,11 +1166,21 @@ export function createApiRouter(options?: ApiRouterOptions): Router {
     model: z.string().trim().min(1).max(160).optional(),
   });
 
+  const FallbackChainSchema = z.object({
+    enabled: z.boolean().optional(),
+    consentAcknowledged: z.boolean().optional(),
+    targets: z.array(ModelRouteTargetSchema).max(4).optional(),
+    maxAttempts: z.number().int().min(1).max(4).optional(),
+    totalDeadlineMs: z.number().int().min(10_000).max(120_000).optional(),
+    cooldownMs: z.number().int().min(5_000).max(300_000).optional(),
+  });
+
   const UpdateModelRoutingSchema = z.object({
     defaultTarget: ModelRouteTargetSchema.nullable().optional(),
     taskOverrides: z
       .record(z.string(), ModelRouteTargetSchema.nullable())
       .optional(),
+    fallbackChain: FallbackChainSchema.nullable().optional(),
   });
 
   const TestModelRouteSchema = z.object({
@@ -1102,6 +1221,7 @@ export function createApiRouter(options?: ApiRouterOptions): Router {
         taskOverrides: parsed.data.taskOverrides as Parameters<
           typeof updateUserAIModelRouting
         >[0]['taskOverrides'],
+        fallbackChain: parsed.data.fallbackChain,
       });
       const repo = getRepositoryForRequest(req);
       const recentRecords = await repo.listAIUsageRecords({ limit: 200 });
@@ -1886,14 +2006,52 @@ apiRouter.get(
   asyncHandler(async (req, res) => {
     const repo = getRepositoryForRequest(req);
     const snapshot = await repo.getSnapshot();
+    // Never leak hidden lesson-challenge answer keys or reference solutions in workspace payload
+    const sanitizedPaths = snapshot.learningPaths.map((lp) => ({
+      ...lp,
+      milestones: lp.milestones.map((ms) => ({
+        ...ms,
+        modules: ms.modules.map((mod) => ({
+          ...mod,
+          lessons: mod.lessons.map((les) => ({
+            ...les,
+            exercises: les.exercises.map((exe) => {
+              const {
+                correctOptionIds: _c,
+                expectedNumericValue: _n,
+                referenceSolution: _r,
+                sandboxTestCode: _t,
+                ...publicExercise
+              } = exe;
+              return publicExercise;
+            }),
+          })),
+        })),
+      })),
+    }));
     res.json({
       ...snapshot,
+      learningPaths: sanitizedPaths,
       capabilities: {
         isReviewer: Boolean(req.learner?.isReviewer),
         isAdmin: Boolean(req.learner?.isAdmin),
         authMode: req.learner?.authMode ?? 'local_workspace',
       },
     });
+  })
+);
+
+apiRouter.get(
+  '/gamification',
+  asyncHandler(async (req, res) => {
+    const repo = getRepositoryForRequest(req);
+    const snapshot = await repo.getSnapshot();
+    const dataDir = process.env.SKILLFORGE_DATA_DIR || process.cwd();
+    const summary = buildGamificationSummary({
+      currentSnapshot: snapshot,
+      dataDir,
+    });
+    res.json(summary);
   })
 );
 
@@ -2026,9 +2184,27 @@ apiRouter.post(
       return;
     }
     const snapshot = await repo.getSnapshot();
+    const activeCourses = snapshot.learningPaths
+      .filter((lp) => lp.status === 'active')
+      .map((lp) => {
+        const totalHours = lp.milestones.reduce(
+          (sum, m) => sum + (m.estimatedHours || 0),
+          0
+        );
+        const derivedWeeklyHours =
+          totalHours > 0 && lp.suggestedDurationWeeks > 0
+            ? Math.max(1, Math.round(totalHours / lp.suggestedDurationWeeks))
+            : undefined;
+        return {
+          title: lp.title,
+          subject: lp.subject,
+          weeklyHours: derivedWeeklyHours,
+        };
+      });
     const turn = await runDiagnosticTurn({
       history,
       learnerProfile: snapshot.profile,
+      activeCourses,
     });
     res.json(turn);
   })
@@ -2206,11 +2382,13 @@ apiRouter.post(
       if (
         body.requestMode !== 'help_understand' &&
         body.requestMode !== 'explain_differently' &&
-        body.requestMode !== 'practical_example'
+        body.requestMode !== 'practical_example' &&
+        body.requestMode !== 'simplify_concept' &&
+        body.requestMode !== 'understand_mistake'
       ) {
         res.status(400).json({
           error:
-            'requestMode must be help_understand, explain_differently, or practical_example.',
+            'requestMode must be help_understand, explain_differently, practical_example, simplify_concept, or understand_mistake.',
         });
         return;
       }
@@ -4295,6 +4473,55 @@ apiRouter.get(
 );
 
 apiRouter.post(
+  '/labs/quick-run',
+  asyncHandler(async (req, res) => {
+    const { language, code } = (req.body ?? {}) as {
+      language?: LabLanguage;
+      code?: string;
+    };
+    const allowed: LabLanguage[] = ['python', 'javascript', 'typescript'];
+    if (!language || !allowed.includes(language)) {
+      res.status(400).json({
+        error: 'language must be python, javascript, or typescript.',
+      });
+      return;
+    }
+    if (typeof code !== 'string' || !code.trim()) {
+      res.status(400).json({ error: 'code is required.' });
+      return;
+    }
+    if (code.length > 20000) {
+      res.status(400).json({ error: 'code exceeds 20,000 character limit.' });
+      return;
+    }
+
+    const smokeHarness =
+      language === 'python'
+        ? `import solution\n\ndef test_module_loads():\n    assert solution is not None\n`
+        : language === 'typescript'
+          ? `import * as mod from './solution';\nconst tests = [{ name: 'module loads', fn: () => { if (!mod) throw new Error('Module failed to load'); } }];\n`
+          : `const mod = require('./solution.js');\nconst tests = [{ name: 'module loads', fn: () => { if (!mod) throw new Error('Module failed to load'); } }];\n`;
+
+    const result = await executePracticeCodeInSandbox({
+      submissionId: `qrun-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+      language,
+      learnerCode: code,
+      harnessCode: smokeHarness,
+      timeoutMs: 4000,
+    });
+
+    res.json({
+      status: result.status,
+      passed: result.passed,
+      stdout: result.stdout,
+      stderr: result.stderr,
+      durationMs: result.durationMs,
+      unavailableReason: result.sandboxIsolation?.containerUnavailableReason,
+    });
+  })
+);
+
+apiRouter.post(
   '/labs/run',
   asyncHandler(async (req, res) => {
     const repo = getRepositoryForRequest(req);
@@ -4918,13 +5145,30 @@ apiRouter.post(
       ])
       .slice(0, 8);
 
-    const exercise = await generateAdaptivePracticeExercise({
-      context: practiceContext,
-      decision: selectionDecision,
-      recentPrompts,
-      client: options?.practiceAiClient,
-      nowIso,
-    });
+    const lessonObj = snapshot.learningPaths
+      .find((lp) => lp.id === base.learningPathId)
+      ?.milestones.flatMap((m) => m.modules)
+      .find((m) => m.id === base.moduleId)
+      ?.lessons.find((l) => l.id === base.lessonId);
+
+    const exercise =
+      input.source === 'lesson_challenge' &&
+      lessonObj &&
+      lessonObj.exercises.length > 0
+        ? buildPracticeExerciseFromLessonExercise({
+            lesson: lessonObj,
+            exercise: lessonObj.exercises[0],
+            context: practiceContext,
+            decision: selectionDecision,
+            nowIso,
+          })
+        : await generateAdaptivePracticeExercise({
+            context: practiceContext,
+            decision: selectionDecision,
+            recentPrompts,
+            client: options?.practiceAiClient,
+            nowIso,
+          });
 
     const newSession: PracticeSession = {
       id: `prac-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
@@ -5075,13 +5319,20 @@ apiRouter.post(
       ...session.attempts.map((a) => a.promptSummary),
     ].slice(0, 10);
 
-    const exercise = await generateAdaptivePracticeExercise({
-      context: practiceContext,
-      decision: selectionDecision,
-      recentPrompts,
-      client: options?.practiceAiClient,
-      nowIso,
-    });
+    const exercise =
+      parsed.data.retryCurrent && session.currentExercise
+        ? {
+            ...session.currentExercise,
+            id: `${session.currentExercise.id.replace(/-retry-\d+$/, '')}-retry-${session.attempts.length + 1}`,
+            generatedAt: nowIso,
+          }
+        : await generateAdaptivePracticeExercise({
+            context: practiceContext,
+            decision: selectionDecision,
+            recentPrompts,
+            client: options?.practiceAiClient,
+            nowIso,
+          });
 
     const nextSession: PracticeSession = {
       ...session,

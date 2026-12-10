@@ -40,6 +40,13 @@ export const AIModelRoutingPanel: React.FC = () => {
   const [defaultConfigId, setDefaultConfigId] = useState<string>('');
   const [defaultModel, setDefaultModel] = useState<string>('');
 
+  // Local draft for opt-in fallback chain
+  const [fbEnabled, setFbEnabled] = useState(false);
+  const [fbConsent, setFbConsent] = useState(false);
+  const [fbTargetIds, setFbTargetIds] = useState<string[]>([]);
+  const [fbMaxAttempts, setFbMaxAttempts] = useState(3);
+  const [fbCooldownSec, setFbCooldownSec] = useState(30);
+
   const loadAll = useCallback(async () => {
     setLoading(true);
     setError(null);
@@ -53,6 +60,12 @@ export const AIModelRoutingPanel: React.FC = () => {
       setCatalog(providersResp.catalog);
       setDefaultConfigId(routingResp.routing.defaultTarget?.configId ?? '');
       setDefaultModel(routingResp.routing.defaultTarget?.model ?? '');
+      const fc = routingResp.routing.fallbackChain;
+      setFbEnabled(Boolean(fc?.enabled));
+      setFbConsent(Boolean(fc?.consentAcknowledged));
+      setFbTargetIds((fc?.targets ?? []).map((t) => t.configId));
+      setFbMaxAttempts(fc?.maxAttempts ?? 3);
+      setFbCooldownSec(Math.round((fc?.cooldownMs ?? 30_000) / 1000));
     } catch (err) {
       setError(
         err instanceof Error ? err.message : 'Failed to load model routing settings.'
@@ -90,6 +103,30 @@ export const AIModelRoutingPanel: React.FC = () => {
       setOverview(updated);
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Failed to update default route.');
+    } finally {
+      setSavingTask(null);
+    }
+  };
+
+  const handleSaveFallbackChain = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setSavingTask('fallback');
+    setError(null);
+    try {
+      const updated = await apiClient.updateAIModelRouting({
+        fallbackChain: {
+          enabled: fbEnabled && fbConsent,
+          consentAcknowledged: fbConsent,
+          targets: fbTargetIds.map((configId) => ({ configId })),
+          maxAttempts: fbMaxAttempts,
+          cooldownMs: Math.max(5, fbCooldownSec) * 1000,
+        },
+      });
+      setOverview(updated);
+    } catch (err) {
+      setError(
+        err instanceof Error ? err.message : 'Failed to update fallback chain.'
+      );
     } finally {
       setSavingTask(null);
     }
@@ -258,6 +295,136 @@ export const AIModelRoutingPanel: React.FC = () => {
                   ))}
                 </datalist>
               </label>
+            </div>
+          </form>
+
+          {/* Opt-In Fallback Chain */}
+          <form
+            onSubmit={handleSaveFallbackChain}
+            className="p-4 rounded-lg border border-white/8 bg-[#0c101a] space-y-3"
+          >
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div>
+                <h3 className="text-xs font-semibold text-slate-200 uppercase tracking-wider">
+                  Opt-In Fallback Chain (Transient Failures Only)
+                </h3>
+                <p className="text-[11px] text-slate-500 mt-0.5">
+                  Disabled by default. When enabled, transient failures (timeouts, 429 rate limits,
+                  5xx outages) transparently fail over in order. Never triggers on invalid keys,
+                  quota limits, or incompatible models.
+                </p>
+              </div>
+              <button
+                type="submit"
+                disabled={savingTask === 'fallback' || (fbEnabled && !fbConsent)}
+                className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-violet-600 hover:bg-violet-500 disabled:opacity-50 text-xs font-medium text-white"
+              >
+                {savingTask === 'fallback' && (
+                  <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                )}
+                <span>Save Fallback</span>
+              </button>
+            </div>
+
+            <div className="space-y-2 text-xs">
+              <label className="flex items-start gap-2 text-slate-200 cursor-pointer">
+                <input
+                  type="checkbox"
+                  checked={fbEnabled}
+                  onChange={(e) => setFbEnabled(e.target.checked)}
+                  className="mt-0.5 rounded border-white/20 bg-[#111622]"
+                />
+                <span>Enable ordered fallback chain when primary provider has a transient outage</span>
+              </label>
+
+              <label className="flex items-start gap-2 text-amber-200 cursor-pointer">
+                <input
+                  type="checkbox"
+                  checked={fbConsent}
+                  onChange={(e) => setFbConsent(e.target.checked)}
+                  className="mt-0.5 rounded border-amber-500/40 bg-[#111622]"
+                />
+                <span>
+                  I understand enabling fallback may send my prompts and learning data to the
+                  additional providers listed below and incur charges on those keys.
+                </span>
+              </label>
+            </div>
+
+            <div className="grid grid-cols-1 sm:grid-cols-3 gap-3 text-xs">
+              <div className="sm:col-span-2 space-y-1.5">
+                <span className="text-[11px] text-slate-400">
+                  Fallback Providers (checked in order after primary)
+                </span>
+                {configs.length === 0 ? (
+                  <p className="text-[11px] text-slate-500">
+                    Add 2+ providers in AI Providers above to configure fallbacks.
+                  </p>
+                ) : (
+                  <div className="flex flex-wrap gap-2">
+                    {configs.map((c) => {
+                      const idx = fbTargetIds.indexOf(c.id);
+                      const selected = idx >= 0;
+                      return (
+                        <button
+                          key={c.id}
+                          type="button"
+                          onClick={() =>
+                            setFbTargetIds((prev) =>
+                              selected
+                                ? prev.filter((id) => id !== c.id)
+                                : prev.length < 4
+                                  ? [...prev, c.id]
+                                  : prev
+                            )
+                          }
+                          className={`px-2.5 py-1.5 rounded-lg border text-[11px] ${
+                            selected
+                              ? 'border-violet-500/40 bg-violet-500/15 text-violet-200'
+                              : 'border-white/10 bg-[#111622] text-slate-400 hover:text-slate-200'
+                          }`}
+                        >
+                          {selected ? `#${idx + 1} ` : '+ '}
+                          {c.label} ({c.provider})
+                        </button>
+                      );
+                    })}
+                  </div>
+                )}
+              </div>
+
+              <div className="grid grid-cols-2 gap-2">
+                <label className="block space-y-1">
+                  <span className="text-[11px] text-slate-400">Max Attempts</span>
+                  <input
+                    type="number"
+                    min={1}
+                    max={4}
+                    value={fbMaxAttempts}
+                    onChange={(e) =>
+                      setFbMaxAttempts(
+                        Math.max(1, Math.min(4, parseInt(e.target.value, 10) || 3))
+                      )
+                    }
+                    className="w-full px-2 py-1.5 rounded-lg bg-[#111622] border border-white/10 text-xs text-white"
+                  />
+                </label>
+                <label className="block space-y-1">
+                  <span className="text-[11px] text-slate-400">Cooldown (s)</span>
+                  <input
+                    type="number"
+                    min={5}
+                    max={300}
+                    value={fbCooldownSec}
+                    onChange={(e) =>
+                      setFbCooldownSec(
+                        Math.max(5, Math.min(300, parseInt(e.target.value, 10) || 30))
+                      )
+                    }
+                    className="w-full px-2 py-1.5 rounded-lg bg-[#111622] border border-white/10 text-xs text-white"
+                  />
+                </label>
+              </div>
             </div>
           </form>
 

@@ -19,6 +19,7 @@ import type {
   SubjectAdapter,
 } from '../../shared/types';
 import { defaultSubjectAdapterRegistry } from './subjectAdapters';
+import { synthesizeGuidedStarterCode } from './starterCodeScaffold';
 import {
   createInitialTaskState,
   decideNextTeachingStep,
@@ -963,9 +964,18 @@ export function sanitizeExerciseForLearner(
     ...(exercise.noveltyNote ? { noveltyNote: exercise.noveltyNote } : {}),
     ...(exercise.options ? { options: exercise.options.map((o) => ({ ...o })) } : {}),
     ...(exercise.numericUnit ? { numericUnit: exercise.numericUnit } : {}),
-    ...(exercise.starterCode !== undefined
+    ...(exercise.starterCode && exercise.starterCode.trim().length > 0
       ? { starterCode: exercise.starterCode }
-      : {}),
+      : exercise.format === 'code_writing' || exercise.format === 'debugging'
+        ? {
+            starterCode: synthesizeGuidedStarterCode({
+              language: exercise.codeLanguage ?? 'python',
+              title: exercise.title,
+              prompt: exercise.prompt,
+              instructions: exercise.instructions,
+            }),
+          }
+        : {}),
     ...(exercise.codeLanguage ? { codeLanguage: exercise.codeLanguage } : {}),
     totalHintsAvailable: exercise.hints.length,
     revealedHints,
@@ -1017,5 +1027,191 @@ export function sanitizePracticeSessionForClient(
     createdAt: session.createdAt,
     updatedAt: session.updatedAt,
     ...(session.completedAt ? { completedAt: session.completedAt } : {}),
+  };
+}
+
+/**
+ * Converts a lesson's embedded Exercise (either newly structured or legacy)
+ * into a full server-side PracticeExerciseFull so it runs through the exact
+ * same authoritative Adaptive Practice evaluators, sandbox, idempotency,
+ * hidden-answer sanitization, and Phase 4.0 evidence projection.
+ */
+export function buildPracticeExerciseFromLessonExercise(params: {
+  lesson: import('../../shared/types').Lesson;
+  exercise: import('../../shared/types').Exercise;
+  context: AdaptivePracticeContext;
+  decision: PracticeSelectionDecision;
+  nowIso: string;
+  exerciseIdOverride?: string;
+}): PracticeExerciseFull {
+  const { lesson, exercise, context, decision, nowIso } = params;
+  const base = context.baseContext;
+
+  const normalizeLabLanguage = (
+    raw?: string
+  ): import('../../shared/types').LabLanguage | undefined => {
+    const key = (raw ?? '').trim().toLowerCase();
+    if (key === 'javascript' || key === 'js') return 'javascript';
+    if (key === 'typescript' || key === 'ts') return 'typescript';
+    if (key === 'python' || key === 'py') return 'python';
+    return undefined;
+  };
+
+  const inferCodeLanguage = (): import('../../shared/types').LabLanguage | undefined => {
+    const explicit =
+      normalizeLabLanguage(exercise.language) ??
+      normalizeLabLanguage(lesson.codeExamples?.[0]?.language);
+    if (explicit) return explicit;
+    const text = `${base.subject} ${lesson.title} ${exercise.prompt}`.toLowerCase();
+    if (/\b(python|fastapi|pydantic|django|flask|pytest|pandas|numpy)\b/.test(text)) {
+      return 'python';
+    }
+    if (/\b(typescript|tsx|ts)\b/.test(text)) {
+      return 'typescript';
+    }
+    if (/\b(javascript|node|react|express|js)\b/.test(text)) {
+      return 'javascript';
+    }
+    return undefined;
+  };
+
+  const detectedCodeLang = inferCodeLanguage();
+
+  const inferredFormat: PracticeExerciseFormat =
+    exercise.responseFormat ??
+    (exercise.options && exercise.options.length >= 2
+      ? exercise.correctOptionIds && exercise.correctOptionIds.length > 1
+        ? 'multiple_select'
+        : 'multiple_choice'
+      : typeof exercise.expectedNumericValue === 'number'
+        ? 'numerical'
+        : exercise.type === 'debugging' && detectedCodeLang
+          ? 'debugging'
+          : exercise.starterCode && detectedCodeLang
+            ? 'code_writing'
+            : exercise.type === 'design'
+              ? 'architecture_decision'
+              : lesson.format === 'coding_and_debugging'
+                ? 'code_writing'
+                : lesson.format === 'cloud_and_operations' ||
+                    lesson.format === 'troubleshooting_and_cli'
+                  ? 'configuration_analysis'
+                  : 'short_written');
+
+  const isCode =
+    inferredFormat === 'code_writing' || inferredFormat === 'debugging';
+  const codeLanguage = isCode ? detectedCodeLang ?? 'python' : undefined;
+
+  const hints: import('../../shared/types').PracticeExerciseHint[] = (
+    exercise.hints.length > 0
+      ? exercise.hints
+      : [
+          `Review the core concept in "${lesson.title}" and map your answer to the acceptance criteria.`,
+          'Break the requirement into concrete inputs, transformations, and verification checks.',
+        ]
+  )
+    .slice(0, 3)
+    .map((hintText, idx) => {
+      const level = (idx + 1) as 1 | 2 | 3;
+      const assistanceLevel: Exclude<
+        import('../../shared/types').PracticeAssistanceLevel,
+        'independent' | 'worked_solution'
+      > = level === 1 ? 'small_hint' : 'substantial_assistance';
+      return {
+        level,
+        assistanceLevel,
+        prompt: `Hint ${level}`,
+        guidance: hintText,
+      };
+    });
+
+  const rubricCriteria: import('../../shared/types').PracticeRubricCriterion[] = (
+    exercise.acceptanceCriteria.length > 0
+      ? exercise.acceptanceCriteria
+      : ['Demonstrates accurate, verifiable understanding of the lesson objective.']
+  )
+    .slice(0, 6)
+    .map((desc, idx, arr) => ({
+      id: `crit-${idx + 1}`,
+      description: desc,
+      weight: Math.round((100 / arr.length) * 10) / 10,
+      requiredForFullCredit: idx === 0,
+    }));
+
+  const criteriaSummary =
+    exercise.acceptanceCriteria.length > 0
+      ? exercise.acceptanceCriteria.join('; ')
+      : `Accurate completion of ${exercise.title}`;
+
+  return {
+    id: params.exerciseIdOverride ?? `lesson-chal-${lesson.id}-${exercise.id}`,
+    mode: decision.mode,
+    difficulty: decision.difficulty,
+    format: inferredFormat,
+    title: exercise.title,
+    prompt: exercise.prompt,
+    scenarioContext: `Lesson challenge for "${lesson.title}".`,
+    instructions: [
+      ...(exercise.acceptanceCriteria.length > 0
+        ? exercise.acceptanceCriteria
+        : ['Address all requirements clearly and concisely.']),
+      ...(exercise.partialCreditRules
+        ? [`Partial credit: ${exercise.partialCreditRules}`]
+        : []),
+    ],
+    estimatedMinutes: Math.max(
+      5,
+      Math.min(20, Math.round(lesson.estimatedMinutes / 2) || 10)
+    ),
+    targetCompetencyId: base.targetCompetency.id,
+    targetCompetencyCode: base.targetCompetency.code,
+    targetCompetencyTitle: base.targetCompetency.title,
+    selectionRationale: `Embedded interactive challenge for "${lesson.title}" (${inferredFormat}).`,
+    patternFingerprint: `lesson:${lesson.id}:${exercise.id}`,
+    ...(exercise.options
+      ? { options: exercise.options.map((o) => ({ ...o })) }
+      : {}),
+    ...(exercise.correctOptionIds
+      ? { correctOptionIds: [...exercise.correctOptionIds] }
+      : {}),
+    ...(typeof exercise.expectedNumericValue === 'number'
+      ? {
+          expectedNumericValue: exercise.expectedNumericValue,
+          numericTolerance: exercise.numericTolerance ?? 0.01,
+          ...(exercise.numericUnit ? { numericUnit: exercise.numericUnit } : {}),
+        }
+      : {}),
+    ...(exercise.starterCode && exercise.starterCode.trim().length > 0
+      ? { starterCode: exercise.starterCode }
+      : isCode && codeLanguage
+        ? {
+            starterCode: synthesizeGuidedStarterCode({
+              language: codeLanguage,
+              title: exercise.title,
+              prompt: exercise.prompt,
+              instructions: exercise.acceptanceCriteria,
+              subject: base.subject,
+              lessonTitle: lesson.title,
+            }),
+          }
+        : {}),
+    ...(codeLanguage ? { codeLanguage } : {}),
+    ...(exercise.sandboxTestCode
+      ? { sandboxTestCode: exercise.sandboxTestCode }
+      : {}),
+    hints,
+    expectedAnswer:
+      exercise.referenceSolution ??
+      `A complete answer satisfies: ${criteriaSummary}.`,
+    rubricCriteria,
+    partialCreditGuidance:
+      exercise.partialCreditRules ??
+      'Award partial credit when core concepts are accurate even if minor details or edge cases are incomplete.',
+    referenceSolution:
+      exercise.referenceSolution ??
+      `A complete answer satisfies all criteria: ${criteriaSummary}.`,
+    explanation: `Evaluates your mastery of "${lesson.title}" against the stated acceptance criteria.`,
+    generatedByModel: 'lesson_embedded_challenge',
+    generatedAt: nowIso,
   };
 }

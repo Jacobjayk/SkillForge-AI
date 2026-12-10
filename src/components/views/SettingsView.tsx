@@ -236,7 +236,7 @@ export function SettingsView({
 
         <div className="pt-3 border-t border-white/8 flex flex-wrap items-center justify-between gap-4">
           <div className="text-xs text-slate-400">
-            Reset workspace back to starter demo data.
+            Clear all learning paths and progress to start fresh from scratch.
           </div>
           {confirmReset ? (
             <div className="flex items-center gap-2">
@@ -253,7 +253,7 @@ export function SettingsView({
                 disabled={resetting}
                 className="px-3.5 py-1.5 rounded-lg bg-red-600 hover:bg-red-500 text-xs font-medium text-white"
               >
-                {resetting ? 'Resetting...' : 'Confirm Reset'}
+                {resetting ? 'Clearing...' : 'Confirm Clear'}
               </button>
             </div>
           ) : (
@@ -263,7 +263,7 @@ export function SettingsView({
               className="inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-lg border border-white/12 hover:bg-white/5 text-xs font-medium text-slate-200 whitespace-nowrap"
             >
               <RotateCcw className="w-3.5 h-3.5" />
-              <span>Reset Demo Data</span>
+              <span>Start Fresh</span>
             </button>
           )}
         </div>

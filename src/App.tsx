@@ -9,6 +9,7 @@ import type {
 import { LearningJourneyArchitect } from './components/architect/LearningJourneyArchitect';
 import { AppShell } from './components/layout/AppShell';
 import { RetentionReviewModal } from './components/retention/RetentionReviewModal';
+import { AchievementsView } from './components/views/AchievementsView';
 import {
   AssessmentsView,
   type AssessmentLaunchPreset,
@@ -32,7 +33,7 @@ import {
 import { classifyScheduleStatus } from './utils/retention';
 
 export default function App() {
-  const { firebaseUser, authReady } = useAuth();
+  const { firebaseUser, authReady, signOut } = useAuth();
   const prevUidRef = useRef<string | null | undefined>(undefined);
 
   const [workspace, setWorkspace] = useState<WorkspaceSnapshot | null>(null);
@@ -314,16 +315,31 @@ export default function App() {
             <span>Failed to initialize workspace</span>
           </div>
           <p className="text-sm text-slate-300">{error}</p>
-          <button
-            type="button"
-            onClick={() => {
-              setLoading(true);
-              loadWorkspace();
-            }}
-            className="px-4 py-2 rounded-lg bg-blue-600 hover:bg-blue-500 text-white text-sm font-medium"
-          >
-            Retry
-          </button>
+          <div className="flex items-center gap-2">
+            <button
+              type="button"
+              onClick={() => {
+                setLoading(true);
+                loadWorkspace();
+              }}
+              className="px-4 py-2 rounded-lg bg-blue-600 hover:bg-blue-500 text-white text-sm font-medium"
+            >
+              Retry
+            </button>
+            {firebaseUser && (
+              <button
+                type="button"
+                onClick={async () => {
+                  await signOut();
+                  setLoading(true);
+                  loadWorkspace();
+                }}
+                className="px-4 py-2 rounded-lg border border-white/12 hover:bg-white/5 text-slate-200 text-sm font-medium"
+              >
+                Sign out
+              </button>
+            )}
+          </div>
         </div>
       </div>
     );
@@ -370,7 +386,7 @@ export default function App() {
         {activeSection === 'dashboard' && (
           <DashboardView
             workspace={workspace}
-            onStartJourney={() => openJourneyArchitect('')}
+            onStartJourney={(prefill = '') => openJourneyArchitect(prefill)}
             onOpenLesson={handleOpenLesson}
             onOpenAssessment={handleOpenAssessment}
             onNavigate={setActiveSection}
@@ -405,6 +421,7 @@ export default function App() {
             selectedModuleId={selectedModuleId}
             selectedLessonId={selectedLessonId}
             onSelectLesson={handleOpenLesson}
+            onExitClassroom={() => setActiveSection('paths')}
             onWorkspaceRefresh={loadWorkspace}
             onOpenAssessment={handleOpenAssessment}
             onOpenRetentionReview={openRetentionReview}
@@ -418,6 +435,7 @@ export default function App() {
           <CodingLabsView
             workspace={workspace}
             onWorkspaceRefresh={loadWorkspace}
+            onOpenLesson={handleOpenLesson}
           />
         )}
 
@@ -460,6 +478,8 @@ export default function App() {
           />
         )}
 
+        {activeSection === 'achievements' && <AchievementsView />}
+
         {activeSection === 'mentor' && (
           <MentorView
             workspace={workspace}
@@ -481,6 +501,7 @@ export default function App() {
       <RetentionReviewModal
         open={retentionModalOpen}
         schedules={workspace.reviewSchedules ?? []}
+        attempts={workspace.reviewAttempts ?? []}
         initialScheduleId={retentionScheduleId}
         onClose={() => setRetentionModalOpen(false)}
         onWorkspaceRefresh={loadWorkspace}

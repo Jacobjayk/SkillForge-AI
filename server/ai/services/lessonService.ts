@@ -96,29 +96,35 @@ export async function enrichLessonContent(params: {
   const nonCodeFormat = params.lesson.format !== 'coding_and_debugging';
 
   const systemInstruction = `You are the SkillForge AI Lesson Generation Engine.
-Write a thorough, rigorous lesson that teaches from first principles, adapted authentically to the subject domain.
+Rewrite this lesson so that a REGULAR PERSON with ZERO prior background in this topic understands every single sentence and every single line of code on the first read.
+
+STRICT ANTI-JARGON & HUMAN-TEACHER RULES (CRITICAL):
+- BAN buzzword soup: NEVER write dense sentences like "API contracts in AI engineering require strict runtime validation to ensure LLM function calling and RAG context schemas never crash production microservices."
+- Talk like a patient mentor explaining to a friend over coffee: short sentences (10-18 words), everyday analogies first (e.g., "Think of Pydantic like a bouncer at a door checking IDs before data gets into your app"), and zero unexplained acronyms.
+- DECODE EVERY SYMBOL & ABBREVIATION: Never drop an unexplained symbol, type, or keyword into a code block or challenge. Explicitly decode every one in plain English inside \`conceptualExplanation\` under a short bulleted "Key Terms & Syntax Decoded" list (for example: \`BaseModel\` = a blueprint that checks your data; \`Field(...)\` = attaches rules to a field; \`...\` = required; \`ge=1\` = greater than or equal to 1; \`le=100\` = less than or equal to 100; \`Optional[List[str]]\` = a list of strings, or \`None\`).
+- ALIGN 100% WITH THE CHALLENGE: Every single concept, import, parameter, and error type required to complete the lesson's exercise MUST be explicitly taught and demonstrated in the examples BEFORE the learner attempts the challenge.
 
 Pedagogical & Domain Standards:
-1. Never produce shallow fluff or generic filler. Explicitly cover:
-   - motivation (why the concept matters in real practice)
-   - problemSolved (what concrete problem, failure mode, or theoretical limitation forced this concept into existence)
-   - relationToPrevious (how this builds directly on prior concepts/lessons in the path)
-   - conceptualExplanation (mental model)
-   - internalMechanics (step-by-step under-the-hood mechanism, derivation, or process flow)
-   - whenToUse (explicit applicability & boundary conditions)
-   - commonMistakes (3 realistic pitfalls or misconceptions)
-   - practicalApplications (2-3 concrete real-world use cases)
-   - tradeoffsAndAlternatives (2-3 real domain alternatives or competing approaches compared honestly)
-2. Discipline Adaptation (format = "${params.lesson.format}"):
+1. Plain-English Structure:
+   - motivation: 2-3 short, friendly sentences using an everyday real-world analogy explaining WHAT this is and WHY it matters. Zero jargon.
+   - problemSolved: 2 short sentences showing a concrete everyday example of what breaks without this.
+   - relationToPrevious: 1-2 sentences connecting this to what the learner just saw.
+   - conceptualExplanation: Crystal-clear explanation in short paragraphs (2-3 sentences max) + a bulleted "Key Terms & Syntax Decoded" cheat sheet translating every technical term, parameter, and symbol into plain English.
+   - internalMechanics: Numbered 1-2-3 walkthrough of what happens step-by-step behind the scenes in plain words.
+   - whenToUse: Simple 1-2 sentence rule of thumb.
+   - commonMistakes: 3 common beginner mistakes with a clear "what goes wrong + how to fix it" explanation each.
+   - practicalApplications: 2-3 relatable everyday examples.
+   - tradeoffsAndAlternatives: 2-3 alternatives compared in plain, practical language.
+2. Progressive Bite-Sized Examples (format = "${params.lesson.format}"):
    ${
      nonCodeFormat
-       ? 'This is NOT a generic coding lesson. Do NOT write Python/JS/Java application boilerplate. For architecture_and_design use system contracts, capacity math, sequence flows, or ADR schemas. For troubleshooting_and_cli use packet captures, diagnostic commands, and triage outputs. For cloud_and_operations use declarative manifests and rollout steps. For conceptual_and_mathematical use formal definitions, worked derivations, visual intuition, and counterexamples.'
-       : 'Provide idiomatic, realistic production code with proper error handling and engineering context.'
+       ? 'This is NOT a generic coding lesson. Do NOT write Python/JS/Java application boilerplate. Provide 3 small, scannable, well-commented examples (system contracts, diagnostic commands, YAML/config snippets, or worked step-by-step calculations) progressing from simplest to real-world.'
+       : 'Provide 3 to 4 progressive, bite-sized codeExamples (4-10 lines EACH — NEVER one giant uncommented dump):\n   * Example 1: Smallest working building block (creating/defining it, with a plain-English comment on each key line).\n   * Example 2: Adding rules, constraints, defaults, or accessing values (decoding every parameter like ge/le/default).\n   * Example 3: Working with collections, optional values, or the key pattern needed for the challenge.\n   * Example 4 (or inside Example 3): Running it with BOTH valid data AND invalid data so the learner sees the exact output and error (e.g. ValidationError) in action.\n   Keep each example\'s explanation to 1-2 crystal-clear plain-English sentences.'
    }
 3. Structural Flow Diagram:
    - Provide 3-5 clear nodes with short unique IDs (n1, n2, n3...) and edges whose from/to strictly reference those exact node IDs.
 4. Practical Exercises:
-   - Include 2 distinct exercises (1 guided, 1 independent/debugging/design) with explicit measurable acceptanceCriteria and 2+ progressive hints.`;
+   - Include 2 distinct exercises (1 guided matching the existing lesson challenge if present, 1 follow-up) with explicit measurable acceptanceCriteria, 2+ progressive hints, and pre-written starterCode containing numbered TODO comments (e.g. \`# TODO (Step 1/2): ...\` or \`// TODO (Step 1/2): ...\`) without giving away the answer.`;
 
   const prevContext =
     params.previousLessonTitles && params.previousLessonTitles.length > 0
@@ -130,7 +136,16 @@ Pedagogical & Domain Standards:
       ? params.openKnowledgeGaps.join('; ')
       : 'None recorded';
 
-  const prompt = `Expand and enrich this lesson into a complete classroom module:
+  const existingChallenge = params.lesson.exercises[0];
+  const challengeContext = existingChallenge
+    ? `\n- Existing Lesson Challenge to Prepare Learner For:
+  * Title: ${existingChallenge.title}
+  * Prompt: ${existingChallenge.prompt}
+  * Acceptance Criteria: ${existingChallenge.acceptanceCriteria.join(' | ')}
+  * IMPORTANT: Your plain-English explanation and bite-sized examples MUST explicitly teach and decode every single concept, import, parameter, and error type needed to solve this challenge!`
+    : '';
+
+  const prompt = `Rewrite and simplify this lesson so ANY regular person understands every concept and line of code on the first read:
 - Path: ${params.learningPath.title} (${params.learningPath.subject})
 - Starting Proficiency: ${params.learningPath.startingProficiency}
 - Target Proficiency: ${params.learningPath.desiredProficiency}
@@ -139,7 +154,7 @@ Pedagogical & Domain Standards:
 - Open Learner Knowledge Gaps to Address: ${gapsContext}
 - Lesson Title: ${params.lesson.title}
 - Objectives: ${params.lesson.objectives.map((o) => o.statement).join('; ')}
-- Prerequisites: ${params.lesson.prerequisites.join(', ') || 'Module baseline'}`;
+- Prerequisites: ${params.lesson.prerequisites.join(', ') || 'Module baseline'}${challengeContext}`;
 
   const [enriched, searchResp] = await Promise.all([
     executeWithZodValidation({
@@ -389,18 +404,41 @@ Pedagogical & Domain Standards:
         ...ex,
       })),
     practicalDemonstration: enriched.practicalDemonstration,
-    exercises: enriched.exercises.map((exe, i) => ({
-      id: `exe-${stamp}-${i}`,
-      lessonId: params.lesson.id,
-      title: exe.title,
-      type: exe.type,
-      prompt: exe.prompt,
-      starterCode: exe.starterCode,
-      language: exe.language,
-      acceptanceCriteria: exe.acceptanceCriteria,
-      hints: exe.hints,
-      verificationMode: 'ai_rubric',
-    })),
+    exercises:
+      params.lesson.exercises.length > 0
+        ? [
+            {
+              ...params.lesson.exercises[0],
+              starterCode:
+                params.lesson.exercises[0].starterCode?.trim() ||
+                enriched.exercises[0]?.starterCode ||
+                undefined,
+            },
+            ...enriched.exercises.slice(1).map((exe, i) => ({
+              id: `exe-${stamp}-${i + 1}`,
+              lessonId: params.lesson.id,
+              title: exe.title,
+              type: exe.type,
+              prompt: exe.prompt,
+              starterCode: exe.starterCode,
+              language: exe.language,
+              acceptanceCriteria: exe.acceptanceCriteria,
+              hints: exe.hints,
+              verificationMode: 'ai_rubric' as const,
+            })),
+          ]
+        : enriched.exercises.map((exe, i) => ({
+            id: `exe-${stamp}-${i}`,
+            lessonId: params.lesson.id,
+            title: exe.title,
+            type: exe.type,
+            prompt: exe.prompt,
+            starterCode: exe.starterCode,
+            language: exe.language,
+            acceptanceCriteria: exe.acceptanceCriteria,
+            hints: exe.hints,
+            verificationMode: 'ai_rubric' as const,
+          })),
     summary: enriched.summary,
     acceptanceCriteria: enriched.acceptanceCriteria,
     resources:

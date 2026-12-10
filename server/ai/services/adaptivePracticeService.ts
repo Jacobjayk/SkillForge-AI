@@ -106,18 +106,33 @@ const WrittenEvaluationSchema = z.object({
     )
     .min(1)
     .max(6),
-  reasoningGaps: z.array(z.string().trim().min(4).max(400)).max(5),
-  detectedMisconceptions: z
-    .array(
-      z.object({
-        label: z.string().trim().min(3).max(160),
-        description: z.string().trim().min(8).max(500),
-        severity: z.enum(['low', 'medium', 'high']),
-      })
-    )
-    .max(4),
-  suggestedNextSteps: z.array(z.string().trim().min(6).max(360)).min(1).max(4),
-  uncertaintyNote: z.string().trim().max(600).optional(),
+  reasoningGaps: z.preprocess(
+    (v) => (v === null || v === undefined ? [] : v),
+    z.array(z.string().trim().min(1).max(400)).max(5)
+  ),
+  detectedMisconceptions: z.preprocess(
+    (v) => (v === null || v === undefined ? [] : v),
+    z
+      .array(
+        z.object({
+          label: z.string().trim().min(3).max(160),
+          description: z.string().trim().min(8).max(500),
+          severity: z.enum(['low', 'medium', 'high']),
+        })
+      )
+      .max(4)
+  ),
+  suggestedNextSteps: z.preprocess(
+    (v) =>
+      Array.isArray(v) && v.length > 0
+        ? v
+        : ['Review the feedback and refine your answer.'],
+    z.array(z.string().trim().min(4).max(360)).min(1).max(4)
+  ),
+  uncertaintyNote: z.preprocess(
+    (v) => (v === null || v === '' ? undefined : v),
+    z.string().trim().max(600).optional()
+  ),
 });
 
 function validateGeneratedExerciseSemantics(params: {
@@ -356,16 +371,21 @@ function getFormatGenerationInstructions(
     case 'code_writing':
     case 'debugging': {
       const lang = inferPreferredCodeLanguage(subject);
+      const commentPrefix = lang === 'python' ? '#' : '//';
+      const scaffoldGuidance =
+        format === 'debugging'
+          ? `Provide realistic starterCode containing 1-2 deliberate bugs plus numbered "${commentPrefix} TODO (Step 1/N): ..." comments indicating the failing behavior to fix (never include the fix in starterCode).`
+          : `Provide Dometrain-style guided starterCode with pre-written imports, class/function signatures, type annotations, numbered "${commentPrefix} TODO (Step 1/N): ..." comments explaining what to implement (NEVER include the final solution), and a short runnable self-check block at the bottom (e.g. if __name__ == "__main__": in Python or console/assertion checks in JS/TS) so clicking Run gives immediate feedback.`;
       const runnableNote =
         lang === 'javascript' || lang === 'typescript' || lang === 'python'
-          ? `Preferred language: "${lang}". Provide concise starterCode AND a self-contained sandboxTestCode harness using ${
+          ? `Preferred language: "${lang}". ${scaffoldGuidance} Also provide a self-contained sandboxTestCode harness using ${
               lang === 'python'
                 ? 'from solution import ... and TESTS = [("test name", lambda: ...)]'
                 : lang === 'typescript'
                   ? "import { ... } from './solution.ts' and const tests = [{ name: '...', fn: () => { ... } }]"
                   : "const mod = require('./solution.js'); const tests = [{ name: '...', fn: () => { ... } }]"
             } using ONLY standard assertions (no fs/net/os/subprocess/process.env imports).`
-          : `Preferred language: "${lang}". Provide realistic starterCode; omit sandboxTestCode if runtime is unavailable.`;
+          : `Preferred language: "${lang}". ${scaffoldGuidance} Omit sandboxTestCode if runtime is unavailable.`;
       return `- Provide a focused ${format === 'debugging' ? 'buggy snippet to diagnose and fix' : 'implementation task'}.\n- ${runnableNote}`;
     }
     case 'configuration_analysis':
@@ -727,19 +747,24 @@ ${rubricBlock}
 LEARNER SUBMISSION
 ${learnerResponseText}
 
-GRADING RULES (STRICT)
+GRADING RULES (STRICT & FAIR)
 1. Set outcome to EXACTLY one of: "correct" | "partially_correct" | "incorrect" | "ambiguous".
-2. Evaluate each rubric criterion independently (met: "full" | "partial" | "missed") with concrete feedback.
-3. Award partial credit fairly when core reasoning is partially correct.
-4. Do NOT grant full credit for superficial keyword-dropping without causal reasoning.
-5. If the learner's response is genuinely unclear, incomplete phrasing, or ambiguous such that correctness cannot be reliably judged, set outcome="ambiguous" and provide a clear uncertaintyNote explaining what needs clarification — do NOT unfairly penalize.
-6. Identify specific misconceptions (label, description, severity: "low" | "medium" | "high") only when the learner explicitly exhibits flawed reasoning.
-7. ${
+2. Evaluate each rubric criterion independently (met: "full" | "partial" | "missed") with concrete, helpful feedback.
+3. FAIRNESS FOR EQUIVALENTS & PLACEHOLDERS (CRITICAL):
+   - Accept valid OS, shell, and language equivalents (e.g., PowerShell \`ni\`/\`New-Item\`/\`Add-Content\` vs Bash \`touch\`/\`echo\`, valid alternative idioms). NEVER mark valid platform commands as typos.
+   - Accept realistic placeholders (e.g., \`<your-username>\`, \`https://gitlab.com/user/demo-app.git\`, \`YOUR_TOKEN\`) for external URLs, accounts, or secrets. NEVER penalize a learner because an external service (like GitLab/GitHub/AWS) cannot be live-executed from a text answer.
+   - If the learner's solution satisfies all core technical requirements and would work in practice, mark outcome="correct" (score >= 85) and put any optional best-practice suggestions in suggestedNextSteps. Reserve "partially_correct" for genuinely missing steps or substantive technical bugs.
+4. Award partial credit fairly when core reasoning is partially correct.
+5. Do NOT grant full credit for superficial keyword-dropping without causal reasoning.
+6. Write feedbackSummary and suggestedNextSteps directly to the learner in supportive 2nd-person ("You..."), NEVER detached 3rd-person ("The learner..."). Highlight what worked well and give concise, actionable tips.
+7. If the learner's response is genuinely unclear, incomplete phrasing, or ambiguous such that correctness cannot be reliably judged, set outcome="ambiguous" and provide a clear uncertaintyNote explaining what needs clarification — do NOT unfairly penalize.
+8. Identify specific misconceptions (label, description, severity: "low" | "medium" | "high") only when the learner explicitly exhibits flawed reasoning.
+9. ${
     params.isUnexecutedCodeAdvisory
       ? `CRITICAL HONESTY RULE: This code was NOT executed in a runtime (${params.sandboxUnavailabilityReason ?? 'no runnable test harness or runtime'}). Clearly describe your evaluation as an AI static code review, and NEVER claim the code ran or passed automated tests.`
       : 'Never fabricate execution results or external tool outputs.'
   }
-8. Return ONLY valid JSON matching the schema.`;
+10. Return ONLY valid JSON matching the schema.`;
 
   let lastValidationError: string | undefined;
 

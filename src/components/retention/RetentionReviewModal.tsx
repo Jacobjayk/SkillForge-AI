@@ -25,10 +25,72 @@ import { classifyScheduleStatus } from '../../utils/retention';
 interface RetentionReviewModalProps {
   open: boolean;
   schedules: ReviewSchedule[];
+  attempts?: ReviewAttempt[];
   initialScheduleId?: string | null;
   onClose: () => void;
   onWorkspaceRefresh: () => Promise<void>;
   onOpenRetentionStudio?: () => void;
+}
+
+function getPromptCacheKey(scheduleId: string, format: ReviewFormat): string {
+  return `skillforge:retention-prompt:${scheduleId}:${format}`;
+}
+
+function getDraftCacheKey(scheduleId: string, format: ReviewFormat): string {
+  return `skillforge:retention-draft:${scheduleId}:${format}`;
+}
+
+function readCachedPrompt(
+  scheduleId: string,
+  format: ReviewFormat
+): ReviewPrompt | null {
+  try {
+    const raw = window.localStorage.getItem(getPromptCacheKey(scheduleId, format));
+    if (!raw) return null;
+    const parsed = JSON.parse(raw) as ReviewPrompt;
+    return parsed && typeof parsed.prompt === 'string' ? parsed : null;
+  } catch {
+    return null;
+  }
+}
+
+function writeCachedPrompt(
+  scheduleId: string,
+  format: ReviewFormat,
+  data: ReviewPrompt
+): void {
+  try {
+    window.localStorage.setItem(
+      getPromptCacheKey(scheduleId, format),
+      JSON.stringify(data)
+    );
+  } catch {
+    // ignore storage quota errors
+  }
+}
+
+function readCachedDraft(scheduleId: string, format: ReviewFormat): string {
+  try {
+    return window.localStorage.getItem(getDraftCacheKey(scheduleId, format)) ?? '';
+  } catch {
+    return '';
+  }
+}
+
+function writeCachedDraft(
+  scheduleId: string,
+  format: ReviewFormat,
+  value: string
+): void {
+  try {
+    if (value.trim()) {
+      window.localStorage.setItem(getDraftCacheKey(scheduleId, format), value);
+    } else {
+      window.localStorage.removeItem(getDraftCacheKey(scheduleId, format));
+    }
+  } catch {
+    // ignore
+  }
 }
 
 interface SubmissionOutcome {
@@ -42,6 +104,7 @@ interface SubmissionOutcome {
 export function RetentionReviewModal({
   open,
   schedules,
+  attempts = [],
   initialScheduleId,
   onClose,
   onWorkspaceRefresh,
@@ -56,6 +119,7 @@ export function RetentionReviewModal({
   const [submitting, setSubmitting] = useState(false);
   const [outcome, setOutcome] = useState<SubmissionOutcome | null>(null);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
+  const [historyOpen, setHistoryOpen] = useState(false);
 
   const sortedSchedules = [...schedules].sort((a, b) =>
     a.nextDueAt.localeCompare(b.nextDueAt)
@@ -92,6 +156,18 @@ export function RetentionReviewModal({
     if (!open || !selectedScheduleId) return;
     let cancelled = false;
 
+    // Cache-first: reuse the already-generated prompt for this (schedule, mode)
+    // so reopening the modal never wastes tokens or swaps the problem unexpectedly.
+    const cached = readCachedPrompt(selectedScheduleId, format);
+    if (cached) {
+      setPromptData(cached);
+      setLearnerAnswer(readCachedDraft(selectedScheduleId, format));
+      setOutcome(null);
+      setErrorMsg(null);
+      setLoadingPrompt(false);
+      return;
+    }
+
     const loadPrompt = async () => {
       setLoadingPrompt(true);
       setErrorMsg(null);
@@ -102,8 +178,9 @@ export function RetentionReviewModal({
           format
         );
         if (!cancelled) {
+          writeCachedPrompt(selectedScheduleId, format, res);
           setPromptData(res);
-          setLearnerAnswer('');
+          setLearnerAnswer(readCachedDraft(selectedScheduleId, format));
         }
       } catch (err) {
         if (!cancelled) {
@@ -123,6 +200,12 @@ export function RetentionReviewModal({
       cancelled = true;
     };
   }, [open, selectedScheduleId, format]);
+
+  // Persist draft while typing so closing/reopening preserves unfinished work
+  useEffect(() => {
+    if (!open || !selectedScheduleId || outcome) return;
+    writeCachedDraft(selectedScheduleId, format, learnerAnswer);
+  }, [open, selectedScheduleId, format, learnerAnswer, outcome]);
 
   if (!open) return null;
 
@@ -348,6 +431,12 @@ export function RetentionReviewModal({
                                 promptData.scheduleId,
                                 format
                               );
+                              writeCachedPrompt(
+                                promptData.scheduleId,
+                                format,
+                                fresh
+                              );
+                              writeCachedDraft(promptData.scheduleId, format, '');
                               setPromptData(fresh);
                               setLearnerAnswer('');
                             } finally {
@@ -458,6 +547,15 @@ export function RetentionReviewModal({
                           </span>
                         </div>
 
+                        <div className="p-3 rounded-lg border border-white/10 bg-[#0B0E14] space-y-1">
+                          <div className="text-[11px] font-medium text-slate-400">
+                            Your Submitted Answer
+                          </div>
+                          <p className="text-xs text-slate-200 whitespace-pre-wrap leading-relaxed">
+                            {outcome.attempt.learnerAnswer}
+                          </p>
+                        </div>
+
                         <p className="text-xs text-slate-200 leading-relaxed">
                           {outcome.attempt.feedback}
                         </p>
@@ -514,6 +612,17 @@ export function RetentionReviewModal({
                         </div>
 
                         <div className="flex flex-wrap items-center justify-end gap-3 pt-1">
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setLearnerAnswer(outcome.attempt.learnerAnswer);
+                              setOutcome(null);
+                            }}
+                            className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-lg border border-blue-500/40 bg-blue-500/10 hover:bg-blue-500/20 text-blue-200 text-xs font-medium"
+                          >
+                            <RefreshCw className="w-3.5 h-3.5" />
+                            <span>Retry &amp; Refine Answer</span>
+                          </button>
                           {onOpenRetentionStudio && (
                             <button
                               type="button"
@@ -536,6 +645,61 @@ export function RetentionReviewModal({
                         </div>
                       </div>
                     )}
+
+                    {/* Previous Attempts History for this Competency */}
+                    {(() => {
+                      const historyForSchedule = attempts
+                        .filter(
+                          (a) =>
+                            a.scheduleId === selectedScheduleId ||
+                            (activeSchedule &&
+                              a.competencyId === activeSchedule.competencyId)
+                        )
+                        .slice()
+                        .reverse();
+                      if (historyForSchedule.length === 0) return null;
+                      return (
+                        <div className="pt-2 border-t border-white/8 space-y-2">
+                          <button
+                            type="button"
+                            onClick={() => setHistoryOpen((v) => !v)}
+                            className="text-xs font-medium text-slate-400 hover:text-slate-200"
+                          >
+                            {historyOpen ? 'Hide' : 'Show'} Previous Attempts (
+                            {historyForSchedule.length})
+                          </button>
+                          {historyOpen && (
+                            <div className="space-y-2 max-h-56 overflow-y-auto pr-1">
+                              {historyForSchedule.map((att, idx) => (
+                                <div
+                                  key={att.id}
+                                  className="p-3 rounded-lg border border-white/8 bg-[#0B0E14] text-xs space-y-1.5"
+                                >
+                                  <div className="flex items-center justify-between gap-2">
+                                    <span className="font-medium text-slate-200">
+                                      Attempt #{historyForSchedule.length - idx}{' '}
+                                      · {att.passed ? 'Passed' : 'Needs Review'}{' '}
+                                      ({att.scorePercent}%)
+                                    </span>
+                                    <span className="text-[11px] text-slate-500">
+                                      {new Date(att.createdAt).toLocaleDateString()}
+                                    </span>
+                                  </div>
+                                  <div className="text-slate-300 whitespace-pre-wrap">
+                                    <span className="text-slate-500">Your answer: </span>
+                                    {att.learnerAnswer}
+                                  </div>
+                                  <div className="text-slate-400">
+                                    <span className="text-slate-500">Feedback: </span>
+                                    {att.feedback}
+                                  </div>
+                                </div>
+                              ))}
+                            </div>
+                          )}
+                        </div>
+                      );
+                    })()}
                   </div>
                 )
               )}

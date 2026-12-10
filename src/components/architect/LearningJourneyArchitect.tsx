@@ -342,22 +342,109 @@ export function LearningJourneyArchitect({
                         {diagnosticState.collectedProfile.subject}
                       </span>
                     </div>
-                    <div>
-                      <span className="text-slate-400">Weekly Pace: </span>
-                      <span className="text-slate-100 font-mono tabular-nums">
-                        {diagnosticState.collectedProfile.weeklyHours} hrs/wk
-                      </span>
+                    <div className="flex items-center gap-2 flex-wrap">
+                      <label
+                        htmlFor="diagnostic-weekly-hours"
+                        className="text-slate-400"
+                      >
+                        Weekly Pace:
+                      </label>
+                      <div className="inline-flex items-center gap-1">
+                        <button
+                          type="button"
+                          aria-label="Decrease weekly hours"
+                          onClick={() =>
+                            setDiagnosticState((prev) =>
+                              prev
+                                ? {
+                                    ...prev,
+                                    collectedProfile: {
+                                      ...prev.collectedProfile,
+                                      weeklyHours: Math.max(
+                                        1,
+                                        prev.collectedProfile.weeklyHours - 1
+                                      ),
+                                    },
+                                  }
+                                : prev
+                            )
+                          }
+                          disabled={loadingDiagnostic || generatingCurriculum}
+                          className="w-6 h-6 rounded border border-white/12 bg-white/[0.04] hover:bg-white/[0.1] disabled:opacity-40 text-slate-200 flex items-center justify-center"
+                        >
+                          −
+                        </button>
+                        <input
+                          id="diagnostic-weekly-hours"
+                          type="number"
+                          min={1}
+                          max={60}
+                          value={diagnosticState.collectedProfile.weeklyHours}
+                          disabled={loadingDiagnostic || generatingCurriculum}
+                          onChange={(e) => {
+                            const parsed = Number(e.target.value);
+                            if (!Number.isFinite(parsed)) return;
+                            const clamped = Math.max(
+                              1,
+                              Math.min(60, Math.round(parsed))
+                            );
+                            setDiagnosticState((prev) =>
+                              prev
+                                ? {
+                                    ...prev,
+                                    collectedProfile: {
+                                      ...prev.collectedProfile,
+                                      weeklyHours: clamped,
+                                    },
+                                  }
+                                : prev
+                            );
+                          }}
+                          className="w-12 rounded border border-white/12 bg-[#0B0E14] px-1.5 py-0.5 text-center font-mono tabular-nums text-slate-100 focus:border-blue-500 focus:outline-none"
+                        />
+                        <button
+                          type="button"
+                          aria-label="Increase weekly hours"
+                          onClick={() =>
+                            setDiagnosticState((prev) =>
+                              prev
+                                ? {
+                                    ...prev,
+                                    collectedProfile: {
+                                      ...prev.collectedProfile,
+                                      weeklyHours: Math.min(
+                                        60,
+                                        prev.collectedProfile.weeklyHours + 1
+                                      ),
+                                    },
+                                  }
+                                : prev
+                            )
+                          }
+                          disabled={loadingDiagnostic || generatingCurriculum}
+                          className="w-6 h-6 rounded border border-white/12 bg-white/[0.04] hover:bg-white/[0.1] disabled:opacity-40 text-slate-200 flex items-center justify-center"
+                        >
+                          +
+                        </button>
+                        <span className="text-slate-400 ml-0.5">hrs/wk</span>
+                      </div>
                     </div>
                     <div>
                       <span className="text-slate-400">Experience: </span>
                       <span className="text-slate-100">
-                        {diagnosticState.collectedProfile.currentExperience}
+                        {diagnosticState.collectedProfile.currentExperience
+                          .replace(/_/g, ' ')
+                          .replace(/^\w/, (c) => c.toUpperCase())}
                       </span>
                     </div>
                     <div>
                       <span className="text-slate-400">Target: </span>
                       <span className="text-slate-100">
-                        {diagnosticState.collectedProfile.desiredProficiency}
+                        {diagnosticState.collectedProfile.desiredProficiency
+                          .replace(/_/g, ' ')
+                          .replace(/\b\w/g, (c) => c.toUpperCase())
+                          .replace(/\bAi\b/g, 'AI')
+                          .replace(/\bApi\b/g, 'API')}
                       </span>
                     </div>
                   </div>
@@ -366,6 +453,7 @@ export function LearningJourneyArchitect({
 
               {diagnosticState?.followUpSuggestions &&
                 diagnosticState.followUpSuggestions.length > 0 &&
+                !diagnosticState.readyToGenerateCurriculum &&
                 !loadingDiagnostic &&
                 !generatingCurriculum && (
                   <div className="flex flex-wrap gap-2">
@@ -379,6 +467,18 @@ export function LearningJourneyArchitect({
                         {s}
                       </button>
                     ))}
+                  </div>
+                )}
+
+              {diagnosticState?.readyToGenerateCurriculum &&
+                !loadingDiagnostic &&
+                !generatingCurriculum && (
+                  <div className="rounded-lg border border-emerald-500/30 bg-emerald-500/10 px-3.5 py-2.5 text-xs text-emerald-200 flex items-center justify-between gap-3">
+                    <span>
+                      Diagnostic profile calibrated. Click{' '}
+                      <strong className="text-emerald-100">Generate Curriculum</strong>{' '}
+                      to build your personalized learning path.
+                    </span>
                   </div>
                 )}
 
@@ -483,7 +583,14 @@ export function LearningJourneyArchitect({
                     Estimated: {draftPath.suggestedDurationWeeks} weeks
                   </span>
                   <span aria-hidden="true">·</span>
-                  <span>Target: {draftPath.desiredProficiency}</span>
+                  <span>
+                    Target:{' '}
+                    {draftPath.desiredProficiency
+                      .replace(/_/g, ' ')
+                      .replace(/\b\w/g, (c) => c.toUpperCase())
+                      .replace(/\bAi\b/g, 'AI')
+                      .replace(/\bApi\b/g, 'API')}
+                  </span>
                   {draftPath.expectedCoverage && (
                     <>
                       <span aria-hidden="true">·</span>

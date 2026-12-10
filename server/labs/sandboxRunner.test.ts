@@ -15,12 +15,21 @@ test('sandboxRunner passes valid JavaScript solution and reports granular failur
   const jsEx = findExerciseById('lab-js-token-bucket');
   assert.ok(jsEx, 'lab-js-token-bucket exercise should exist');
 
+  // Starter skeleton must NOT already pass (learner must implement the solution)
+  const starterRes = await executeLabInSandbox({
+    submissionId: 'sub-js-starter',
+    exerciseId: jsEx.id,
+    language: 'javascript',
+    files: jsEx.starterFiles,
+  });
+  assert.equal(starterRes.passed, false);
+
   // Reference working solution
   const passRes = await executeLabInSandbox({
     submissionId: 'sub-js-pass',
     exerciseId: jsEx.id,
     language: 'javascript',
-    files: jsEx.starterFiles,
+    files: jsEx.referenceFiles ?? jsEx.starterFiles,
   });
 
   assert.equal(passRes.status, 'passed');
@@ -70,7 +79,7 @@ test('sandboxRunner executes TypeScript and Python solutions in isolated subproc
     submissionId: 'sub-ts-pass',
     exerciseId: tsEx.id,
     language: 'typescript',
-    files: tsEx.starterFiles,
+    files: tsEx.referenceFiles ?? tsEx.starterFiles,
   });
   assert.equal(tsRes.status, 'passed');
   assert.equal(tsRes.passedTests, 4);
@@ -79,7 +88,7 @@ test('sandboxRunner executes TypeScript and Python solutions in isolated subproc
     submissionId: 'sub-py-pass',
     exerciseId: pyEx.id,
     language: 'python',
-    files: pyEx.starterFiles,
+    files: pyEx.referenceFiles ?? pyEx.starterFiles,
   });
   assert.equal(pyRes.status, 'passed');
   assert.equal(pyRes.passedTests, 4);

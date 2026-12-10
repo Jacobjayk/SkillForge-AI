@@ -262,7 +262,10 @@ test('BYOK API routes work end-to-end without GEMINI_API_KEY and route existing 
   let mockMode: 'ok' | 'malformed' = 'ok';
   const mockFetch: typeof fetch = async (_input, init) => {
     const bodyText = String(init?.body ?? '');
-    if (bodyText.includes('"status":"ok"')) {
+    if (
+      bodyText.includes('\\"status\\":\\"ok\\"') ||
+      bodyText.includes('"status":"ok"')
+    ) {
       return mockJsonResponse({
         model: 'gpt-4o-mini',
         choices: [{ message: { content: '{"status":"ok"}' } }],

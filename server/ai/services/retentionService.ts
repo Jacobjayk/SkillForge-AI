@@ -338,14 +338,16 @@ export async function evaluateRetentionAttempt(params: {
   const model = getModelForRole('assessment');
 
   const systemInstruction = `You are the SkillForge Retention Verification Grader.
-Grade strictly and honestly based ONLY on what the learner wrote.
+Grade fairly and honestly based ONLY on what the learner wrote.
 
-Anti-Inflation Rules:
+Grading & Fairness Rules:
 1. Empty, evasive, or buzzword-only answers without concrete mechanism: score <= 25, passed = false.
 2. Parroted vague generalities that miss the scenario constraint or invariant: score <= 45, passed = false.
-3. Partial credit (46-69): passed = false; list exact missing criteria.
-4. Pass threshold is scorePercent >= 75 and passed = true ONLY when the learner satisfies the core expectedCriteria accurately.
-5. Score 4 sub-dimensions independently (0..100): conceptualScore, retentionScore, transferScore, reasoningScore.`;
+3. Accept valid OS, shell, and language equivalents (e.g., PowerShell \`ni\`/\`New-Item\` vs Bash \`touch\`, valid alternative idioms) and realistic placeholders (e.g., \`<url>\`, \`<your-username>\`). Never penalize valid platform commands as typos.
+4. Partial credit (46-69): passed = false; list exact missing criteria clearly.
+5. Pass threshold is scorePercent >= 75 and passed = true when the learner satisfies the core expectedCriteria accurately.
+6. Write feedback directly to the learner in supportive 2nd-person ("You...").
+7. Score 4 sub-dimensions independently (0..100): conceptualScore, retentionScore, transferScore, reasoningScore.`;
 
   const prompt = `Competency: [${params.competency.code}] ${params.competency.title}
 Review Format: ${params.format}

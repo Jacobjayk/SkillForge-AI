@@ -56,6 +56,14 @@ export interface AIResponse {
     totalTokens?: number;
     providerReportedCostUsd?: number;
   };
+  fallbackMeta?: {
+    requestedProvider: AIProviderType;
+    requestedModel: string;
+    fallbackUsed: boolean;
+    fallbackReason: string | null;
+    attemptNumber: number;
+    ambiguousOutcome?: boolean;
+  };
 }
 
 export interface ResolvedProviderConfig {

@@ -34,17 +34,23 @@ function extractClassName(text: string): string | null {
 }
 
 function extractFunctionName(text: string): string | null {
-  const fromQuoted = extractBacktickOrQuotedSymbol(
-    text,
-    /^[a-z_][a-zA-Z0-9_]{2,}$/
-  );
-  if (fromQuoted && !/^(str|int|float|bool|list|dict|true|false|null|none|main|init|self|async|await|json|http|yaml|env)$/i.test(fromQuoted)) {
-    return fromQuoted;
+  const isReservedOrDunder = (name: string) =>
+    /^__.*__$/.test(name) ||
+    /^(str|int|float|bool|list|dict|true|false|null|none|main|init|self|async|await|json|http|yaml|env)$/i.test(
+      name
+    );
+  const quoted = text.match(/['"`]([A-Za-z_][A-Za-z0-9_]*)['"`]/g) ?? [];
+  for (const raw of quoted) {
+    const clean = raw.slice(1, -1);
+    if (/^[a-z_][a-zA-Z0-9_]{2,}$/.test(clean) && !isReservedOrDunder(clean)) {
+      return clean;
+    }
   }
   const fnMatch = text.match(
     /\b(?:function|method|def|handler|endpoint)\s+(?:named|called)?\s*['"`]?([a-z_][a-zA-Z0-9_]{2,})['"`]?/i
   );
-  return fnMatch?.[1] ?? null;
+  const candidate = fnMatch?.[1] ?? null;
+  return candidate && !isReservedOrDunder(candidate) ? candidate : null;
 }
 
 function toSnakeCase(raw: string): string {
@@ -80,7 +86,14 @@ function normalizeTodoSteps(
 ): string[] {
   const cleaned = (instructions ?? [])
     .map((s) => s.replace(/^Partial credit:\s*/i, '').trim())
-    .filter((s) => s.length >= 6 && !/^partial credit/i.test(s))
+    .filter(
+      (s) =>
+        s.length >= 6 &&
+        !/^partial credit/i.test(s) &&
+        !/^(?:no errors\b|throws? no error|compiles cleanly|runs without error|passes? all checks?)/i.test(
+          s
+        )
+    )
     .slice(0, 4);
 
   if (cleaned.length >= 2) return cleaned;
@@ -101,13 +114,13 @@ function normalizeTodoSteps(
 }
 
 function buildPythonScaffold(input: GuidedStarterCodeInput): string {
-  const combined = `${input.subject ?? ''} ${input.lessonTitle ?? ''} ${input.title} ${input.prompt}`;
-  const lower = combined.toLowerCase();
+  const combined = `${input.lessonTitle ?? ''} ${input.title} ${input.prompt}`;
+  const taskOnlyLower = combined.toLowerCase();
   const steps = normalizeTodoSteps(input.instructions, input.prompt);
 
-  const isPydantic = /\b(pydantic|basemodel|validationerror|field\()\b/.test(lower);
-  const isFastApi = /\b(fastapi|apirouter|@app\.|httpexception|depends)\b/.test(lower);
-  const isAsync = /\b(asyncio|async def|await|coroutine|gather)\b/.test(lower);
+  const isPydantic = /\b(pydantic|basemodel|validationerror|field\()\b/.test(taskOnlyLower);
+  const isFastApi = /\b(fastapi|apirouter|@app\.|httpexception|depends)\b/.test(taskOnlyLower);
+  const isAsync = /\b(asyncio|async def|await|coroutine|gather)\b/.test(taskOnlyLower);
 
   if (isPydantic) {
     const modelName = extractClassName(combined) ?? 'PayloadModel';

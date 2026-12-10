@@ -3,6 +3,8 @@ import assert from 'node:assert/strict';
 import {
   CurriculumOutlineSchema,
   ExpandedModuleSchema,
+  generateCurriculumOutline,
+  generateStructuredCurriculum,
 } from '../curriculumService';
 import { safeJsonParse } from '../../client';
 import { executeWithZodValidation } from '../../validation';
@@ -338,4 +340,461 @@ test('executeWithZodValidation normalizes nested snake_case keys and unwraps sin
   assert.equal(result.assistantReply, 'Ready to build your path.');
   assert.equal(result.readyToGenerateCurriculum, true);
   assert.equal(result.collectedProfile.weeklyHours, 5);
+});
+
+test('CurriculumOutlineSchema unwraps multi-key nested curriculum containers and object-map/weeks milestones', () => {
+  const multiKeyWrapped = {
+    meta: { generator: 'gpt-oss-20b' },
+    curriculum: {
+      title: 'FastAPI for AI Engineering',
+      subject: 'FastAPI',
+      overallObjective: 'Build and deploy AI-powered FastAPI services with confidence.',
+      startingProficiency: 'Intermediate Python',
+      desiredProficiency: 'Production FastAPI',
+      suggestedDurationWeeks: 1,
+      weeks: [
+        {
+          title: 'Week 1: Core FastAPI & Pydantic',
+          modules: [
+            {
+              title: 'Routing & Schemas',
+              lessonOutlines: [{ title: 'First FastAPI Endpoint' }],
+            },
+          ],
+        },
+      ],
+    },
+  };
+
+  const parsed = CurriculumOutlineSchema.parse(multiKeyWrapped);
+  assert.equal(parsed.milestones.length, 1);
+  assert.equal(parsed.milestones[0].title, 'Week 1: Core FastAPI & Pydantic');
+  assert.equal(parsed.milestones[0].modules[0].lessonOutlines[0].title, 'First FastAPI Endpoint');
+});
+
+test('safeJsonParse repairs unescaped newlines, invalid backslash escapes, inner triple backticks, and truncated closing brackets', () => {
+  const withRawNewlinesAndEscapes = '```json\n{\n  "title": "FastAPI",\n  "code": "from pydantic import BaseModel\nclass Q(BaseModel):\n    pat: str = \'\\d+\'\n    doc: str = ```inline```"\n}\n```';
+  const repaired = safeJsonParse<{ title: string; code: string }>(
+    withRawNewlinesAndEscapes,
+    'RepairTest'
+  );
+  assert.equal(repaired.title, 'FastAPI');
+  assert.match(repaired.code, /class Q\(BaseModel\):/);
+
+  const truncated = '{"lessons":[{"title":"Intro","summary":"Learn FastAPI basics."';
+  const recovered = safeJsonParse<{ lessons: Array<{ title: string; summary: string }> }>(
+    truncated,
+    'TruncatedTest'
+  );
+  assert.equal(recovered.lessons[0].title, 'Intro');
+  assert.equal(recovered.lessons[0].summary, 'Learn FastAPI basics.');
+});
+
+test('generateStructuredCurriculum expands only Module 1 upfront, marks Module 2 pending JIT, and degrades gracefully if Pass B fails', async () => {
+  const twoModuleOutline = {
+    title: 'FastAPI for AI Engineering',
+    subject: 'FastAPI',
+    overallObjective: 'Build FastAPI APIs for AI services.',
+    startingProficiency: 'Intermediate Python',
+    desiredProficiency: 'Practical Production Readiness',
+    suggestedDurationWeeks: 1,
+    prerequisites: [],
+    completionCriteria: ['Complete all modules'],
+    competencies: [
+      { code: 'F1', title: 'FastAPI Routing', description: 'Build endpoints.' },
+      { code: 'F2', title: 'Pydantic Validation', description: 'Validate payloads.' },
+    ],
+    milestones: [
+      {
+        title: 'Foundations',
+        outcome: 'Build and validate API endpoints.',
+        completionCriteria: ['Pass module quizzes'],
+        estimatedHours: 8,
+        modules: [
+          {
+            moduleCode: 'M1',
+            title: 'FastAPI Basics',
+            rationale: 'Core routing concepts.',
+            curriculumTier: 'essential',
+            prerequisiteModuleCodes: [],
+            estimatedMinutes: 60,
+            format: 'coding_and_debugging',
+            competencyCodes: ['F1'],
+            practicalAssignmentTitle: 'First Route',
+            practicalAssignmentScenario: 'Build a health route.',
+            lessonOutlines: [
+              {
+                title: 'Routing Essentials',
+                estimatedMinutes: 8,
+                format: 'coding_and_debugging',
+                objectiveStatement: 'Build a GET route in FastAPI.',
+                measurableCriteria: 'Returns HTTP 200 JSON.',
+                keyTopics: ['FastAPI', 'GET route'],
+                prerequisites: [],
+              },
+              {
+                title: 'Path & Query Parameters',
+                estimatedMinutes: 10,
+                format: 'coding_and_debugging',
+                objectiveStatement: 'Extract typed path and query parameters in FastAPI.',
+                measurableCriteria: 'Parses item_id int and q optional string.',
+                keyTopics: ['Path params', 'Query params'],
+                prerequisites: ['Routing Essentials'],
+              },
+            ],
+          },
+          {
+            moduleCode: 'M2',
+            title: 'Pydantic Models',
+            rationale: 'Request validation.',
+            curriculumTier: 'essential',
+            prerequisiteModuleCodes: ['M1'],
+            estimatedMinutes: 60,
+            format: 'coding_and_debugging',
+            competencyCodes: ['F2'],
+            practicalAssignmentTitle: 'Payload Validator',
+            practicalAssignmentScenario: 'Validate request JSON.',
+            lessonOutlines: [
+              {
+                title: 'BaseModel & Field Rules',
+                estimatedMinutes: 25,
+                format: 'coding_and_debugging',
+                objectiveStatement: 'Define validated request models.',
+                measurableCriteria: 'Rejects invalid top_k values.',
+                keyTopics: ['Pydantic', 'BaseModel'],
+                prerequisites: ['Routing Essentials'],
+              },
+            ],
+          },
+        ],
+      },
+    ],
+    capstoneProject: {
+      title: 'AI Service',
+      description: 'Build and deploy a validated FastAPI AI service.',
+      realWorldScenario: 'Serve structured LLM responses behind a FastAPI microservice.',
+      requirements: ['Validated Pydantic request and response schemas', 'Tested endpoints'],
+      evaluationCriteria: ['All endpoints tested', 'Invalid payloads return 422'],
+    },
+  };
+
+  let outlineCalls = 0;
+  let passBCalls = 0;
+  const happyStubClient = {
+    models: {
+      generateContent: async (req: Record<string, unknown>) => {
+        const promptText = String(req.contents ?? '');
+        if (promptText.includes('Determine the expected technical topic checklist')) {
+          return {
+            text: JSON.stringify({
+              essentialTopics: ['Routing', 'Pydantic Validation'],
+              enrichmentTopics: ['OpenTelemetry'],
+            }),
+          };
+        }
+        if (promptText.includes('Architect the Pass-A Curriculum Outline')) {
+          outlineCalls++;
+          return { text: JSON.stringify(twoModuleOutline) };
+        }
+        passBCalls++;
+        return {
+          text: JSON.stringify({
+            practicalAssignment: {
+              title: 'First Route',
+              scenario: 'Build a health route.',
+              deliverables: ['main.py'],
+              acceptanceCriteria: ['Returns 200'],
+            },
+            lessons: [
+              {
+                title: 'Routing Essentials',
+                estimatedMinutes: 8,
+                format: 'coding_and_debugging',
+                objectiveStatement: 'Build a GET route in FastAPI.',
+                measurableCriteria: 'Returns HTTP 200 JSON.',
+                prerequisites: [],
+                motivation: 'Routes map URLs to Python functions.',
+                problemSolved: 'Avoids manual URL parsing.',
+                relationToPrevious: 'Builds on Python basics.',
+                conceptualExplanation: 'Think of @app.get as a receptionist directing incoming web traffic.',
+                internalMechanics: '1. Match path.\n2. Run function.\n3. Return JSON.',
+                whenToUse: 'Use for read-only HTTP endpoints.',
+                commonMistakes: ['Forgetting the leading slash'],
+                practicalApplications: ['Health checks'],
+                tradeoffsAndAlternatives: [
+                  { approach: 'FastAPI decorator', pros: 'Concise', cons: 'Framework bound', whenToUse: 'Default' },
+                ],
+                diagramTitle: 'Route Flow',
+                diagramNodes: [
+                  { id: 'n1', label: 'Client', role: 'Sends GET' },
+                  { id: 'n2', label: 'Handler', role: 'Returns JSON' },
+                ],
+                diagramEdges: [{ from: 'n1', to: 'n2', label: 'calls' }],
+                codeExampleTitle: 'Minimal GET Route',
+                codeExampleLanguage: 'python',
+                codeExampleCode: 'from fastapi import FastAPI\napp = FastAPI()',
+                codeExampleExplanation: 'Creates an app instance.',
+                practicalDemonstration: 'Run uvicorn and curl /health.',
+                exerciseTitle: 'Health Endpoint',
+                exercisePrompt: 'Write a GET /health handler.',
+                exerciseAcceptanceCriteria: ['Returns status ok'],
+                exerciseHints: ['Use @app.get("/health")'],
+                summary: 'Use @app.get for read routes.',
+                acceptanceCriteria: ['Returns JSON'],
+              },
+            ],
+            moduleAssessmentQuestions: [
+              {
+                type: 'conceptual_explanation',
+                difficulty: 'foundational',
+                prompt: 'Explain what @app.get does in FastAPI.',
+                options: [],
+                correctOptionIds: [],
+                expectedCriteria: ['Explains route registration'],
+                rubric: 'Clear explanation.',
+                maxPoints: 100,
+              },
+            ],
+          }),
+        };
+      },
+    },
+  };
+
+  const result = await generateStructuredCurriculum({
+    userId: 'user-jit-test',
+    diagnosticProfile: {
+      subject: 'FastAPI',
+      learningObjective: 'Build FastAPI AI APIs',
+      currentExperience: 'Intermediate Python scripting, no web apps yet',
+      desiredProficiency: 'Practical Production Readiness',
+      existingKnowledge: ['Python scripts'],
+      practicalOutcomes: ['Deploy AI APIs'],
+      preferredApproach: 'hands_on_first',
+      weeklyHours: 2,
+    },
+    rawGoalPrompt: 'Quick 1-week FastAPI crash course',
+    client: happyStubClient,
+  });
+
+  // Pass A (1 call) + ONLY Lesson 1 of Module 1 (1 call); M1 Lesson 2 & Module 2 stay JIT pending!
+  assert.equal(outlineCalls, 1);
+  assert.equal(passBCalls, 1);
+  const mods = result.learningPath.milestones[0].modules;
+  assert.equal(mods.length, 2);
+  assert.equal(mods[0].lessons.length, 2);
+  assert.notEqual(mods[0].lessons[0].generatedByModel, 'outline_pending_expansion');
+  assert.equal(mods[0].lessons[1].generatedByModel, 'outline_pending_expansion');
+  assert.equal(mods[1].lessons[0].generatedByModel, 'outline_pending_expansion');
+  assert.equal(mods[0].lessons[0].estimatedMinutes, 8);
+  assert.equal(mods[0].lessons[1].estimatedMinutes, 10);
+  assert.equal(mods[0].estimatedMinutes, 18);
+  assert.equal(mods[1].estimatedMinutes, 25);
+  assert.equal(result.learningPath.milestones[0].estimatedHours, 1);
+
+  // Resilient degradation: if Pass B throws completely, curriculum STILL builds with outline placeholders
+  const failingPassBClient = {
+    models: {
+      generateContent: async (req: Record<string, unknown>) => {
+        const promptText = String(req.contents ?? '');
+        if (promptText.includes('Determine the expected technical topic checklist')) {
+          return {
+            text: JSON.stringify({
+              essentialTopics: ['Routing', 'Pydantic Validation'],
+              enrichmentTopics: ['OpenTelemetry'],
+            }),
+          };
+        }
+        if (promptText.includes('Architect the Pass-A Curriculum Outline')) {
+          return { text: JSON.stringify(twoModuleOutline) };
+        }
+        throw new Error('Upstream Pass B failure');
+      },
+    },
+  };
+
+  const degraded = await generateStructuredCurriculum({
+    userId: 'user-jit-fallback',
+    diagnosticProfile: {
+      subject: 'FastAPI',
+      learningObjective: 'Build FastAPI AI APIs',
+      currentExperience: 'Intermediate Python scripting, no web apps yet',
+      desiredProficiency: 'Practical Production Readiness',
+      existingKnowledge: ['Python scripts'],
+      practicalOutcomes: ['Deploy AI APIs'],
+      preferredApproach: 'hands_on_first',
+      weeklyHours: 2,
+    },
+    rawGoalPrompt: 'Quick 1-week FastAPI crash course',
+    client: failingPassBClient,
+  });
+
+  assert.equal(
+    degraded.learningPath.milestones[0].modules[0].lessons[0].generatedByModel,
+    'outline_pending_expansion'
+  );
+  assert.equal(
+    degraded.learningPath.milestones[0].modules[1].lessons[0].generatedByModel,
+    'outline_pending_expansion'
+  );
+  assert.equal(
+    degraded.learningPath.milestones[0].modules[0].lessons[0].estimatedMinutes,
+    8
+  );
+  assert.equal(
+    degraded.learningPath.milestones[0].modules[0].estimatedMinutes,
+    18
+  );
+  assert.equal(degraded.learningPath.milestones[0].estimatedHours, 1);
+});
+
+test('CurriculumOutlineSchema preserves large Dometrain-style micro-lesson modules (> 6 lessons) without truncation', () => {
+  const denseMicroLessons = Array.from({ length: 12 }, (_, idx) => ({
+    title: `Micro-Lesson ${idx + 1}: FastAPI Skill ${idx + 1}`,
+    estimatedMinutes: 8,
+    format: 'coding_and_debugging',
+    objectiveStatement: `Implement FastAPI endpoint pattern #${idx + 1} cleanly.`,
+    measurableCriteria: `Endpoint #${idx + 1} passes sandbox assertions.`,
+    keyTopics: [`pattern_${idx + 1}`],
+    prerequisites: [],
+  }));
+
+  const parsed = CurriculumOutlineSchema.parse({
+    title: 'FastAPI Mastery',
+    subject: 'FastAPI',
+    overallObjective: 'Master practical FastAPI through atomic micro-lessons.',
+    startingProficiency: 'Python Basics',
+    desiredProficiency: 'Production APIs',
+    suggestedDurationWeeks: 6,
+    modules: [
+      {
+        title: 'Routing Deep Practice',
+        lessonOutlines: denseMicroLessons,
+      },
+    ],
+  });
+
+  assert.equal(parsed.milestones[0].modules[0].lessonOutlines.length, 12);
+});
+
+test('generateCurriculumOutline rejects undersized multi-week stubs, retries with scope feedback, and normalizes compact { title, estimatedMinutes, focus } micro-lessons', async () => {
+  const undersizedOutline = {
+    title: 'FastAPI for AI Engineering',
+    subject: 'FastAPI for AI engineering',
+    overallObjective: 'Build, test, and deploy FastAPI services for AI workloads.',
+    startingProficiency: 'Intermediate Python',
+    desiredProficiency: 'Production ready FastAPI AI engineering',
+    suggestedDurationWeeks: 6,
+    competencies: [
+      { code: 'F1', title: 'FastAPI Routing', description: 'Build async endpoints.' },
+    ],
+    milestones: [
+      {
+        title: 'FastAPI Core & Async AI Endpoints',
+        outcome: 'Build functional async FastAPI routes.',
+        modules: [
+          {
+            moduleCode: 'M1',
+            title: 'FastAPI Basics & First Endpoint',
+            rationale: 'Build a running FastAPI app and validate requests.',
+            format: 'coding_and_debugging',
+            competencyCodes: ['F1'],
+            lessonOutlines: Array.from({ length: 5 }, (_, idx) => ({
+              title: `Core Step ${idx + 1}`,
+              estimatedMinutes: 15,
+              focus: `Build and verify FastAPI step ${idx + 1}.`,
+            })),
+          },
+        ],
+      },
+    ],
+  };
+
+  const fullMultiMilestoneOutline = {
+    title: 'FastAPI for AI Engineering – Complete Hands-On Mastery',
+    subject: 'FastAPI for AI engineering',
+    overallObjective: 'Build, validate, stream, test, and deploy FastAPI AI services.',
+    startingProficiency: 'Intermediate Python',
+    desiredProficiency: 'Production ready FastAPI AI engineering',
+    suggestedDurationWeeks: 6,
+    competencies: [
+      { code: 'F1', title: 'Async Routing', description: 'Create async endpoints.' },
+      { code: 'F2', title: 'Pydantic Schemas', description: 'Validate AI payloads.' },
+      { code: 'F3', title: 'LLM Streaming & Deployment', description: 'Stream and deploy AI APIs.' },
+    ],
+    milestones: [1, 2, 3].map((msNum) => ({
+      title: `Milestone ${msNum}: Phase ${msNum}`,
+      outcome: `Ship verified FastAPI AI components for phase ${msNum}.`,
+      modules: [1, 2].map((modNum) => {
+        const modIdx = (msNum - 1) * 2 + modNum;
+        return {
+          moduleCode: `MOD${modIdx}`,
+          title: `Module ${modIdx}: Applied Skill ${modIdx}`,
+          rationale: `Implement and verify module ${modIdx} workflows.`,
+          format: 'coding_and_debugging',
+          competencyCodes: [`F${msNum}`],
+          lessonOutlines: [1, 2, 3, 4].map((lesNum) => ({
+            title: `Lesson ${modIdx}.${lesNum}`,
+            estimatedMinutes: 8,
+            focus: `Build endpoint feature ${modIdx}.${lesNum} with runtime checks.`,
+          })),
+        };
+      }),
+    })),
+  };
+
+  let callCount = 0;
+  let observedMaxOutputTokens: unknown;
+  let observedCorrectionPrompt = '';
+
+  const stubClient = {
+    models: {
+      generateContent: async (req: Record<string, unknown>) => {
+        callCount++;
+        const cfg = (req.config ?? {}) as Record<string, unknown>;
+        observedMaxOutputTokens = cfg.maxOutputTokens;
+        if (callCount === 1) {
+          return { text: JSON.stringify(undersizedOutline) };
+        }
+        observedCorrectionPrompt = String(req.contents ?? '');
+        return { text: JSON.stringify(fullMultiMilestoneOutline) };
+      },
+    },
+  };
+
+  const outline = await generateCurriculumOutline({
+    diagnosticProfile: {
+      subject: 'FastAPI for AI engineering',
+      learningObjective: 'Build, test, and deploy FastAPI AI APIs',
+      currentExperience: 'Intermediate Python scripts, no web apps yet',
+      desiredProficiency: 'Production ready FastAPI AI engineering',
+      existingKnowledge: ['Python scripts'],
+      practicalOutcomes: ['Deploy validated and streamed FastAPI AI endpoints'],
+      preferredApproach: 'hands_on_first',
+      weeklyHours: 4,
+    },
+    rawGoalPrompt: 'Learn FastAPI for AI engineering',
+    client: stubClient,
+  });
+
+  assert.equal(callCount, 2);
+  assert.equal(observedMaxOutputTokens, 8192);
+  assert.match(observedCorrectionPrompt, /incomplete for a 6-week/i);
+  assert.match(observedCorrectionPrompt, /received only 1 milestone\(s\), 1 module\(s\), and 5 micro-lesson\(s\)/i);
+  assert.equal(outline.milestones.length, 3);
+  const totalMods = outline.milestones.reduce((s, ms) => s + ms.modules.length, 0);
+  const totalLessons = outline.milestones.reduce(
+    (s, ms) => s + ms.modules.reduce((mS, m) => mS + m.lessonOutlines.length, 0),
+    0
+  );
+  assert.equal(totalMods, 6);
+  assert.equal(totalLessons, 24);
+  const firstMod = outline.milestones[0].modules[0];
+  assert.equal(firstMod.lessonOutlines[0].format, 'coding_and_debugging');
+  assert.equal(
+    firstMod.lessonOutlines[0].objectiveStatement,
+    'Build endpoint feature 1.1 with runtime checks.'
+  );
+  assert.deepEqual(firstMod.lessonOutlines[0].prerequisites, []);
+  assert.deepEqual(firstMod.lessonOutlines[1].prerequisites, ['Lesson 1.1']);
 });

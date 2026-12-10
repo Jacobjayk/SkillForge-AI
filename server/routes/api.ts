@@ -10,6 +10,7 @@ import type {
   AssessmentResponseRecord,
   CompetencyEvidence,
   DiagnosticTurnResponse,
+  DraftCurriculumVersion,
   ExplanationRequestMode,
   HumanReviewActionResponse,
   HumanReviewActor,
@@ -75,6 +76,7 @@ import {
 } from '../adaptive/practiceEvaluator';
 import {
   classifyPracticeAssistance,
+  isPracticeSessionStaleForLesson,
   mapPracticeAttemptToEvidenceSpec,
   buildPracticeExerciseFromLessonExercise,
   sanitizePracticeSessionForClient,
@@ -194,6 +196,10 @@ import {
   generateModuleAssessment,
 } from '../ai/services/assessmentService';
 import { generateStructuredCurriculum } from '../ai/services/curriculumService';
+import {
+  createDraftVersionSnapshot,
+  refineDraftCurriculum,
+} from '../ai/services/curriculumRefineService';
 import { runDiagnosticTurn } from '../ai/services/diagnosticService';
 import { generateLabHint } from '../ai/services/labHintService';
 import { enrichLessonContent } from '../ai/services/lessonService';
@@ -656,9 +662,34 @@ const UpdateProfileSchema = z.object({
 const UpdatePathSchema = z.object({
   title: z.string().trim().min(1).max(200).optional(),
   overallObjective: z.string().trim().min(1).max(1000).optional(),
+  suggestedDurationWeeks: z.number().finite().min(1).max(52).optional(),
   status: z.enum(['draft', 'active', 'completed', 'archived']).optional(),
   approve: z.boolean().optional(),
   milestones: z.array(z.any()).max(30).optional(),
+  draftVersions: z.array(z.any()).max(20).optional(),
+  activeDraftVersionId: z.string().trim().min(1).max(128).optional(),
+});
+
+const RefineDraftSchema = z.object({
+  message: z.string().trim().min(1).max(2000),
+  history: z
+    .array(
+      z.object({
+        role: z.enum(['user', 'assistant']),
+        content: z.string().max(2000),
+      })
+    )
+    .max(12)
+    .optional(),
+  baseVersionId: z.string().max(128).optional(),
+  baseDraft: z
+    .object({
+      title: z.string().trim().min(1).max(240).optional(),
+      overallObjective: z.string().trim().min(1).max(1200).optional(),
+      suggestedDurationWeeks: z.number().finite().min(1).max(52).optional(),
+      milestones: z.array(z.any()).max(20).optional(),
+    })
+    .optional(),
 });
 
 const LessonProgressSchema = z.object({
@@ -2233,6 +2264,14 @@ apiRouter.post(
       rawGoalPrompt: rawGoalPrompt.trim(),
     });
 
+    const v1 = createDraftVersionSnapshot(generated.learningPath, {
+      versionNumber: 1,
+      label: 'Initial draft',
+      summary: 'AI-generated curriculum blueprint',
+    });
+    generated.learningPath.draftVersions = [v1];
+    generated.learningPath.activeDraftVersionId = v1.id;
+
     await repo.createGoal(generated.goal);
     await repo.saveLearningPath(
       generated.learningPath,
@@ -2246,6 +2285,113 @@ apiRouter.post(
       assessment: generated.starterAssessment,
       assessments: generated.assessments,
       expectedCoverage: generated.learningPath.expectedCoverage,
+    });
+  })
+);
+
+apiRouter.post(
+  '/architect/curriculum/:pathId/refine',
+  asyncHandler(async (req, res) => {
+    const parsed = RefineDraftSchema.safeParse(req.body ?? {});
+    if (!parsed.success) {
+      res.status(400).json({
+        error: 'Invalid curriculum refine request.',
+        details: parsed.error.issues.map((i) => `${i.path.join('.')}: ${i.message}`),
+      });
+      return;
+    }
+
+    const repo = getRepositoryForRequest(req);
+    const { pathId } = req.params;
+    const snap = await repo.getSnapshot();
+    const existing = snap.learningPaths.find((p) => p.id === pathId);
+    if (!existing) {
+      res.status(404).json({ error: 'Learning path not found for active learner.' });
+      return;
+    }
+
+    const { message, history, baseVersionId, baseDraft } = parsed.data;
+    const workingPath: LearningPath = {
+      ...existing,
+      ...(baseDraft?.title ? { title: baseDraft.title } : {}),
+      ...(baseDraft?.overallObjective
+        ? { overallObjective: baseDraft.overallObjective }
+        : {}),
+      ...(typeof baseDraft?.suggestedDurationWeeks === 'number'
+        ? { suggestedDurationWeeks: baseDraft.suggestedDurationWeeks }
+        : {}),
+      ...(Array.isArray(baseDraft?.milestones) && baseDraft.milestones.length > 0
+        ? { milestones: baseDraft.milestones as LearningPath['milestones'] }
+        : {}),
+    };
+
+    const existingVersions: DraftCurriculumVersion[] =
+      Array.isArray(existing.draftVersions) && existing.draftVersions.length > 0
+        ? existing.draftVersions
+        : [
+            createDraftVersionSnapshot(existing, {
+              versionNumber: 1,
+              label: 'Initial draft',
+              summary: 'Initial curriculum blueprint',
+            }),
+          ];
+
+    const result = await refineDraftCurriculum({
+      path: workingPath,
+      message,
+      history,
+    });
+
+    if (result.mode === 'patch' && result.appliedCount > 0) {
+      const nextVersionNumber =
+        Math.max(...existingVersions.map((v) => v.versionNumber), 0) + 1;
+      const newVersion = createDraftVersionSnapshot(result.updatedPath, {
+        versionNumber: nextVersionNumber,
+        label: result.changeLabel || 'AI refinement',
+        summary: result.changeSummary || result.assistantReply.slice(0, 140),
+        basedOnVersionId:
+          baseVersionId ??
+          existing.activeDraftVersionId ??
+          existingVersions[existingVersions.length - 1]?.id,
+        changedLessonIds: result.changedLessonIds,
+        changedModuleIds: result.changedModuleIds,
+      });
+
+      const combined = [...existingVersions, newVersion];
+      const trimmedVersions =
+        combined.length > 15
+          ? [combined[0], ...combined.slice(combined.length - 14)]
+          : combined;
+
+      const saved = await repo.updateLearningPath(pathId, (current) => ({
+        ...current,
+        title: result.updatedPath.title,
+        overallObjective: result.updatedPath.overallObjective,
+        suggestedDurationWeeks: result.updatedPath.suggestedDurationWeeks,
+        milestones: result.updatedPath.milestones,
+        draftVersions: trimmedVersions,
+        activeDraftVersionId: newVersion.id,
+      }));
+
+      res.json({
+        mode: 'patch',
+        assistantReply: result.assistantReply,
+        changeLabel: newVersion.label,
+        changeSummary: newVersion.summary,
+        learningPath: saved,
+        version: newVersion,
+        changedLessonIds: result.changedLessonIds,
+        changedModuleIds: result.changedModuleIds,
+      });
+      return;
+    }
+
+    res.json({
+      mode: 'answer',
+      assistantReply: result.assistantReply,
+      learningPath: existing,
+      changedLessonIds: [],
+      changedModuleIds: [],
     });
   })
 );
@@ -2275,7 +2421,16 @@ apiRouter.put(
         ...existing,
         ...(patch.title ? { title: patch.title } : {}),
         ...(patch.overallObjective ? { overallObjective: patch.overallObjective } : {}),
+        ...(typeof patch.suggestedDurationWeeks === 'number'
+          ? { suggestedDurationWeeks: patch.suggestedDurationWeeks }
+          : {}),
         ...(patch.milestones ? { milestones: patch.milestones as LearningPath['milestones'] } : {}),
+        ...(patch.draftVersions
+          ? { draftVersions: patch.draftVersions as DraftCurriculumVersion[] }
+          : {}),
+        ...(patch.activeDraftVersionId
+          ? { activeDraftVersionId: patch.activeDraftVersionId }
+          : {}),
         ...(patch.status ? { status: patch.status } : {}),
       };
       if (patch.approve) {
@@ -2344,6 +2499,31 @@ apiRouter.post(
       openKnowledgeGaps,
     });
     await repo.saveGeneratedLesson(pathId, moduleId, lessonId, enriched);
+
+    // Abandon any unsubmitted active practice sessions for this lesson so the newly
+    // enriched challenge (or Setup Check) starts cleanly on refresh.
+    const existingSessions = await repo.listPracticeSessions({
+      learningPathId: pathId,
+      moduleId,
+      lessonId,
+      status: 'active',
+      limit: 10,
+    });
+    for (const s of existingSessions) {
+      if (s.attempts.length === 0) {
+        await repo
+          .updatePracticeSession(
+            {
+              ...s,
+              status: 'abandoned',
+              updatedAt: new Date().toISOString(),
+            },
+            { expectedVersion: s.version }
+          )
+          .catch(() => undefined);
+      }
+    }
+
     res.json(enriched);
   })
 );
@@ -5056,8 +5236,42 @@ apiRouter.get(
           : 20,
     });
 
+    let validSessions = sessions;
+    const queryPathId =
+      typeof req.query.learningPathId === 'string' ? req.query.learningPathId : undefined;
+    const queryLessonId =
+      typeof req.query.lessonId === 'string' ? req.query.lessonId : undefined;
+    if (queryPathId && queryLessonId) {
+      const snap = await repo.getSnapshot();
+      const targetLesson = snap.learningPaths
+        .find((p) => p.id === queryPathId)
+        ?.milestones.flatMap((m) => m.modules)
+        .flatMap((m) => m.lessons)
+        .find((l) => l.id === queryLessonId);
+      if (targetLesson) {
+        const filtered: typeof sessions = [];
+        for (const s of sessions) {
+          if (isPracticeSessionStaleForLesson(s, targetLesson)) {
+            await repo
+              .updatePracticeSession(
+                {
+                  ...s,
+                  status: 'abandoned',
+                  updatedAt: new Date().toISOString(),
+                },
+                { expectedVersion: s.version }
+              )
+              .catch(() => undefined);
+          } else {
+            filtered.push(s);
+          }
+        }
+        validSessions = filtered;
+      }
+    }
+
     res.json({
-      sessions: sessions.map(sanitizePracticeSessionForClient),
+      sessions: validSessions.map(sanitizePracticeSessionForClient),
     });
   })
 );
@@ -5109,8 +5323,13 @@ apiRouter.post(
     }
 
     const base = practiceContext.baseContext;
+    const lessonObj = snapshot.learningPaths
+      .find((lp) => lp.id === base.learningPathId)
+      ?.milestones.flatMap((m) => m.modules)
+      .find((m) => m.id === base.moduleId)
+      ?.lessons.find((l) => l.id === base.lessonId);
 
-    // Idempotent replay or resume existing active session unless forceNew
+    // Idempotent replay or resume existing active session unless forceNew or stale
     if (!input.forceNew) {
       const existingActive = allSessions.find(
         (s) =>
@@ -5122,12 +5341,25 @@ apiRouter.post(
           s.currentExercise !== null
       );
       if (existingActive) {
-        const resp: PracticeSessionActionResponse = {
-          session: sanitizePracticeSessionForClient(existingActive),
-          resumed: true,
-        };
-        res.json(resp);
-        return;
+        if (lessonObj && isPracticeSessionStaleForLesson(existingActive, lessonObj)) {
+          await repo
+            .updatePracticeSession(
+              {
+                ...existingActive,
+                status: 'abandoned',
+                updatedAt: new Date().toISOString(),
+              },
+              { expectedVersion: existingActive.version }
+            )
+            .catch(() => undefined);
+        } else {
+          const resp: PracticeSessionActionResponse = {
+            session: sanitizePracticeSessionForClient(existingActive),
+            resumed: true,
+          };
+          res.json(resp);
+          return;
+        }
       }
     }
 
@@ -5144,12 +5376,6 @@ apiRouter.post(
         ...s.attempts.map((a) => a.promptSummary),
       ])
       .slice(0, 8);
-
-    const lessonObj = snapshot.learningPaths
-      .find((lp) => lp.id === base.learningPathId)
-      ?.milestones.flatMap((m) => m.modules)
-      .find((m) => m.id === base.moduleId)
-      ?.lessons.find((l) => l.id === base.lessonId);
 
     const exercise =
       input.source === 'lesson_challenge' &&

@@ -7,7 +7,6 @@ import {
   BookmarkCheck,
   Brain,
   CheckCircle2,
-  ChevronDown,
   Circle,
   Code2,
   Columns2,
@@ -117,7 +116,6 @@ export function ClassroomView({
   });
   const [isDraggingSplit, setIsDraggingSplit] = useState(false);
   const [readProgress, setReadProgress] = useState(0);
-  const [deepDiveOpen, setDeepDiveOpen] = useState(false);
   const [enriching, setEnriching] = useState(false);
   const [togglingComplete, setTogglingComplete] = useState(false);
   const [tutorDrawerOpen, setTutorDrawerOpen] = useState(false);
@@ -150,6 +148,7 @@ export function ClassroomView({
     useState<PracticeBusyAction>(null);
   const [practiceError, setPracticeError] = useState<string | null>(null);
   const [practiceConflictError, setPracticeConflictError] = useState(false);
+  const [practiceReloadTick, setPracticeReloadTick] = useState(0);
   const [progressionGates, setProgressionGates] = useState<ProgressionGate[]>(
     []
   );
@@ -161,11 +160,75 @@ export function ClassroomView({
   const instructionsScrollRef = useRef<HTMLDivElement | null>(null);
   const splitContainerRef = useRef<HTMLDivElement | null>(null);
   const lastIntentKeyRef = useRef<number | null>(null);
+  const autoExpandedLessonIdsRef = useRef<Set<string>>(new Set());
+  const enrichInFlightRef = useRef<string | null>(null);
+
+  // Automatically expand outline-only (JIT) lessons once on first Classroom visit
+  useEffect(() => {
+    if (
+      !activePath?.id ||
+      !activeMod?.id ||
+      !activeLesson?.id ||
+      activeLesson.generatedByModel !== 'outline_pending_expansion' ||
+      enrichInFlightRef.current === activeLesson.id ||
+      autoExpandedLessonIdsRef.current.has(activeLesson.id)
+    ) {
+      return;
+    }
+
+    let cancelled = false;
+    const targetLessonId = activeLesson.id;
+    enrichInFlightRef.current = targetLessonId;
+    autoExpandedLessonIdsRef.current.add(targetLessonId);
+    setEnriching(true);
+    setErrorMsg(null);
+
+    apiClient
+      .enrichLesson({
+        pathId: activePath.id,
+        moduleId: activeMod.id,
+        lessonId: targetLessonId,
+      })
+      .then(async () => {
+        if (!cancelled) {
+          await onWorkspaceRefresh();
+          setPracticeReloadTick((t) => t + 1);
+        }
+      })
+      .catch((err) => {
+        if (!cancelled) {
+          setErrorMsg(
+            err instanceof Error ? err.message : 'Could not prepare lesson content.'
+          );
+        }
+      })
+      .finally(() => {
+        if (enrichInFlightRef.current === targetLessonId) {
+          enrichInFlightRef.current = null;
+        }
+        if (!cancelled) {
+          setEnriching(false);
+        }
+      });
+
+    return () => {
+      cancelled = true;
+      if (enrichInFlightRef.current === targetLessonId) {
+        enrichInFlightRef.current = null;
+      }
+      setEnriching(false);
+    };
+  }, [
+    activePath?.id,
+    activeMod?.id,
+    activeLesson?.id,
+    activeLesson?.generatedByModel,
+    onWorkspaceRefresh,
+  ]);
 
   useEffect(() => {
     setErrorMsg(null);
     setLessonTab('concept');
-    setDeepDiveOpen(false);
     setLockedModuleNotice(null);
     setReadProgress(0);
     if (instructionsScrollRef.current) {
@@ -257,7 +320,7 @@ export function ClassroomView({
     return () => {
       cancelled = true;
     };
-  }, [activePath?.id, activeMod?.id, activeLesson?.id, adaptiveCompId]);
+  }, [activePath?.id, activeMod?.id, activeLesson?.id, adaptiveCompId, practiceReloadTick]);
 
   useEffect(() => {
     if (!activePath?.id || !activeMod?.id || !activeLesson?.id) {
@@ -317,7 +380,7 @@ export function ClassroomView({
     return () => {
       cancelled = true;
     };
-  }, [activePath?.id, activeMod?.id, activeLesson?.id, adaptiveCompId]);
+  }, [activePath?.id, activeMod?.id, activeLesson?.id, adaptiveCompId, practiceReloadTick]);
 
   useEffect(() => {
     if (!activePath?.id || !activeMod?.id || !activeLesson?.id) {
@@ -503,6 +566,7 @@ export function ClassroomView({
         lessonId: activeLesson.id,
       });
       await onWorkspaceRefresh();
+      setPracticeReloadTick((t) => t + 1);
     } catch (err) {
       setErrorMsg(
         err instanceof Error ? err.message : 'Could not expand lesson content.'
@@ -1009,6 +1073,74 @@ export function ClassroomView({
     );
   };
 
+  const renderDeepDiveSections = (includeDiagram: boolean) => {
+    if (!presentation.hasDeepDiveContent && !(includeDiagram && presentation.hasDiagram)) {
+      return null;
+    }
+    return (
+      <div className="pt-5 border-t border-white/8 space-y-5">
+        {activeLesson.problemSolved && (
+          <div className="space-y-1">
+            <h3 className="text-sm font-semibold text-white">
+              Problem This Solves
+            </h3>
+            <p className="text-sm text-slate-300 leading-relaxed">
+              {activeLesson.problemSolved}
+            </p>
+          </div>
+        )}
+
+        {activeLesson.internalMechanics && (
+          <div className="space-y-2">
+            <h3 className="text-sm font-semibold text-white">
+              How It Works Step-by-Step
+            </h3>
+            <RichText text={activeLesson.internalMechanics} />
+          </div>
+        )}
+
+        {activeLesson.whenToUse && (
+          <div className="space-y-1">
+            <h3 className="text-sm font-semibold text-blue-300">
+              When to Use This
+            </h3>
+            <p className="text-sm text-slate-300 leading-relaxed">
+              {activeLesson.whenToUse}
+            </p>
+          </div>
+        )}
+
+        {(activeLesson.commonMistakes?.length ?? 0) > 0 && (
+          <div className="space-y-1.5">
+            <h3 className="text-sm font-semibold text-amber-300">
+              Common Pitfalls to Avoid
+            </h3>
+            <ul className="list-disc pl-5 text-sm text-slate-300 space-y-1.5">
+              {activeLesson.commonMistakes!.map((m, i) => (
+                <li key={i}>{renderInline(m)}</li>
+              ))}
+            </ul>
+          </div>
+        )}
+
+        {activeLesson.relationToPrevious && (
+          <div className="space-y-1">
+            <h3 className="text-sm font-semibold text-slate-200">
+              Connection to Prior Concepts
+            </h3>
+            <p className="text-sm text-slate-300 leading-relaxed">
+              {activeLesson.relationToPrevious}
+            </p>
+          </div>
+        )}
+
+        {includeDiagram && presentation.hasDiagram && (
+          <div className="pt-3 border-t border-white/8">{renderDiagram()}</div>
+        )}
+      </div>
+    );
+  };
+
   const renderConceptContent = () => (
     <div className="space-y-6">
       <div className="space-y-2 max-w-[68ch]">
@@ -1025,86 +1157,7 @@ export function ClassroomView({
         <RichText text={activeLesson.conceptualExplanation} />
       </div>
 
-      {presentation.hasDeepDiveContent && (
-        <div className="pt-5 border-t border-white/8 space-y-4">
-          <button
-            type="button"
-            aria-expanded={deepDiveOpen}
-            onClick={() => setDeepDiveOpen((v) => !v)}
-            className="inline-flex items-center gap-2 text-sm font-medium text-blue-400 hover:text-blue-300"
-          >
-            <ChevronDown
-              className={`w-4 h-4 transition-transform ${
-                deepDiveOpen ? 'rotate-180' : ''
-              }`}
-            />
-            <span>
-              {deepDiveOpen
-                ? 'Hide Deep Dive & Common Pitfalls'
-                : 'Read Deep Dive & Common Pitfalls'}
-            </span>
-          </button>
-
-          {deepDiveOpen && (
-            <div className="space-y-5 pt-2 max-w-[68ch]">
-              {activeLesson.problemSolved && (
-                <div className="space-y-1">
-                  <h3 className="text-sm font-semibold text-white">
-                    Problem This Solves
-                  </h3>
-                  <p className="text-sm text-slate-300 leading-relaxed">
-                    {activeLesson.problemSolved}
-                  </p>
-                </div>
-              )}
-
-              {activeLesson.internalMechanics && (
-                <div className="space-y-2">
-                  <h3 className="text-sm font-semibold text-white">
-                    How It Works
-                  </h3>
-                  <RichText text={activeLesson.internalMechanics} />
-                </div>
-              )}
-
-              {activeLesson.whenToUse && (
-                <div className="space-y-1">
-                  <h3 className="text-sm font-semibold text-blue-300">
-                    When to Apply This
-                  </h3>
-                  <p className="text-sm text-slate-300 leading-relaxed">
-                    {activeLesson.whenToUse}
-                  </p>
-                </div>
-              )}
-
-              {(activeLesson.commonMistakes?.length ?? 0) > 0 && (
-                <div className="space-y-1.5">
-                  <h3 className="text-sm font-semibold text-amber-300">
-                    Common Pitfalls
-                  </h3>
-                  <ul className="list-disc pl-5 text-sm text-slate-300 space-y-1.5">
-                    {activeLesson.commonMistakes!.map((m, i) => (
-                      <li key={i}>{renderInline(m)}</li>
-                    ))}
-                  </ul>
-                </div>
-              )}
-
-              {activeLesson.relationToPrevious && (
-                <div className="space-y-1">
-                  <h3 className="text-sm font-semibold text-slate-200">
-                    Connection to Prior Concepts
-                  </h3>
-                  <p className="text-sm text-slate-300 leading-relaxed">
-                    {activeLesson.relationToPrevious}
-                  </p>
-                </div>
-              )}
-            </div>
-          )}
-        </div>
-      )}
+      <div className="max-w-[68ch]">{renderDeepDiveSections(false)}</div>
     </div>
   );
 
@@ -1259,9 +1312,12 @@ export function ClassroomView({
     const activeChallengeTitle =
       practiceSession?.currentExercise?.title ??
       activeLesson.exercises[0]?.title;
-    const activeChallengePrompt =
+    const rawChallengePrompt =
       practiceSession?.currentExercise?.prompt ??
       activeLesson.exercises[0]?.prompt;
+    const activeChallengePrompt = rawChallengePrompt
+      ? rawChallengePrompt.replace(/\s*(?:\*\*)?Starter Code:?\*?\*?[\s\S]*$/i, '').trim()
+      : undefined;
     const activeChallengeCriteria = (
       practiceSession?.currentExercise?.instructions ??
       activeLesson.exercises[0]?.acceptanceCriteria ??
@@ -1270,6 +1326,19 @@ export function ClassroomView({
 
     return (
       <div className="space-y-7">
+        {enriching &&
+          activeLesson.generatedByModel === 'outline_pending_expansion' && (
+            <div
+              role="status"
+              className="p-3.5 rounded-lg border border-cyan-400/25 bg-cyan-500/[0.08] flex items-center gap-2.5 text-xs text-cyan-100"
+            >
+              <Loader2 className="w-4 h-4 animate-spin text-cyan-400 shrink-0" />
+              <span>
+                Preparing your plain-English lesson, step-by-step examples, and starter code...
+              </span>
+            </div>
+          )}
+
         {/* Goal / Lead Summary */}
         {activeLesson.objectives.length > 0 && (
           <div className="space-y-1.5">
@@ -1354,13 +1423,20 @@ export function ClassroomView({
           </div>
         )}
 
+        {/* Deep Dive, Flow Diagram & Pitfalls rendered inline as core lesson content */}
+        {renderDeepDiveSections(true)}
+
         {/* SkillForge Forge Deliverable Callout */}
         {activeChallengePrompt && (
           <div className="rounded-r-xl border border-cyan-400/20 border-l-2 border-l-cyan-400 bg-cyan-500/[0.04] p-4 space-y-2.5">
             <div className="flex flex-wrap items-center justify-between gap-2">
               <div className="flex items-center gap-2">
                 <span className="px-2 py-0.5 rounded-full bg-cyan-500/15 border border-cyan-400/30 text-[10px] font-semibold uppercase tracking-wider text-cyan-300">
-                  Forge Task
+                  {practiceSession?.currentExercise?.options?.some(
+                    (o) => o.id === 'setup_completed'
+                  )
+                    ? 'Setup Check'
+                    : 'Forge Task'}
                 </span>
                 {activeChallengeTitle && (
                   <h3 className="font-display text-sm font-semibold text-white">
@@ -1380,83 +1456,6 @@ export function ClassroomView({
                   </li>
                 ))}
               </ul>
-            )}
-          </div>
-        )}
-
-        {/* Collapsible Deep Dive, Flow Diagram & Pitfalls */}
-        {(presentation.hasDeepDiveContent || presentation.hasDiagram) && (
-          <div className="pt-5 border-t border-white/8 space-y-4">
-            <button
-              type="button"
-              aria-expanded={deepDiveOpen}
-              onClick={() => setDeepDiveOpen((v) => !v)}
-              className="inline-flex items-center gap-2 text-xs font-medium text-blue-400 hover:text-blue-300"
-            >
-              <ChevronDown
-                className={`w-4 h-4 transition-transform ${
-                  deepDiveOpen ? 'rotate-180' : ''
-                }`}
-              />
-              <span>
-                {deepDiveOpen
-                  ? 'Hide Deep Dive, Flow & Common Pitfalls'
-                  : 'Deep Dive, Visual Flow & Common Pitfalls'}
-              </span>
-            </button>
-
-            {deepDiveOpen && (
-              <div className="space-y-5 pt-2">
-                {activeLesson.problemSolved && (
-                  <div className="space-y-1">
-                    <h4 className="text-sm font-semibold text-white">
-                      Problem This Solves
-                    </h4>
-                    <p className="text-sm text-slate-300 leading-relaxed">
-                      {activeLesson.problemSolved}
-                    </p>
-                  </div>
-                )}
-
-                {activeLesson.internalMechanics && (
-                  <div className="space-y-2">
-                    <h4 className="text-sm font-semibold text-white">
-                      How It Works Step-by-Step
-                    </h4>
-                    <RichText text={activeLesson.internalMechanics} />
-                  </div>
-                )}
-
-                {activeLesson.whenToUse && (
-                  <div className="space-y-1">
-                    <h4 className="text-sm font-semibold text-blue-300">
-                      When to Use This
-                    </h4>
-                    <p className="text-sm text-slate-300 leading-relaxed">
-                      {activeLesson.whenToUse}
-                    </p>
-                  </div>
-                )}
-
-                {(activeLesson.commonMistakes?.length ?? 0) > 0 && (
-                  <div className="space-y-1.5">
-                    <h4 className="text-sm font-semibold text-amber-300">
-                      Common Pitfalls to Avoid
-                    </h4>
-                    <ul className="list-disc pl-5 text-sm text-slate-300 space-y-1.5">
-                      {activeLesson.commonMistakes!.map((m, i) => (
-                        <li key={i}>{renderInline(m)}</li>
-                      ))}
-                    </ul>
-                  </div>
-                )}
-
-                {presentation.hasDiagram && (
-                  <div className="pt-3 border-t border-white/8">
-                    {renderDiagram()}
-                  </div>
-                )}
-              </div>
             )}
           </div>
         )}
@@ -2078,6 +2077,19 @@ export function ClassroomView({
                   {errorMsg}
                 </div>
               )}
+
+              {enriching &&
+                activeLesson.generatedByModel === 'outline_pending_expansion' && (
+                  <div
+                    role="status"
+                    className="p-3.5 rounded-lg border border-cyan-400/25 bg-cyan-500/[0.08] flex items-center gap-2.5 text-xs text-cyan-100"
+                  >
+                    <Loader2 className="w-4 h-4 animate-spin text-cyan-400 shrink-0" />
+                    <span>
+                      Preparing your plain-English lesson, step-by-step examples, and starter code...
+                    </span>
+                  </div>
+                )}
 
               <section className="p-6 rounded-xl border border-white/10 bg-[#111622] space-y-6">
                 <div className="flex items-center justify-between gap-2 pb-3 border-b border-white/8">

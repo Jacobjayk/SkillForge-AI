@@ -194,6 +194,122 @@ function extractBalancedJsonCandidate(text: string): string | null {
   return null;
 }
 
+/**
+ * Repairs common JSON formatting mistakes emitted by open-weight / reasoning LLMs:
+ * - Unescaped literal newlines, carriage returns, or tabs inside quoted string values
+ * - Invalid single-backslash escapes inside strings (e.g. \', \d, \s, \w, \_)
+ * - Trailing commas before `}` or `]`
+ */
+function sanitizeJsonStringLiterals(candidate: string): string {
+  let out = '';
+  let inString = false;
+  let i = 0;
+
+  while (i < candidate.length) {
+    const ch = candidate[i];
+    if (!inString) {
+      if (ch === '"') inString = true;
+      out += ch;
+      i++;
+      continue;
+    }
+
+    if (ch === '\\') {
+      const next = candidate[i + 1];
+      if (next === undefined) {
+        out += '\\\\';
+        i++;
+        continue;
+      }
+      if ('"\\/bfnrt'.includes(next)) {
+        out += ch + next;
+        i += 2;
+        continue;
+      }
+      if (next === 'u' && /^[0-9a-fA-F]{4}$/.test(candidate.slice(i + 2, i + 6))) {
+        out += candidate.slice(i, i + 6);
+        i += 6;
+        continue;
+      }
+      // Invalid escape (e.g. \', \d, \s, \_) -> escape the backslash
+      out += '\\\\' + next;
+      i += 2;
+      continue;
+    }
+
+    if (ch === '"') {
+      inString = false;
+      out += ch;
+      i++;
+      continue;
+    }
+
+    if (ch === '\n') {
+      out += '\\n';
+    } else if (ch === '\r') {
+      out += '\\r';
+    } else if (ch === '\t') {
+      out += '\\t';
+    } else if (ch.charCodeAt(0) < 0x20) {
+      // Strip raw control characters illegal in JSON strings
+    } else {
+      out += ch;
+    }
+    i++;
+  }
+
+  return out.replace(/,\s*([}\]])/g, '$1');
+}
+
+/**
+ * Best-effort recovery for JSON responses truncated near the end by provider
+ * max_tokens limits: closes any open string literal, strips dangling commas or
+ * incomplete key-value fragments, and closes unclosed arrays/objects.
+ * Downstream Zod schema validation still enforces structural integrity.
+ */
+function tryCloseTruncatedJson(candidate: string): string | null {
+  const start = candidate.indexOf('{');
+  if (start === -1) return null;
+  const slice = sanitizeJsonStringLiterals(candidate.slice(start)).trimEnd();
+  if (slice.length < 16) return null;
+
+  const stack: string[] = [];
+  let inString = false;
+  let escaped = false;
+  for (let i = 0; i < slice.length; i++) {
+    const ch = slice[i];
+    if (inString) {
+      if (escaped) escaped = false;
+      else if (ch === '\\') escaped = true;
+      else if (ch === '"') inString = false;
+      continue;
+    }
+    if (ch === '"') inString = true;
+    else if (ch === '{') stack.push('}');
+    else if (ch === '[') stack.push(']');
+    else if ((ch === '}' || ch === ']') && stack.length > 0) stack.pop();
+  }
+
+  if (stack.length === 0 && !inString) return null;
+
+  let repaired = slice;
+  if (inString) {
+    // Avoid trailing lone backslash before closing quote
+    if (repaired.endsWith('\\') && !repaired.endsWith('\\\\')) {
+      repaired = repaired.slice(0, -1);
+    }
+    repaired += '"';
+  }
+  // Remove trailing dangling key/colon/comma before closing containers
+  repaired = repaired
+    .replace(/,\s*"[^"]*"\s*:\s*$/, '')
+    .replace(/,\s*"[^"]*"\s*$/, '')
+    .replace(/,\s*$/, '')
+    .replace(/:\s*$/, ': null');
+
+  return repaired + stack.reverse().join('');
+}
+
 export function safeJsonParse<T>(raw: string | undefined, context: string): T {
   if (!raw || !raw.trim()) {
     throw new GeminiServiceError(
@@ -203,19 +319,22 @@ export function safeJsonParse<T>(raw: string | undefined, context: string): T {
     );
   }
 
-  // Remove <think>...</think> reasoning blocks emitted by reasoning models
-  const withoutThink = raw
-    .replace(/<think>[\s\S]*?<\/think>/gi, '')
-    .trim();
+  // Remove closed <think>...</think> reasoning blocks AND any unclosed leading <think> preamble
+  let withoutThink = raw.replace(/<think>[\s\S]*?<\/think>/gi, '').trim();
+  if (/^<think>/i.test(withoutThink)) {
+    const firstBrace = withoutThink.indexOf('{');
+    if (firstBrace !== -1) {
+      withoutThink = withoutThink.slice(firstBrace).trim();
+    }
+  }
 
   const tryParse = (candidate: string): { ok: true; value: T } | { ok: false } => {
     try {
       return { ok: true, value: JSON.parse(candidate) as T };
     } catch {
-      // Retry after stripping trailing commas before } or ]
-      const noTrailingCommas = candidate.replace(/,\s*([}\]])/g, '$1');
+      const sanitized = sanitizeJsonStringLiterals(candidate);
       try {
-        return { ok: true, value: JSON.parse(noTrailingCommas) as T };
+        return { ok: true, value: JSON.parse(sanitized) as T };
       } catch {
         return { ok: false };
       }
@@ -225,9 +344,9 @@ export function safeJsonParse<T>(raw: string | undefined, context: string): T {
   const direct = tryParse(withoutThink);
   if (direct.ok) return direct.value;
 
-  // Strip markdown code fences (start/end or embedded ```json ... ```)
-  const fencedMatch = withoutThink.match(/```(?:json)?\s*([\s\S]*?)```/i);
-  const stripped = (fencedMatch ? fencedMatch[1] : withoutThink)
+  // Strip OUTERMOST markdown code fence (greedy match avoids truncating on inner ``` inside code strings)
+  const outerFenceMatch = withoutThink.match(/```(?:json)?\s*([\s\S]*)```/i);
+  const stripped = (outerFenceMatch ? outerFenceMatch[1] : withoutThink)
     .trim()
     .replace(/^```json\s*/i, '')
     .replace(/^```\s*/i, '')
@@ -244,6 +363,25 @@ export function safeJsonParse<T>(raw: string | undefined, context: string): T {
     if (fromBalanced.ok) return fromBalanced.value;
   }
 
+  // Also try balanced extraction on sanitized stripped text (in case unescaped quotes/newlines broke balance)
+  const sanitizedBalanced = extractBalancedJsonCandidate(
+    sanitizeJsonStringLiterals(stripped)
+  );
+  if (sanitizedBalanced) {
+    const fromSanitizedBalanced = tryParse(sanitizedBalanced);
+    if (fromSanitizedBalanced.ok) return fromSanitizedBalanced.value;
+  }
+
+  // Last-resort recovery for truncated JSON cut off near max_tokens
+  const closed = tryCloseTruncatedJson(stripped);
+  if (closed) {
+    const fromClosed = tryParse(closed);
+    if (fromClosed.ok) return fromClosed.value;
+  }
+
+  console.warn(
+    `[AI:${context}] safeJsonParse failed (len=${raw.length}). Head: ${raw.slice(0, 180).replace(/\s+/g, ' ')} | Tail: ${raw.slice(-160).replace(/\s+/g, ' ')}`
+  );
   throw new GeminiServiceError(
     `Failed to parse structured JSON for ${context}.`,
     502,

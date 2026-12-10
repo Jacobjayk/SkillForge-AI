@@ -57,6 +57,10 @@ interface LessonChallengeSectionProps {
   studioMode?: boolean;
 }
 
+function stripInlineStarterCode(prompt: string): string {
+  return prompt.replace(/\s*(?:\*\*)?Starter Code:?\*?\*?[\s\S]*$/i, '').trim();
+}
+
 function getDraftStorageKey(lessonId: string, exerciseId: string): string {
   return `skillforge:challenge-draft:${lessonId}:${exerciseId}`;
 }
@@ -282,8 +286,16 @@ export function LessonChallengeSection({
     }
   };
 
+  const isSetupConfirmation = Boolean(
+    exercise &&
+      exercise.format === 'multiple_choice' &&
+      exercise.options?.some((o) => o.id === 'setup_completed')
+  );
+
   const isCodeEditorVisible =
     exercise !== null &&
+    !isObjectivePracticeFormat(exercise.format) &&
+    exercise.format !== 'numerical' &&
     (isCodePracticeFormat(exercise.format) || useCodeEditorForText);
 
   const handleQuickRunCode = async () => {
@@ -449,7 +461,11 @@ export function LessonChallengeSection({
               className="inline-flex items-center gap-1.5 text-xs font-medium text-blue-300 hover:text-blue-200 underline"
             >
               <Sparkles className="w-3.5 h-3.5" />
-              <span>Help me understand my mistake in AI Tutor</span>
+              <span>
+                {isSetupConfirmation
+                  ? 'Troubleshoot setup in AI Tutor'
+                  : 'Help me understand my mistake in AI Tutor'}
+              </span>
             </button>
           )}
           {studioMode && session?.currentExerciseSubmitted && (
@@ -660,7 +676,7 @@ export function LessonChallengeSection({
           )}
           {exercise && (
             <span className="px-2 py-0.5 rounded-full bg-white/[0.05] border border-white/10 text-[11px] text-slate-300">
-              {formatPracticeFormatLabel(exercise.format)}
+              {isSetupConfirmation ? 'Setup Check' : formatPracticeFormatLabel(exercise.format)}
             </span>
           )}
         </div>
@@ -727,7 +743,7 @@ export function LessonChallengeSection({
             </h3>
             <p className="text-sm text-slate-300 leading-relaxed max-w-[68ch]">
               {lessonExercise
-                ? renderInline(lessonExercise.prompt)
+                ? renderInline(stripInlineStarterCode(lessonExercise.prompt))
                 : `Complete an interactive challenge on the platform to test your understanding of "${lessonTitle}".`}
             </p>
           </div>
@@ -783,59 +799,110 @@ export function LessonChallengeSection({
             </div>
 
             <p className="text-sm text-slate-200 leading-relaxed max-w-[68ch]">
-              {renderInline(exercise.prompt)}
+              {renderInline(stripInlineStarterCode(exercise.prompt))}
             </p>
 
             {exercise.instructions.length > 0 && (
-              <ul className="list-disc pl-5 text-xs text-slate-400 space-y-1">
-                {exercise.instructions.map((inst, idx) => (
-                  <li key={idx}>{renderInline(inst)}</li>
-                ))}
-              </ul>
+              <div className="space-y-1">
+                {isSetupConfirmation && (
+                  <div className="text-[11px] font-medium uppercase tracking-wider text-cyan-300">
+                    Checklist to confirm on your machine:
+                  </div>
+                )}
+                <ul className="list-disc pl-5 text-xs text-slate-400 space-y-1">
+                  {exercise.instructions.map((inst, idx) => (
+                    <li key={idx}>{renderInline(inst)}</li>
+                  ))}
+                </ul>
+              </div>
             )}
           </div>
 
           {/* Format-Specific Answer Editor */}
           <div className="space-y-3">
             {isObjectivePracticeFormat(exercise.format) && exercise.options ? (
-              <div
-                role={
-                  exercise.format === 'multiple_choice' ? 'radiogroup' : 'group'
-                }
-                aria-label="Challenge answer options"
-                className="space-y-2"
-              >
-                {exercise.options.map((opt) => {
-                  const selected = selectedOptionIds.includes(opt.id);
-                  return (
-                    <button
-                      key={opt.id}
-                      type="button"
-                      disabled={!actions.canSubmit || busy}
-                      onClick={() => handleToggleOption(opt.id)}
-                      className={`w-full text-left p-3 rounded-lg border text-xs transition-colors flex items-start gap-2.5 ${
-                        selected
-                          ? 'border-blue-500/60 bg-blue-500/15 text-white'
-                          : 'border-white/10 bg-[#111622] hover:border-white/25 text-slate-200'
-                      } disabled:opacity-60`}
-                    >
-                      <span
-                        className={`mt-0.5 w-4 h-4 shrink-0 flex items-center justify-center border text-[10px] font-mono ${
-                          exercise.format === 'multiple_choice'
-                            ? 'rounded-full'
-                            : 'rounded'
-                        } ${
+              <div className="space-y-2.5">
+                <div
+                  role={
+                    exercise.format === 'multiple_choice' ? 'radiogroup' : 'group'
+                  }
+                  aria-label={
+                    isSetupConfirmation
+                      ? 'Setup confirmation options'
+                      : 'Challenge answer options'
+                  }
+                  className="space-y-2"
+                >
+                  {exercise.options.map((opt) => {
+                    const selected = selectedOptionIds.includes(opt.id);
+                    const isSetupRadio = isSetupConfirmation || opt.id.length > 2;
+                    const activeStyle = isSetupConfirmation
+                      ? opt.id === 'setup_completed'
+                        ? 'border-emerald-500/60 bg-emerald-500/15 text-white'
+                        : opt.id === 'setup_stuck'
+                          ? 'border-amber-500/60 bg-amber-500/15 text-white'
+                          : 'border-blue-500/50 bg-blue-500/12 text-white'
+                      : 'border-blue-500/60 bg-blue-500/15 text-white';
+                    const activeDotStyle = isSetupConfirmation
+                      ? opt.id === 'setup_completed'
+                        ? 'border-emerald-400 bg-emerald-500 text-white'
+                        : opt.id === 'setup_stuck'
+                          ? 'border-amber-400 bg-amber-500 text-white'
+                          : 'border-blue-400 bg-blue-500 text-white'
+                      : 'border-blue-400 bg-blue-500 text-white';
+
+                    return (
+                      <button
+                        key={opt.id}
+                        type="button"
+                        role={exercise.format === 'multiple_choice' ? 'radio' : 'checkbox'}
+                        aria-checked={selected}
+                        disabled={!actions.canSubmit || busy}
+                        onClick={() => handleToggleOption(opt.id)}
+                        className={`w-full text-left p-3 rounded-lg border text-xs transition-colors flex items-start gap-2.5 ${
                           selected
-                            ? 'border-blue-400 bg-blue-500 text-white'
-                            : 'border-white/25 text-slate-400'
-                        }`}
+                            ? activeStyle
+                            : 'border-white/10 bg-[#111622] hover:border-white/25 text-slate-200'
+                        } disabled:opacity-60`}
                       >
-                        {opt.id.toUpperCase()}
-                      </span>
-                      <span className="leading-relaxed">{opt.label}</span>
+                        <span
+                          className={`mt-0.5 w-4 h-4 shrink-0 flex items-center justify-center border text-[10px] font-mono ${
+                            exercise.format === 'multiple_choice'
+                              ? 'rounded-full'
+                              : 'rounded'
+                          } ${
+                            selected ? activeDotStyle : 'border-white/25 text-slate-400'
+                          }`}
+                        >
+                          {isSetupRadio ? (
+                            selected ? (
+                              <span className="w-1.5 h-1.5 rounded-full bg-white" />
+                            ) : null
+                          ) : (
+                            opt.id.toUpperCase()
+                          )}
+                        </span>
+                        <span className="leading-relaxed">{opt.label}</span>
+                      </button>
+                    );
+                  })}
+                </div>
+
+                {isSetupConfirmation && selectedOptionIds.includes('setup_stuck') && (
+                  <div className="p-3 rounded-lg border border-amber-500/30 bg-amber-500/10 flex flex-wrap items-center justify-between gap-2 text-xs text-amber-100">
+                    <span>
+                      Share your command output or error message with AI Tutor to get unstuck quickly.
+                    </span>
+                    <button
+                      type="button"
+                      onClick={onOpenMistakeTutor}
+                      className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-md bg-amber-500/20 hover:bg-amber-500/30 border border-amber-400/40 text-amber-100 font-medium"
+                    >
+                      <Sparkles className="w-3.5 h-3.5" />
+                      <span>Troubleshoot setup in AI Tutor</span>
                     </button>
-                  );
-                })}
+                  </div>
+                )}
               </div>
             ) : exercise.format === 'numerical' ? (
               <div className="flex items-center gap-2 max-w-xs">
@@ -1020,7 +1087,7 @@ export function LessonChallengeSection({
                   ) : (
                     <>
                       <Send className="w-3.5 h-3.5" />
-                      <span>Check Answer</span>
+                      <span>{isSetupConfirmation ? 'Confirm Status' : 'Check Answer'}</span>
                     </>
                   )}
                 </button>
@@ -1200,7 +1267,11 @@ export function LessonChallengeSection({
                   className="inline-flex items-center gap-1.5 text-xs font-medium text-blue-300 hover:text-blue-200 underline"
                 >
                   <Sparkles className="w-3.5 h-3.5" />
-                  <span>Help me understand my mistake in AI Tutor</span>
+                  <span>
+                    {isSetupConfirmation
+                      ? 'Troubleshoot setup in AI Tutor'
+                      : 'Help me understand my mistake in AI Tutor'}
+                  </span>
                 </button>
               )}
 

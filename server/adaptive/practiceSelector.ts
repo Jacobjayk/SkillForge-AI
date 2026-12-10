@@ -44,6 +44,97 @@ const OBJECTIVE_ONLY_FORMATS = new Set<PracticeExerciseFormat>([
   'numerical',
 ]);
 
+export const SETUP_CONFIRMATION_OPTION_IDS = {
+  completed: 'setup_completed',
+  stuck: 'setup_stuck',
+  readingAhead: 'setup_reading_ahead',
+} as const;
+
+export const SETUP_CONFIRMATION_OPTIONS = [
+  {
+    id: SETUP_CONFIRMATION_OPTION_IDS.completed,
+    label: 'Yes — I completed all setup steps and verified the expected output',
+  },
+  {
+    id: SETUP_CONFIRMATION_OPTION_IDS.stuck,
+    label: 'I ran into an error or got stuck — help me troubleshoot',
+  },
+  {
+    id: SETUP_CONFIRMATION_OPTION_IDS.readingAhead,
+    label: "Not yet — I'm reading ahead and will complete setup later",
+  },
+] as const;
+
+/**
+ * Identifies lessons whose primary goal is completing a local/external setup chore
+ * (account signup, CLI auth, package install, local dev server/container startup)
+ * rather than authoring application code, tests, Dockerfiles, or CI configs.
+ */
+export function isSetupConfirmationLesson(
+  lessonTitle: string,
+  exerciseTitle = '',
+  exercisePrompt = ''
+): boolean {
+  const titleLower = lessonTitle.trim().toLowerCase();
+  const combined = `${lessonTitle} ${exerciseTitle} ${exercisePrompt}`.toLowerCase();
+
+  // Exclude lessons that author application code, schemas, endpoints, tests, Dockerfiles, or CI YAML
+  if (
+    /\b(write a (?:minimal |multi-stage )?dockerfile|define a\b|create a (?:get|post|put|patch|delete)\b|implement the\b|add pydantic|request model|request schema|unit test|snapshot test|github actions|ci\/cd pipeline|benchmark|streamingresponse|model loader|dependency injection|depends\b|handle .* errors)\b/i.test(
+      titleLower
+    )
+  ) {
+    return false;
+  }
+
+  return /\b(create\s+(?:a\s+|an\s+)?[\w.-]+\s+account|sign\s*up|install\s+(?:the\s+)?(?:python|git|vs\s*code|vscode|node|docker|cli|sdk|uvicorn|pytest|fastapi|packages|dependencies|[\w.-]+\s+(?:cli|sdk|docker|python|node|uvicorn|pytest|package|tool))|auth\s+login|add\s+[\w.-]+\s+to\s+(?:project\s+)?dependencies|pip\s+install|npm\s+install|pnpm\s+add|poetry\s+add|uv\s+add|install\s+dependencies|create\s+(?:a\s+)?(?:virtual\s+env|venv)|init(?:ialize)?\s+(?:a\s+|the\s+)?(?:new\s+)?(?:git(?:\s+repo(?:sitory)?)?|(?:python\s+|fastapi\s+)?project)|set\s*up\s+(?:virtual\s+env|venv|local\s+env|environment)|start\s+(?:the\s+)?dev\s+server|run\s+(?:first\s+[\w.-]+\s+app\s+with\s+uvicorn|(?:the\s+)?container\s+locally)|(?:verify|test)\s+.*with\s+(?:curl|httpie))\b/i.test(
+    combined
+  );
+}
+
+/**
+ * Returns true if an unsubmitted active practice session is stale for the current
+ * lesson state (for example, it holds a coding exercise for a Setup Check lesson,
+ * broken `async def __main__` starter code, or an outdated embedded exercise ID
+ * before lesson re-enrichment). Never flags sessions that already have learner attempts.
+ */
+export function isPracticeSessionStaleForLesson(
+  session: PracticeSession,
+  lesson: import('../../shared/types').Lesson
+): boolean {
+  if (session.status !== 'active' || session.attempts.length > 0 || !session.currentExercise) {
+    return false;
+  }
+
+  const primaryExercise = lesson.exercises[0];
+  const isSetup = isSetupConfirmationLesson(
+    lesson.title,
+    primaryExercise?.title ?? '',
+    primaryExercise?.prompt ?? ''
+  );
+  if (
+    isSetup &&
+    (session.currentExercise.format !== 'multiple_choice' ||
+      !session.currentExercise.options?.some((o) => o.id === 'setup_completed'))
+  ) {
+    return true;
+  }
+
+  if (session.currentExercise.starterCode?.includes('async def __main__')) {
+    return true;
+  }
+
+  if (
+    primaryExercise &&
+    session.currentExercise.generatedByModel === 'lesson_embedded_challenge' &&
+    session.currentExercise.id !== `lesson-chal-${lesson.id}-${primaryExercise.id}`
+  ) {
+    return true;
+  }
+
+  return false;
+}
+
 export function difficultyToIndex(diff: PracticeDifficulty): number {
   const idx = PRACTICE_DIFFICULTY_SCALE.indexOf(diff);
   return idx === -1 ? 1 : idx;
@@ -1077,29 +1168,42 @@ export function buildPracticeExerciseFromLessonExercise(params: {
 
   const detectedCodeLang = inferCodeLanguage();
 
-  const inferredFormat: PracticeExerciseFormat =
-    exercise.responseFormat ??
-    (exercise.options && exercise.options.length >= 2
-      ? exercise.correctOptionIds && exercise.correctOptionIds.length > 1
-        ? 'multiple_select'
-        : 'multiple_choice'
-      : typeof exercise.expectedNumericValue === 'number'
-        ? 'numerical'
-        : exercise.type === 'debugging' && detectedCodeLang
-          ? 'debugging'
-          : exercise.starterCode && detectedCodeLang
-            ? 'code_writing'
-            : exercise.type === 'design'
-              ? 'architecture_decision'
-              : lesson.format === 'coding_and_debugging'
+  const isSetupConfirm =
+    (!exercise.options || exercise.options.length < 2) &&
+    !exercise.sandboxTestCode?.trim() &&
+    isSetupConfirmationLesson(lesson.title, exercise.title, exercise.prompt);
+
+  const inferredFormat: PracticeExerciseFormat = isSetupConfirm
+    ? 'multiple_choice'
+    : exercise.responseFormat === 'short_written' &&
+        lesson.format === 'coding_and_debugging' &&
+        detectedCodeLang
+      ? exercise.type === 'debugging'
+        ? 'debugging'
+        : 'code_writing'
+      : exercise.responseFormat ??
+        (exercise.options && exercise.options.length >= 2
+          ? exercise.correctOptionIds && exercise.correctOptionIds.length > 1
+            ? 'multiple_select'
+            : 'multiple_choice'
+          : typeof exercise.expectedNumericValue === 'number'
+            ? 'numerical'
+            : exercise.type === 'debugging' && detectedCodeLang
+              ? 'debugging'
+              : exercise.starterCode && detectedCodeLang
                 ? 'code_writing'
-                : lesson.format === 'cloud_and_operations' ||
-                    lesson.format === 'troubleshooting_and_cli'
-                  ? 'configuration_analysis'
-                  : 'short_written');
+                : exercise.type === 'design'
+                  ? 'architecture_decision'
+                  : lesson.format === 'coding_and_debugging'
+                    ? 'code_writing'
+                    : lesson.format === 'cloud_and_operations' ||
+                        lesson.format === 'troubleshooting_and_cli'
+                      ? 'configuration_analysis'
+                      : 'short_written');
 
   const isCode =
-    inferredFormat === 'code_writing' || inferredFormat === 'debugging';
+    !isSetupConfirm &&
+    (inferredFormat === 'code_writing' || inferredFormat === 'debugging');
   const codeLanguage = isCode ? detectedCodeLang ?? 'python' : undefined;
 
   const hints: import('../../shared/types').PracticeExerciseHint[] = (
@@ -1143,13 +1247,26 @@ export function buildPracticeExerciseFromLessonExercise(params: {
       ? exercise.acceptanceCriteria.join('; ')
       : `Accurate completion of ${exercise.title}`;
 
+  const effectiveOptions = isSetupConfirm
+    ? SETUP_CONFIRMATION_OPTIONS.map((o) => ({ ...o }))
+    : exercise.options?.map((o) => ({ ...o }));
+  const effectiveCorrectOptionIds = isSetupConfirm
+    ? [SETUP_CONFIRMATION_OPTION_IDS.completed]
+    : exercise.correctOptionIds
+      ? [...exercise.correctOptionIds]
+      : undefined;
+
   return {
     id: params.exerciseIdOverride ?? `lesson-chal-${lesson.id}-${exercise.id}`,
     mode: decision.mode,
     difficulty: decision.difficulty,
     format: inferredFormat,
-    title: exercise.title,
-    prompt: exercise.prompt,
+    title: isSetupConfirm ? `Setup Check: ${lesson.title}` : exercise.title,
+    prompt: isSetupConfirm
+      ? exercise.prompt.trim().length > 0
+        ? `${exercise.prompt.trim()} Complete the steps in the Lesson Guide on your machine, verify the expected output, and confirm below.`
+        : `Complete the setup steps in the Lesson Guide for "${lesson.title}", verify the expected output, and confirm your status below.`
+      : exercise.prompt,
     scenarioContext: `Lesson challenge for "${lesson.title}".`,
     instructions: [
       ...(exercise.acceptanceCriteria.length > 0
@@ -1168,11 +1285,9 @@ export function buildPracticeExerciseFromLessonExercise(params: {
     targetCompetencyTitle: base.targetCompetency.title,
     selectionRationale: `Embedded interactive challenge for "${lesson.title}" (${inferredFormat}).`,
     patternFingerprint: `lesson:${lesson.id}:${exercise.id}`,
-    ...(exercise.options
-      ? { options: exercise.options.map((o) => ({ ...o })) }
-      : {}),
-    ...(exercise.correctOptionIds
-      ? { correctOptionIds: [...exercise.correctOptionIds] }
+    ...(effectiveOptions ? { options: effectiveOptions } : {}),
+    ...(effectiveCorrectOptionIds
+      ? { correctOptionIds: effectiveCorrectOptionIds }
       : {}),
     ...(typeof exercise.expectedNumericValue === 'number'
       ? {
@@ -1181,7 +1296,10 @@ export function buildPracticeExerciseFromLessonExercise(params: {
           ...(exercise.numericUnit ? { numericUnit: exercise.numericUnit } : {}),
         }
       : {}),
-    ...(exercise.starterCode && exercise.starterCode.trim().length > 0
+    ...(!isSetupConfirm &&
+    exercise.starterCode &&
+    exercise.starterCode.trim().length > 0 &&
+    !exercise.starterCode.includes('async def __main__')
       ? { starterCode: exercise.starterCode }
       : isCode && codeLanguage
         ? {
@@ -1200,17 +1318,21 @@ export function buildPracticeExerciseFromLessonExercise(params: {
       ? { sandboxTestCode: exercise.sandboxTestCode }
       : {}),
     hints,
-    expectedAnswer:
-      exercise.referenceSolution ??
-      `A complete answer satisfies: ${criteriaSummary}.`,
+    expectedAnswer: isSetupConfirm
+      ? 'Complete all setup commands in the Lesson Guide and confirm the expected output.'
+      : exercise.referenceSolution ??
+        `A complete answer satisfies: ${criteriaSummary}.`,
     rubricCriteria,
     partialCreditGuidance:
       exercise.partialCreditRules ??
       'Award partial credit when core concepts are accurate even if minor details or edge cases are incomplete.',
-    referenceSolution:
-      exercise.referenceSolution ??
-      `A complete answer satisfies all criteria: ${criteriaSummary}.`,
-    explanation: `Evaluates your mastery of "${lesson.title}" against the stated acceptance criteria.`,
+    referenceSolution: isSetupConfirm
+      ? `Verify all setup criteria for "${lesson.title}": ${criteriaSummary}.`
+      : exercise.referenceSolution ??
+        `A complete answer satisfies all criteria: ${criteriaSummary}.`,
+    explanation: isSetupConfirm
+      ? 'Setup checks confirm your local or external environment is configured cleanly before moving on to hands-on coding and deployment challenges.'
+      : `Evaluates your mastery of "${lesson.title}" against the stated acceptance criteria.`,
     generatedByModel: 'lesson_embedded_challenge',
     generatedAt: nowIso,
   };

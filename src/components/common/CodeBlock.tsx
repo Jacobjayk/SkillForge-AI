@@ -79,6 +79,14 @@ function highlightSnippet(code: string, language: string): string {
   return out;
 }
 
+function normalizeCodeDisplay(raw: string): string {
+  // Convert accidental literal "\n" sequences from JSON string over-escaping into real newlines,
+  // while keeping Windows paths (.venv\Scripts\activate) and quoted string escapes ("\n") intact.
+  return raw.replace(/(\\\\)|\\n(?![\\"'])/g, (match, doubleSlash) =>
+    doubleSlash ? match : '\n'
+  );
+}
+
 export function CodeBlock({
   code,
   language = 'text',
@@ -86,14 +94,15 @@ export function CodeBlock({
   compact = false,
 }: CodeBlockProps) {
   const [copied, setCopied] = useState(false);
+  const displayCode = useMemo(() => normalizeCodeDisplay(code), [code]);
   const highlighted = useMemo(
-    () => highlightSnippet(code, language),
-    [code, language]
+    () => highlightSnippet(displayCode, language),
+    [displayCode, language]
   );
 
   const handleCopy = async () => {
     try {
-      await navigator.clipboard.writeText(code);
+      await navigator.clipboard.writeText(displayCode);
       setCopied(true);
       setTimeout(() => setCopied(false), 1800);
     } catch {

@@ -227,35 +227,68 @@ export class OpenAIProviderAdapter implements AIProviderAdapter {
         });
       }
 
-      // Groq & some OpenAI-compatible gateways reject strict `response_format: { type: 'json_object' }`
-      // with HTTP 400 ("Failed to generate JSON" / `json_validate_failed`) when reasoning models emit
-      // `<think>` blocks or prose around JSON. Retry once without `response_format` so our prompt
-      // schema + `safeJsonParse` balanced JSON extractor can parse it cleanly.
-      if (res.status === 400 && body.response_format) {
-        const firstErrText = await res.text().catch(() => '');
-        if (
-          /failed to generate json|json_validate_failed|response_format/i.test(
-            firstErrText
-          )
-        ) {
-          const retryBody = { ...body };
-          delete retryBody.response_format;
-          res = await this.fetchImpl(`${this.baseUrl}/chat/completions`, {
-            method: 'POST',
-            headers,
-            body: JSON.stringify(retryBody),
-            redirect: 'manual',
-            signal: controller.signal,
-          });
-        } else {
+      // Self-healing gateway compatibility loop (max 2 adjustments):
+      // 1. Strict `response_format: { type: 'json_object' }` rejections on Groq / open-weight
+      //    reasoning models ("Failed to generate/validate JSON", `failed_generation`, etc.) ->
+      //    drop `response_format` and let `safeJsonParse` + Zod normalize the response.
+      // 2. Upstream router quality-validation filters (e.g. Omniroute rejecting valid educational
+      //    prose containing `forbidden substring "rate limit"` with HTTP 400 or 502) ->
+      //    instruct the model to avoid that exact phrase and retry transparently.
+      const workingBody: Record<string, unknown> = {
+        ...body,
+        messages: [...messages],
+      };
+      const avoidedSubstrings = new Set<string>();
+      for (let healAttempt = 0; healAttempt < 2 && !res.ok; healAttempt++) {
+        if (res.status !== 400 && res.status !== 502) break;
+        const errText = await res.text().catch(() => '');
+
+        const isJsonModeRejection =
+          res.status === 400 &&
+          Boolean(workingBody.response_format) &&
+          /failed to (?:generate|validate) json|json_validate_failed|failed_generation|response_format|json_schema|json_object|structured output|must contain the word.*json/i.test(
+            errText
+          );
+
+        const forbiddenMatch = errText.match(
+          /forbidden substring\s+\\?"([^"\\]+)\\?"/i
+        );
+        const forbiddenPhrase = forbiddenMatch?.[1]?.trim();
+
+        if (!isJsonModeRejection && !forbiddenPhrase) {
           throw normalizeHttpProviderError({
             provider: this.provider,
             status: res.status,
-            bodyText: firstErrText,
+            bodyText: errText,
             model: targetModel,
             apiKey: this.apiKey,
           });
         }
+
+        if (isJsonModeRejection) {
+          delete workingBody.response_format;
+        }
+        if (forbiddenPhrase && !avoidedSubstrings.has(forbiddenPhrase.toLowerCase())) {
+          avoidedSubstrings.add(forbiddenPhrase.toLowerCase());
+          const avoidList = Array.from(avoidedSubstrings)
+            .map((p) => `"${p}"`)
+            .join(', ');
+          workingBody.messages = [
+            ...(workingBody.messages as Array<Record<string, unknown>>),
+            {
+              role: 'system',
+              content: `IMPORTANT: Do NOT write the exact phrase ${avoidList} anywhere in your response (use an alternative phrase like "request throttling" or "quota control" instead).`,
+            },
+          ];
+        }
+
+        res = await this.fetchImpl(`${this.baseUrl}/chat/completions`, {
+          method: 'POST',
+          headers,
+          body: JSON.stringify(workingBody),
+          redirect: 'manual',
+          signal: controller.signal,
+        });
       }
 
       if (!res.ok) {

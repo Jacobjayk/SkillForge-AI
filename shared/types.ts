@@ -295,6 +295,42 @@ export interface TopicCoverageReport {
   generatedAt: string;
 }
 
+export interface DraftCurriculumVersion {
+  id: string;
+  versionNumber: number;
+  label: string;
+  summary: string;
+  createdAt: string;
+  basedOnVersionId?: string;
+  title: string;
+  overallObjective: string;
+  suggestedDurationWeeks: number;
+  milestones: Milestone[];
+  lessonCount: number;
+  moduleCount: number;
+  totalMinutes: number;
+  changedLessonIds?: string[];
+  changedModuleIds?: string[];
+}
+
+export interface DraftRefineMessage {
+  role: 'user' | 'assistant';
+  content: string;
+  versionId?: string;
+  changeSummary?: string;
+}
+
+export interface DraftRefineResponse {
+  mode: 'answer' | 'patch';
+  assistantReply: string;
+  changeLabel?: string;
+  changeSummary?: string;
+  learningPath: LearningPath;
+  version?: DraftCurriculumVersion;
+  changedLessonIds: string[];
+  changedModuleIds: string[];
+}
+
 export interface LearningPath {
   id: string;
   userId: string;
@@ -312,6 +348,8 @@ export interface LearningPath {
   milestones: Milestone[];
   projects: Project[];
   expectedCoverage?: TopicCoverageReport;
+  draftVersions?: DraftCurriculumVersion[];
+  activeDraftVersionId?: string;
   createdAt: string;
   updatedAt: string;
 }

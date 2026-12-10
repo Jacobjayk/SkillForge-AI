@@ -371,3 +371,110 @@ test('OpenAIProviderAdapter retries once without response_format when gateway re
   assert.equal(seenBodies[1].response_format, undefined);
   assert.equal(res.text, '{"status":"ok"}');
 });
+
+test('OpenAIProviderAdapter retries once without response_format when Groq returns HTTP 400 Failed to validate JSON / failed_generation', async () => {
+  const seenBodies: Array<Record<string, unknown>> = [];
+  const mockFetch: typeof fetch = async (_url, init) => {
+    const parsed = JSON.parse(String(init?.body ?? '{}')) as Record<string, unknown>;
+    seenBodies.push(parsed);
+    if (seenBodies.length === 1) {
+      return new Response(
+        JSON.stringify({
+          error: {
+            message:
+              "[400]: Failed to validate JSON. Please adjust your prompt. See 'failed_generation' for more details.",
+            type: 'invalid_request_error',
+            code: 'bad_request',
+          },
+        }),
+        { status: 400, headers: { 'Content-Type': 'application/json' } }
+      );
+    }
+    return new Response(
+      JSON.stringify({
+        model: 'groq/openai/gpt-oss-120b',
+        choices: [{ message: { content: '<think>reasoning</think>\n{"status":"ok"}' } }],
+      }),
+      { status: 200, headers: { 'Content-Type': 'application/json' } }
+    );
+  };
+
+  const adapter = createProviderAdapter(
+    {
+      provider: 'openai_compatible',
+      model: 'OracleCombo',
+      apiKey: 'sk-test-groq-validate-json',
+      baseUrl: 'https://router.example.com/v1',
+    },
+    {
+      fetchImpl: mockFetch,
+      dnsLookup: async () => [{ address: '93.184.216.34', family: 4 }],
+    }
+  );
+
+  const res = await adapter.generate({
+    prompt: 'Return JSON',
+    jsonMode: true,
+  });
+
+  assert.equal(seenBodies.length, 2);
+  assert.deepEqual(seenBodies[0].response_format, { type: 'json_object' });
+  assert.equal(seenBodies[1].response_format, undefined);
+  assert.equal(res.text, '<think>reasoning</think>\n{"status":"ok"}');
+});
+
+test('OpenAIProviderAdapter self-heals upstream forbidden substring filter on HTTP 400/502 and retries with avoidance prompt', async () => {
+  for (const status of [400, 502] as const) {
+    const seenBodies: Array<Record<string, unknown>> = [];
+    const mockFetch: typeof fetch = async (_url, init) => {
+      const parsed = JSON.parse(String(init?.body ?? '{}')) as Record<string, unknown>;
+      seenBodies.push(parsed);
+      if (seenBodies.length === 1) {
+        return new Response(
+          JSON.stringify({
+            error: {
+              message:
+                'Upstream response failed quality validation: response contains forbidden substring "rate limit"',
+              type: 'invalid_request_error',
+              code: 'bad_request',
+            },
+          }),
+          { status, headers: { 'Content-Type': 'application/json' } }
+        );
+      }
+      return new Response(
+        JSON.stringify({
+          model: 'groq/openai/gpt-oss-120b',
+          choices: [{ message: { content: '{"topic":"request throttling"}' } }],
+        }),
+        { status: 200, headers: { 'Content-Type': 'application/json' } }
+      );
+    };
+
+    const adapter = createProviderAdapter(
+      {
+        provider: 'openai_compatible',
+        model: 'OracleCombo',
+        apiKey: 'sk-test-forbidden-substr',
+        baseUrl: 'https://router.example.com/v1',
+      },
+      {
+        fetchImpl: mockFetch,
+        dnsLookup: async () => [{ address: '93.184.216.34', family: 4 }],
+      }
+    );
+
+    const res = await adapter.generate({
+      prompt: 'Design an API quota syllabus',
+      jsonMode: true,
+    });
+
+    assert.equal(seenBodies.length, 2);
+    const msgs = seenBodies[1].messages as Array<{ role: string; content: string }>;
+    assert.ok(
+      msgs.some((m) => m.role === 'system' && m.content.includes('"rate limit"')),
+      `Expected avoidance system message on HTTP ${status}`
+    );
+    assert.equal(res.text, '{"topic":"request throttling"}');
+  }
+});

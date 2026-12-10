@@ -44,6 +44,7 @@ export default function App() {
   const [activeSection, setActiveSection] = useState<NavSection>('dashboard');
   const [architectOpen, setArchitectOpen] = useState(false);
   const [architectPrompt, setArchitectPrompt] = useState('');
+  const [architectDraftPath, setArchitectDraftPath] = useState<LearningPath | null>(null);
 
   const [retentionModalOpen, setRetentionModalOpen] = useState(false);
   const [retentionScheduleId, setRetentionScheduleId] = useState<string | null>(
@@ -104,6 +105,7 @@ export default function App() {
   }, [workspace, activeSection, canAccessReviews]);
 
   const openJourneyArchitect = (prefill = '') => {
+    setArchitectDraftPath(null);
     setArchitectPrompt(prefill);
     setArchitectOpen(true);
   };
@@ -400,6 +402,11 @@ export default function App() {
           <LearningPathsView
             workspace={workspace}
             onStartJourney={() => openJourneyArchitect('')}
+            onReviewDraft={(path) => {
+              setArchitectDraftPath(path);
+              setArchitectPrompt('');
+              setArchitectOpen(true);
+            }}
             onApprovePath={handleApprovePath}
             onArchivePath={handleArchivePath}
             onDeletePath={handleDeletePath}
@@ -511,12 +518,15 @@ export default function App() {
       {architectOpen && (
         <LearningJourneyArchitect
           initialSubjectPrompt={architectPrompt}
+          initialDraftPath={architectDraftPath}
           onClose={() => {
             setArchitectOpen(false);
+            setArchitectDraftPath(null);
             loadWorkspace();
           }}
           onPathApproved={async (approvedPathId) => {
             setArchitectOpen(false);
+            setArchitectDraftPath(null);
             await loadWorkspace();
             const refreshed = await apiClient.getWorkspace();
             const created = refreshed.learningPaths.find(

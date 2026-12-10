@@ -6,6 +6,7 @@ import {
   ChevronDown,
   ChevronRight,
   Plus,
+  Sparkles,
   Trash2,
 } from 'lucide-react';
 import type { LearningPath, WorkspaceSnapshot } from '../../../shared/types';
@@ -15,6 +16,7 @@ import { classifyScheduleStatus } from '../../utils/retention';
 interface LearningPathsViewProps {
   workspace: WorkspaceSnapshot;
   onStartJourney: () => void;
+  onReviewDraft?: (path: LearningPath) => void;
   onApprovePath: (pathId: string) => Promise<void>;
   onArchivePath: (pathId: string, status: LearningPath['status']) => Promise<void>;
   onDeletePath: (pathId: string) => Promise<void>;
@@ -25,6 +27,7 @@ interface LearningPathsViewProps {
 export function LearningPathsView({
   workspace,
   onStartJourney,
+  onReviewDraft,
   onApprovePath,
   onArchivePath,
   onDeletePath,
@@ -198,14 +201,26 @@ export function LearningPathsView({
                       )}
 
                       {path.status === 'draft' && (
-                        <button
-                          type="button"
-                          onClick={() => onApprovePath(path.id)}
-                          className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-lg bg-blue-600 hover:bg-blue-500 text-white text-xs font-medium whitespace-nowrap"
-                        >
-                          <Check className="w-3.5 h-3.5" />
-                          <span>Approve &amp; Start</span>
-                        </button>
+                        <>
+                          {onReviewDraft && (
+                            <button
+                              type="button"
+                              onClick={() => onReviewDraft(path)}
+                              className="inline-flex items-center gap-1.5 px-3 py-2 rounded-lg border border-cyan-500/30 bg-cyan-500/10 hover:bg-cyan-500/15 text-cyan-200 text-xs font-medium whitespace-nowrap"
+                            >
+                              <Sparkles className="w-3.5 h-3.5" />
+                              <span>Review &amp; Refine</span>
+                            </button>
+                          )}
+                          <button
+                            type="button"
+                            onClick={() => onApprovePath(path.id)}
+                            className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-lg bg-blue-600 hover:bg-blue-500 text-white text-xs font-medium whitespace-nowrap"
+                          >
+                            <Check className="w-3.5 h-3.5" />
+                            <span>Approve &amp; Start</span>
+                          </button>
+                        </>
                       )}
 
                       {path.status === 'active' && (

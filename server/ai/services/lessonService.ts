@@ -1,6 +1,11 @@
 import { ThinkingLevel, Type } from '@google/genai';
 import { z } from 'zod';
 import type { Lesson, LearningPath, Module } from '../../../shared/types';
+import {
+  isSetupConfirmationLesson,
+  SETUP_CONFIRMATION_OPTION_IDS,
+  SETUP_CONFIRMATION_OPTIONS,
+} from '../../adaptive/practiceSelector';
 import { getGeminiClient, withGeminiRetry } from '../client';
 import { getModelForRole } from '../modelConfig';
 import { executeWithZodValidation, type GeminiClientLike } from '../validation';
@@ -94,15 +99,25 @@ export async function enrichLessonContent(params: {
   const researchModel = getModelForRole('research');
 
   const nonCodeFormat = params.lesson.format !== 'coding_and_debugging';
+  const subjectIsPractical =
+    params.lesson.format !== 'conceptual_and_mathematical';
+  const isSetupLesson = isSetupConfirmationLesson(
+    params.lesson.title,
+    params.lesson.exercises[0]?.title ?? '',
+    params.lesson.exercises[0]?.prompt ?? ''
+  );
 
   const systemInstruction = `You are the SkillForge AI Lesson Generation Engine.
-Rewrite this lesson so that a REGULAR PERSON with ZERO prior background in this topic understands every single sentence and every single line of code on the first read.
+Rewrite this micro-lesson (5-15 min scope) so that a REGULAR PERSON with ZERO prior background in this topic understands every single sentence and every single line of code on the first read.
 
 STRICT ANTI-JARGON & HUMAN-TEACHER RULES (CRITICAL):
+- SINGLE-TOPIC FOCUS RULE: Teach ONLY the single topic in this lesson's title. Never pull future lessons into an earlier lesson (e.g., an install/setup lesson ONLY covers installing those tools and running verification commands — NEVER dump unrelated \`venv\`, \`pip install\`, or app server code into it!).
 - BAN buzzword soup: NEVER write dense sentences like "API contracts in AI engineering require strict runtime validation to ensure LLM function calling and RAG context schemas never crash production microservices."
-- Talk like a patient mentor explaining to a friend over coffee: short sentences (10-18 words), everyday analogies first (e.g., "Think of Pydantic like a bouncer at a door checking IDs before data gets into your app"), and zero unexplained acronyms.
-- DECODE EVERY SYMBOL & ABBREVIATION: Never drop an unexplained symbol, type, or keyword into a code block or challenge. Explicitly decode every one in plain English inside \`conceptualExplanation\` under a short bulleted "Key Terms & Syntax Decoded" list (for example: \`BaseModel\` = a blueprint that checks your data; \`Field(...)\` = attaches rules to a field; \`...\` = required; \`ge=1\` = greater than or equal to 1; \`le=100\` = less than or equal to 100; \`Optional[List[str]]\` = a list of strings, or \`None\`).
+- Talk like a patient mentor explaining to a friend over coffee: short sentences (10-18 words), everyday analogies first (e.g., "Think of Pydantic like a bouncer checking IDs before data gets into your app"), and zero unexplained acronyms.
+- DECODE EVERY SYMBOL & ABBREVIATION: Format "Key Terms & Syntax Decoded:" strictly as separate markdown bullet lines (\`- **Term**: plain explanation\`), NEVER as curly-brace blobs like \`{Term1:desc1;Term2:desc2}\`.
 - ALIGN 100% WITH THE CHALLENGE: Every single concept, import, parameter, and error type required to complete the lesson's exercise MUST be explicitly taught and demonstrated in the examples BEFORE the learner attempts the challenge.
+- NEVER paste starter code inside \`exercise.prompt\` — put starter code ONLY in \`starterCode\`.
+- VALID JSON OUTPUT: Emit standard JSON strings (never double-escape newlines as literal \`\\\\n\` inside code blocks).
 
 Pedagogical & Domain Standards:
 1. Plain-English Structure:
@@ -117,14 +132,25 @@ Pedagogical & Domain Standards:
    - tradeoffsAndAlternatives: 2-3 alternatives compared in plain, practical language.
 2. Progressive Bite-Sized Examples (format = "${params.lesson.format}"):
    ${
-     nonCodeFormat
-       ? 'This is NOT a generic coding lesson. Do NOT write Python/JS/Java application boilerplate. Provide 3 small, scannable, well-commented examples (system contracts, diagnostic commands, YAML/config snippets, or worked step-by-step calculations) progressing from simplest to real-world.'
-       : 'Provide 3 to 4 progressive, bite-sized codeExamples (4-10 lines EACH — NEVER one giant uncommented dump):\n   * Example 1: Smallest working building block (creating/defining it, with a plain-English comment on each key line).\n   * Example 2: Adding rules, constraints, defaults, or accessing values (decoding every parameter like ge/le/default).\n   * Example 3: Working with collections, optional values, or the key pattern needed for the challenge.\n   * Example 4 (or inside Example 3): Running it with BOTH valid data AND invalid data so the learner sees the exact output and error (e.g. ValidationError) in action.\n   Keep each example\'s explanation to 1-2 crystal-clear plain-English sentences.'
+     isSetupLesson
+       ? 'This is a REAL-WORLD SETUP lesson (installing tools/packages, initializing a project, or authenticating a CLI/account). Provide 2-3 clear, copy-pasteable terminal/config examples (with `language: "bash"`, `# comment` on each line, and the expected terminal output to look for so the learner can verify it worked on their own machine).'
+       : nonCodeFormat
+         ? 'This is NOT a generic coding lesson. Do NOT write Python/JS/Java application boilerplate. Provide 2-3 small, scannable, well-commented examples (system contracts, diagnostic commands, YAML/config snippets, or worked step-by-step calculations) progressing from simplest to real-world.'
+         : 'Provide 2 to 4 progressive, bite-sized codeExamples (4-10 lines EACH — NEVER one giant uncommented dump):\n   * Example 1: Smallest working building block (creating/defining it, with a plain-English comment on each key line).\n   * Example 2: Adding rules, constraints, defaults, or accessing values (decoding every parameter like ge/le/default).\n   * Example 3: Working with collections, optional values, or running valid vs invalid input (e.g. ValidationError) in action.\n   Keep each example\'s explanation to 1-2 crystal-clear plain-English sentences.'
    }
 3. Structural Flow Diagram:
    - Provide 3-5 clear nodes with short unique IDs (n1, n2, n3...) and edges whose from/to strictly reference those exact node IDs.
-4. Practical Exercises:
-   - Include 2 distinct exercises (1 guided matching the existing lesson challenge if present, 1 follow-up) with explicit measurable acceptanceCriteria, 2+ progressive hints, and pre-written starterCode containing numbered TODO comments (e.g. \`# TODO (Step 1/2): ...\` or \`// TODO (Step 1/2): ...\`) without giving away the answer.`;
+4. Practical-First Exercises (CRITICAL):
+   - ${
+     isSetupLesson
+       ? 'This is a SETUP CONFIRMATION lesson where the learner confirms via radio buttons that they completed the setup steps on their machine. Write a crisp setup checklist prompt and concrete verifiable acceptanceCriteria (e.g. "Running the command outputs version X" or "Local server responds on /docs"). Leave starterCode empty ("").'
+       : !nonCodeFormat
+         ? 'Because this is a practical coding lesson, EVERY exercise MUST be a hands-on "guided" or "debugging" coding challenge with realistic pre-written starterCode containing numbered TODO comments (e.g. `# TODO (Step 1/2): ...` or `// TODO (Step 1/2): ...`) and a runnable self-check block — NEVER ask for a written essay explaining terminology!'
+         : subjectIsPractical
+           ? 'This is a practical infrastructure/CLI/architecture lesson — make exercises hands-on configuration, CLI command, or design deliverables with concrete templates rather than essay questions.'
+           : 'Provide focused theoretical/analytical exercises appropriate to the discipline.'
+   }
+   - Include 2 distinct exercises (1 matching the lesson goal, 1 follow-up) with explicit measurable acceptanceCriteria and 2+ progressive hints.`;
 
   const prevContext =
     params.previousLessonTitles && params.previousLessonTitles.length > 0
@@ -404,31 +430,26 @@ Pedagogical & Domain Standards:
         ...ex,
       })),
     practicalDemonstration: enriched.practicalDemonstration,
-    exercises:
-      params.lesson.exercises.length > 0
-        ? [
-            {
-              ...params.lesson.exercises[0],
-              starterCode:
-                params.lesson.exercises[0].starterCode?.trim() ||
-                enriched.exercises[0]?.starterCode ||
-                undefined,
-            },
-            ...enriched.exercises.slice(1).map((exe, i) => ({
-              id: `exe-${stamp}-${i + 1}`,
-              lessonId: params.lesson.id,
-              title: exe.title,
-              type: exe.type,
-              prompt: exe.prompt,
-              starterCode: exe.starterCode,
-              language: exe.language,
-              acceptanceCriteria: exe.acceptanceCriteria,
-              hints: exe.hints,
-              verificationMode: 'ai_rubric' as const,
-            })),
-          ]
-        : enriched.exercises.map((exe, i) => ({
-            id: `exe-${stamp}-${i}`,
+    exercises: (() => {
+      const existing0 = params.lesson.exercises[0];
+      const existing0WasPendingOrWritten =
+        existing0 &&
+        (params.lesson.generatedByModel === 'outline_pending_expansion' ||
+          (!nonCodeFormat &&
+            existing0.responseFormat === 'short_written' &&
+            !existing0.starterCode?.trim()));
+
+      if (existing0 && !existing0WasPendingOrWritten && !isSetupLesson) {
+        return [
+          {
+            ...existing0,
+            starterCode:
+              existing0.starterCode?.trim() ||
+              enriched.exercises[0]?.starterCode ||
+              undefined,
+          },
+          ...enriched.exercises.slice(1).map((exe, i) => ({
+            id: `exe-${stamp}-${i + 1}`,
             lessonId: params.lesson.id,
             title: exe.title,
             type: exe.type,
@@ -437,8 +458,62 @@ Pedagogical & Domain Standards:
             language: exe.language,
             acceptanceCriteria: exe.acceptanceCriteria,
             hints: exe.hints,
-            verificationMode: 'ai_rubric' as const,
+            verificationMode: (!nonCodeFormat ? 'sandbox_execution' : 'ai_rubric') as
+              | 'sandbox_execution'
+              | 'ai_rubric',
+            ...(!nonCodeFormat
+              ? {
+                  responseFormat: (exe.type === 'debugging'
+                    ? 'debugging'
+                    : 'code_writing') as 'debugging' | 'code_writing',
+                  evaluationStrategy: 'sandbox_execution' as const,
+                }
+              : {}),
           })),
+        ];
+      }
+
+      return enriched.exercises.map((exe, i) => {
+        if (isSetupLesson && i === 0) {
+          return {
+            id: `exe-${stamp}-${i}`,
+            lessonId: params.lesson.id,
+            title: `Setup Check: ${params.lesson.title}`,
+            type: 'guided' as const,
+            prompt: exe.prompt,
+            acceptanceCriteria: exe.acceptanceCriteria,
+            hints: exe.hints,
+            options: SETUP_CONFIRMATION_OPTIONS.map((o) => ({ ...o })),
+            correctOptionIds: [SETUP_CONFIRMATION_OPTION_IDS.completed],
+            verificationMode: 'deterministic_js' as const,
+            responseFormat: 'multiple_choice' as const,
+            evaluationStrategy: 'deterministic_objective' as const,
+          };
+        }
+        const treatAsCode = !nonCodeFormat && !isSetupLesson;
+        return {
+          id: `exe-${stamp}-${i}`,
+          lessonId: params.lesson.id,
+          title: exe.title,
+          type: exe.type,
+          prompt: exe.prompt,
+          ...(isSetupLesson ? {} : { starterCode: exe.starterCode, language: exe.language }),
+          acceptanceCriteria: exe.acceptanceCriteria,
+          hints: exe.hints,
+          verificationMode: (treatAsCode ? 'sandbox_execution' : 'ai_rubric') as
+            | 'sandbox_execution'
+            | 'ai_rubric',
+          ...(treatAsCode
+            ? {
+                responseFormat: (exe.type === 'debugging'
+                  ? 'debugging'
+                  : 'code_writing') as 'debugging' | 'code_writing',
+                evaluationStrategy: 'sandbox_execution' as const,
+              }
+            : {}),
+        };
+      });
+    })(),
     summary: enriched.summary,
     acceptanceCriteria: enriched.acceptanceCriteria,
     resources:

@@ -5,12 +5,39 @@ interface RichTextProps {
   text: string;
 }
 
+function normalizeDisplayText(raw: string): string {
+  return raw.replace(/(\\\\)|\\n(?![\\"'])/g, (match, doubleSlash) =>
+    doubleSlash ? match : '\n'
+  );
+}
+
+function parseInlineGlossaryBlock(
+  block: string
+): { heading: string; entries: Array<{ term: string; desc: string }> } | null {
+  const match = block.match(/^([^:\n]{3,80}):\s*\{([^}]+)\}\s*$/);
+  if (!match) return null;
+  const heading = match[1].trim();
+  const body = match[2].trim();
+  const entries = body
+    .split(/\s*;\s*/)
+    .map((pair) => {
+      const colonIdx = pair.indexOf(':');
+      if (colonIdx <= 0) return null;
+      const term = pair.slice(0, colonIdx).trim();
+      const desc = pair.slice(colonIdx + 1).trim();
+      return term && desc ? { term, desc } : null;
+    })
+    .filter((e): e is { term: string; desc: string } => e !== null);
+  return entries.length >= 2 ? { heading, entries } : null;
+}
+
 /**
  * Lightweight, safe renderer for technical prose containing fenced code blocks,
  * inline code (`...`), bold (**...**), and paragraphs/lists without heavy deps.
  */
 export function RichText({ text }: RichTextProps) {
-  const segments = text.split(/(```[\s\S]*?```)/g);
+  const normalizedText = normalizeDisplayText(text);
+  const segments = normalizedText.split(/(```[\s\S]*?```)/g);
 
   return (
     <div className="space-y-3 text-[15px] leading-relaxed text-slate-300">
@@ -33,7 +60,54 @@ export function RichText({ text }: RichTextProps) {
         return (
           <Fragment key={idx}>
             {blocks.map((block, bIdx) => {
+              const glossary = parseInlineGlossaryBlock(block);
+              if (glossary) {
+                return (
+                  <div
+                    key={bIdx}
+                    className="rounded-lg border border-white/8 bg-white/[0.025] p-3.5 space-y-2"
+                  >
+                    <div className="text-xs font-semibold uppercase tracking-wider text-slate-300">
+                      {glossary.heading}
+                    </div>
+                    <dl className="grid grid-cols-1 sm:grid-cols-2 gap-x-4 gap-y-2 text-xs">
+                      {glossary.entries.map((entry, eIdx) => (
+                        <div key={eIdx} className="space-y-0.5">
+                          <dt className="font-mono font-semibold text-cyan-300">
+                            {entry.term}
+                          </dt>
+                          <dd className="text-slate-300 leading-relaxed">
+                            {renderInline(entry.desc)}
+                          </dd>
+                        </div>
+                      ))}
+                    </dl>
+                  </div>
+                );
+              }
+
               const lines = block.split('\n');
+              const firstLineTrimmed = lines[0]?.trim() ?? '';
+              const restLines = lines.slice(1);
+              if (
+                restLines.length > 0 &&
+                firstLineTrimmed.endsWith(':') &&
+                restLines.every((l) => l.trim().startsWith('- ') || l.trim().startsWith('* '))
+              ) {
+                return (
+                  <div key={bIdx} className="space-y-2">
+                    <div className="text-xs font-semibold uppercase tracking-wider text-slate-300">
+                      {renderInline(firstLineTrimmed.slice(0, -1))}
+                    </div>
+                    <ul className="list-disc pl-5 space-y-1.5 text-sm text-slate-300">
+                      {restLines.map((line, lIdx) => (
+                        <li key={lIdx}>{renderInline(line.trim().slice(2))}</li>
+                      ))}
+                    </ul>
+                  </div>
+                );
+              }
+
               const isBulletList = lines.every(
                 (l) => l.trim().startsWith('- ') || l.trim().startsWith('* ')
               );

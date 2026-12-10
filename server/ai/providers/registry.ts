@@ -469,6 +469,10 @@ export function createCompatClientFromAdapter(
           tools: functionDeclarations.length > 0 ? functionDeclarations : undefined,
           enableWebSearch: enableWebSearch && caps.webSearchGrounding,
           thinkingLevel,
+          maxTokens:
+            typeof cfg.maxOutputTokens === 'number' && Number.isFinite(cfg.maxOutputTokens)
+              ? cfg.maxOutputTokens
+              : undefined,
         };
 
         const usageHooks = getActiveAIUsageHooks();

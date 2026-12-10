@@ -43,6 +43,7 @@ import type {
   CreateAssessmentBlueprintRequest,
   CreateRetentionRevisionSessionRequest,
   DiagnosticTurnResponse,
+  DraftRefineResponse,
   HumanReviewActionResponse,
   HumanReviewAuditEvent,
   HumanReviewDecision,
@@ -64,6 +65,7 @@ import type {
   LearningPath,
   Lesson,
   MentorMode,
+  Milestone,
   NextPracticeExerciseRequest,
   PracticeAttemptRecord,
   PracticeEvaluationResult,
@@ -191,6 +193,29 @@ export const apiClient = {
       method: 'PUT',
       body: JSON.stringify(patch),
     });
+  },
+
+  refineCurriculumDraft(
+    pathId: string,
+    payload: {
+      message: string;
+      history?: { role: 'user' | 'assistant'; content: string }[];
+      baseVersionId?: string;
+      baseDraft?: {
+        title?: string;
+        overallObjective?: string;
+        suggestedDurationWeeks?: number;
+        milestones?: Milestone[];
+      };
+    }
+  ): Promise<DraftRefineResponse> {
+    return request<DraftRefineResponse>(
+      `/api/architect/curriculum/${encodeURIComponent(pathId)}/refine`,
+      {
+        method: 'POST',
+        body: JSON.stringify(payload),
+      }
+    );
   },
 
   deletePath(pathId: string): Promise<{ deleted: boolean }> {

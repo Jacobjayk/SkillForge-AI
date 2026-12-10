@@ -49,6 +49,55 @@ export function evaluateObjectiveSubmission(params: {
     };
   }
 
+  const isSetupConfirmation = expectedSet.has('setup_completed');
+  if (isSetupConfirmation) {
+    const confirmedCompleted = selectedSet.has('setup_completed');
+    const needsTroubleshoot = selectedSet.has('setup_stuck');
+    const outcome = confirmedCompleted
+      ? 'correct'
+      : needsTroubleshoot
+        ? 'incorrect'
+        : 'partially_correct';
+    const scorePercent = confirmedCompleted ? 100 : needsTroubleshoot ? 0 : 50;
+    const criterionResults: PracticeCriterionEvaluation[] =
+      params.exercise.rubricCriteria.map((c) => ({
+        criterionId: c.id,
+        description: c.description,
+        met: confirmedCompleted ? 'full' : needsTroubleshoot ? 'missed' : 'partial',
+        scorePercent,
+        feedback: confirmedCompleted
+          ? 'Confirmed setup completion on your machine.'
+          : needsTroubleshoot
+            ? 'Setup step needs troubleshooting in AI Tutor.'
+            : 'Marked as reading ahead — complete setup before continuing.',
+      }));
+
+    return {
+      outcome,
+      scorePercent,
+      passed: confirmedCompleted,
+      verificationMethod: 'deterministic',
+      feedbackSummary: confirmedCompleted
+        ? 'Setup confirmed! Your environment is ready for the next lesson.'
+        : needsTroubleshoot
+          ? 'No problem — open AI Tutor below and share the exact command output or error so we can troubleshoot your setup.'
+          : 'Marked as reading ahead. Come back and confirm completion once you finish these setup steps on your machine.',
+      criterionResults,
+      reasoningGaps: needsTroubleshoot
+        ? ['Local or external setup step encountered an issue and needs troubleshooting.']
+        : [],
+      detectedMisconceptions: [],
+      suggestedNextSteps: confirmedCompleted
+        ? ['Continue to the next hands-on lesson.']
+        : needsTroubleshoot
+          ? ['Click "Troubleshoot setup in AI Tutor" and paste the command output or error message.']
+          : ['Complete the setup steps in the Lesson Guide, then confirm completion.'],
+      explanation: params.exercise.explanation,
+      referenceSolution: params.exercise.referenceSolution,
+      evaluatedAt: nowIso,
+    };
+  }
+
   let truePositives = 0;
   let falsePositives = 0;
   for (const sel of selectedSet) {

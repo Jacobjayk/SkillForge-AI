@@ -86,3 +86,22 @@ test('sanitizeExerciseForLearner hydrates guided starterCode when missing on cod
     '# Custom author starter\ndef custom():\n    pass'
   );
 });
+
+test('synthesizeGuidedStarterCode ignores __main__ dunder and avoids FastAPI boilerplate for pure Python exercises', () => {
+  const code = synthesizeGuidedStarterCode({
+    language: 'python',
+    title: 'Implement get_python_version',
+    prompt:
+      'Write a Python function called get_python_version that returns the Python version. Include a `__main__` block that prints it.',
+    instructions: [
+      'Returns "Python X.Y"',
+      'No errors thrown on execution',
+    ],
+    subject: 'FastAPI for AI Engineering',
+    lessonTitle: 'Check Python Version',
+  });
+
+  assert.ok(!code.includes('def __main__'));
+  assert.ok(!code.includes('FastAPI()'));
+  assert.match(code, /def get_python_version/);
+});

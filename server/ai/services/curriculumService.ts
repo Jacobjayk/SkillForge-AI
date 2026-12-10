@@ -13,15 +13,19 @@ import type {
   TopicCoverageReport,
 } from '../../../shared/types';
 import { clampEstimatedMinutes } from '../../../src/utils/progression';
-import { getGeminiClient, withGeminiRetry } from '../client';
+import { GeminiServiceError, getGeminiClient, withGeminiRetry } from '../client';
 import { getModelForRole } from '../modelConfig';
 import { executeWithZodValidation, type GeminiClientLike } from '../validation';
 import {
-  buildOutlineCorpus,
   buildPathCorpus,
   evaluateExpectedTopicCoverage,
-  synthesizeExpectedTopics,
+  findMatchingDomainDescriptor,
 } from './topicCoverageService';
+import {
+  isSetupConfirmationLesson,
+  SETUP_CONFIRMATION_OPTION_IDS,
+  SETUP_CONFIRMATION_OPTIONS,
+} from '../../adaptive/practiceSelector';
 
 const INSTRUCTIONAL_FORMATS = [
   'coding_and_debugging',
@@ -31,7 +35,7 @@ const INSTRUCTIONAL_FORMATS = [
   'conceptual_and_mathematical',
 ] as const;
 
-function normalizeInstructionalFormat(raw: unknown): unknown {
+export function normalizeInstructionalFormat(raw: unknown): unknown {
   if (typeof raw !== 'string') return raw;
   const key = raw.trim().toLowerCase().replace(/[\s-]+/g, '_');
   if ((INSTRUCTIONAL_FORMATS as readonly string[]).includes(key)) {
@@ -200,13 +204,45 @@ function normalizeCurriculumOutlinePayload(raw: unknown): unknown {
   obj.competencies = normalizedComps;
   const fallbackCompCode = normalizedComps[0].code;
 
-  // Normalize milestones aliases (phases/stages/units/etc.) or flat top-level modules
+  // Unwrap nested container envelopes even when sibling metadata keys exist
+  const wrapperKeys = ['curriculum', 'learningPath', 'outline', 'course', 'path', 'data', 'result'];
+  if (!Array.isArray(obj.milestones)) {
+    for (const wk of wrapperKeys) {
+      const candidate = obj[wk];
+      if (candidate && typeof candidate === 'object' && !Array.isArray(candidate)) {
+        const inner = candidate as Record<string, unknown>;
+        if ('milestones' in inner || 'modules' in inner || 'phases' in inner || 'stages' in inner || 'weeks' in inner) {
+          Object.assign(obj, inner);
+          break;
+        }
+      }
+    }
+  }
+
+  // Normalize milestones aliases (phases/stages/units/weeks/etc.), object-maps, or flat top-level modules
+  if (!Array.isArray(obj.milestones)) {
+    if (obj.milestones && typeof obj.milestones === 'object') {
+      const vals = Object.values(obj.milestones as Record<string, unknown>).filter(
+        (v) => v && typeof v === 'object'
+      );
+      if (vals.length > 0) obj.milestones = vals;
+    }
+  }
   if (!Array.isArray(obj.milestones)) {
     const aliasKeys = [
       'phases',
       'stages',
       'units',
       'sections',
+      'weeks',
+      'roadmap',
+      'tracks',
+      'levels',
+      'parts',
+      'syllabus',
+      'chapters',
+      'steps',
+      'blocks',
       'curriculumMilestones',
       'curriculum_milestones',
       'learningMilestones',
@@ -232,6 +268,31 @@ function normalizeCurriculumOutlinePayload(raw: unknown): unknown {
         },
       ];
     }
+    // Structural fallback: find any array whose elements look like milestones or modules
+    if (!Array.isArray(obj.milestones)) {
+      for (const val of Object.values(obj)) {
+        if (!Array.isArray(val) || val.length === 0) continue;
+        const first = val[0];
+        if (!first || typeof first !== 'object' || Array.isArray(first)) continue;
+        const rec = first as Record<string, unknown>;
+        if (Array.isArray(rec.modules)) {
+          obj.milestones = val;
+          break;
+        }
+        if (Array.isArray(rec.lessonOutlines) || Array.isArray(rec.lessons)) {
+          obj.milestones = [
+            {
+              title: `Core ${subject} Mastery`,
+              outcome: `Complete all structured modules and verified deliverables for ${subject}.`,
+              completionCriteria: ['Complete all modules and pass module assessments'],
+              estimatedHours: 12,
+              modules: val,
+            },
+          ];
+          break;
+        }
+      }
+    }
   }
 
   // Deep-normalize milestones -> modules -> lessonOutlines
@@ -239,7 +300,7 @@ function normalizeCurriculumOutlinePayload(raw: unknown): unknown {
     let modSeq = 1;
     obj.milestones = (obj.milestones as unknown[])
       .filter((m): m is Record<string, unknown> => Boolean(m && typeof m === 'object'))
-      .slice(0, 6)
+      .slice(0, 12)
       .map((ms, msIdx) => {
         const msTitle = ensureString(ms.title, 3, `Milestone ${msIdx + 1}`);
         const rawMods = Array.isArray(ms.modules)
@@ -249,42 +310,57 @@ function normalizeCurriculumOutlinePayload(raw: unknown): unknown {
             : [];
         const normalizedMods = (rawMods as unknown[])
           .filter((mod): mod is Record<string, unknown> => Boolean(mod && typeof mod === 'object'))
-          .slice(0, 6)
+          .slice(0, 12)
           .map((mod) => {
             const code = ensureString(mod.moduleCode, 2, `MOD${modSeq++}`);
             const modTitle = ensureString(mod.title, 3, `${subject} Module ${code}`);
-            const rawCodes = coerceStringArray(mod.competencyCodes, [fallbackCompCode], 6);
+            const rawCodes = coerceStringArray(mod.competencyCodes, [fallbackCompCode], 8);
             const rawLessons = Array.isArray(mod.lessonOutlines)
               ? mod.lessonOutlines
               : Array.isArray(mod.lessons)
                 ? mod.lessons
                 : [];
+            let prevLessonTitle: string | null = null;
             const normalizedLessons = (rawLessons as unknown[])
-              .filter((lo): lo is Record<string, unknown> => Boolean(lo && typeof lo === 'object'))
-              .slice(0, 6)
-              .map((lo, loIdx) => {
+              .filter(
+                (lo): lo is string | Record<string, unknown> =>
+                  (typeof lo === 'string' && lo.trim().length > 0) ||
+                  Boolean(lo && typeof lo === 'object' && !Array.isArray(lo))
+              )
+              .slice(0, 20)
+              .map((rawLo, loIdx) => {
+                const lo: Record<string, unknown> =
+                  typeof rawLo === 'string' ? { title: rawLo.trim() } : rawLo;
                 const loTitle = ensureString(
                   lo.title,
                   3,
                   `${modTitle} — Lesson ${loIdx + 1}`
                 );
+                const focusOrObjective =
+                  lo.focus ?? lo.objectiveStatement ?? lo.objective;
+                const rawPrereqs = Array.isArray(lo.prerequisites)
+                  ? coerceStringArray(lo.prerequisites, [], 10)
+                  : prevLessonTitle
+                    ? [prevLessonTitle]
+                    : [];
+                prevLessonTitle = loTitle;
                 return {
                   ...lo,
                   title: loTitle,
-                  estimatedMinutes: lo.estimatedMinutes ?? 40,
+                  estimatedMinutes: lo.estimatedMinutes ?? 10,
                   format: lo.format ?? mod.format ?? 'coding_and_debugging',
                   objectiveStatement: ensureString(
-                    lo.objectiveStatement,
+                    focusOrObjective,
                     8,
-                    `Apply and verify core techniques in ${loTitle}.`
+                    `Build and verify ${loTitle} in ${modTitle}.`
                   ),
                   measurableCriteria: ensureString(
                     lo.measurableCriteria,
                     5,
-                    `Verified hands-on output demonstrating ${loTitle}.`
+                    `Working verified output demonstrating ${loTitle}.`
                   ),
                   keyTopics: coerceStringArray(lo.keyTopics, [loTitle], 10),
-                  prerequisites: coerceStringArray(lo.prerequisites, [], 10),
+                  prerequisites: rawPrereqs,
                 };
               });
             return {
@@ -505,7 +581,7 @@ export const CurriculumOutlineSchema = z.preprocess(
         })
       )
       .min(1)
-      .max(12),
+      .max(16),
     milestones: z
       .array(
         z.object({
@@ -531,20 +607,20 @@ export const CurriculumOutlineSchema = z.preprocess(
                 ),
                 prerequisiteModuleCodes: z
                   .array(z.string().trim().min(1).max(40))
-                  .max(10),
-                estimatedMinutes: clampedNumber(15, 480),
+                  .max(12),
+                estimatedMinutes: clampedNumber(10, 480),
                 format: InstructionalFormatSchema,
                 competencyCodes: z
                   .array(z.string().trim().min(1).max(40))
                   .min(1)
-                  .max(6),
+                  .max(8),
                 practicalAssignmentTitle: z.string().trim().min(3).max(200),
                 practicalAssignmentScenario: z.string().trim().min(5).max(1200),
                 lessonOutlines: z
                   .array(
                     z.object({
                       title: z.string().trim().min(3).max(200),
-                      estimatedMinutes: clampedNumber(10, 180),
+                      estimatedMinutes: clampedNumber(5, 180),
                       format: InstructionalFormatSchema,
                       objectiveStatement: z.string().trim().min(8).max(500),
                       measurableCriteria: z.string().trim().min(5).max(500),
@@ -558,15 +634,15 @@ export const CurriculumOutlineSchema = z.preprocess(
                     })
                   )
                   .min(1)
-                  .max(6),
+                  .max(20),
               })
             )
             .min(1)
-            .max(6),
+            .max(12),
         })
       )
       .min(1)
-      .max(6),
+      .max(12),
     capstoneProject: z.object({
       title: z.string().trim().min(3).max(200),
       description: z.string().trim().min(10).max(1500),
@@ -642,7 +718,7 @@ function normalizeExpandedModulePayload(raw: unknown): unknown {
   if (Array.isArray(obj.lessons)) {
     obj.lessons = (obj.lessons as unknown[])
       .filter((l): l is Record<string, unknown> => Boolean(l && typeof l === 'object'))
-      .slice(0, 6)
+      .slice(0, 20)
       .map((l, idx) => {
         const title = ensureString(l.title, 3, `Lesson ${idx + 1}`);
         const rawNodes = Array.isArray(l.diagramNodes)
@@ -917,7 +993,7 @@ export const ExpandedModuleSchema = z.preprocess(
     .array(
       z.object({
         title: z.string().trim().min(3).max(200),
-        estimatedMinutes: clampedNumber(10, 180),
+        estimatedMinutes: clampedNumber(5, 180),
         format: InstructionalFormatSchema,
         objectiveStatement: z.string().trim().min(8).max(500),
         measurableCriteria: z.string().trim().min(5).max(500),
@@ -1003,7 +1079,7 @@ export const ExpandedModuleSchema = z.preprocess(
       })
     )
     .min(1)
-    .max(6),
+    .max(20),
   moduleAssessmentQuestions: z
     .array(
       z.object({
@@ -1257,8 +1333,6 @@ function sanitizeModuleQuestions(params: {
 export async function generateCurriculumOutline(params: {
   diagnosticProfile: DiagnosticTurnResponse['collectedProfile'];
   rawGoalPrompt: string;
-  essentialTopics: string[];
-  enrichmentTopics: string[];
   client?: GeminiClientLike;
 }): Promise<RawOutlinePayload> {
   const ai = params.client ?? getGeminiClient();
@@ -1269,31 +1343,38 @@ export async function generateCurriculumOutline(params: {
   );
 
   const systemInstruction = `You are the SkillForge AI Curriculum Outline Architect (Pass A of 2-Pass Generation).
-Design the structural curriculum blueprint FIRST so every essential domain topic, prerequisite dependency, and measurable Bloom objective is complete before detailed lesson authoring.
+Design an intelligently scoped, Dometrain-style hands-on curriculum blueprint tailored strictly to what the learner wants to achieve, their existing experience, and their target depth.
 
 Strict Pass-A Standards:
-1. Structure:
-   - Generate EXACTLY 3 ordered milestones: (1) Foundations & Core Principles, (2) Applied Engineering & Integration, (3) Production Reliability, Troubleshooting & Trade-offs.
-   - Generate 4 to 5 focused modules across those 3 milestones (at least 1-2 modules per milestone) and 2-3 bite-sized lesson outlines per module (8-12 lessons total).
-   - Target approximately 15-25 minutes per lesson (adjusted to subject complexity). Each lesson MUST focus on ONE concrete concept + ONE verifiable in-platform challenge — avoid bloated 60-minute lessons that bundle unrelated topics.
+1. Intelligent Scope-Driven Micro-Lesson Sizing & Complete Course Arc:
+   - Each \`lessonOutlines\` entry is intentionally ultra-compact (\`{ title, estimatedMinutes, focus }\`) so you can output the COMPLETE end-to-end syllabus across ALL milestones and modules in one pass without truncating.
+   - NEVER stop after 1 milestone or 1 module on a multi-week or applied mastery course. Map the ENTIRE progression from first working code through core features, domain/AI workflows, error handling, testing, performance, and deployment.
+   - Decide the number of milestones, modules, and micro-lessons INTELLIGENTLY based on the real breadth of the learner's goal, weekly hours, background, and desired proficiency — NEVER squeeze a broad multi-week track into 5 lessons:
+     * Narrow 1-week focused skill / quick intro -> ~8-15 micro-lessons across 2-4 modules.
+     * Practical framework / applied engineering track (e.g. FastAPI for AI Engineering) -> ~25-45 micro-lessons across 3-5 milestones (2-3 modules each, 4-8 micro-lessons per module).
+     * Comprehensive full language/platform mastery track -> ~45-80+ micro-lessons across 4-8 milestones and 8-12+ modules.
+   - Just like Dometrain, make every lesson an atomic single-skill micro-lesson (5-15 minutes each — ONE focused skill + ONE practical challenge per lesson, NOT bundled 60-minute topics).
+   - START WITH PRACTICAL VALUE ON LESSON 1: Put the learner writing useful, real code or configuration on Lesson 1 (e.g., for FastAPI, Lesson 1 builds your first \`FastAPI()\` endpoint — skip low-level protocol plumbing like raw ASGI/WSGI or TCP sockets unless the learner explicitly asks for internals).
+   - RESPECT LEARNER EXISTING KNOWLEDGE: If the learner already knows intermediate Python (or another baseline), do NOT waste modules re-teaching basic variables/loops — briefly introduce only the needed syntax (e.g. Pydantic hints or \`async/await\`) right where it is used.
    - Tag every module with curriculumTier ('essential' or 'enrichment') and prerequisiteModuleCodes (referencing earlier moduleCodes only; MOD1 has []).
-   - Define 4 to 6 distinct competencies with codes (e.g. NET-101, GO-201).
-2. Domain Format Adaptation:
-   - Programming / Frameworks -> coding_and_debugging
-   - System Design / Architecture -> architecture_and_design
-   - Cloud / Kubernetes / Terraform -> cloud_and_operations
-   - Linux / Networking / Security / Threat Modeling -> troubleshooting_and_cli
-   - Math / Algorithms / Databases / Theory -> conceptual_and_mathematical or coding_and_debugging
+   - Define distinct competencies with codes (e.g. FASTAPI-101, PYD-201).
+2. Practical-First Domain Format Adaptation (CRITICAL):
+   - PRACTICAL SUBJECTS (programming, frameworks, AI/LLM APIs, DevOps, Cloud, SQL, CLI/Linux, Architecture/System Design):
+     * Programming / Frameworks / AI Engineering -> EVERY lesson MUST use format="coding_and_debugging". NEVER assign "conceptual_and_mathematical" or written essays to a coding course!
+     * Cloud / Infrastructure / CI-CD -> "cloud_and_operations".
+     * Linux / Networking / Security / CLI -> "troubleshooting_and_cli".
+     * System Design / Architecture -> "architecture_and_design".
+   - STRICTLY THEORETICAL SUBJECTS ONLY (e.g., Philosophy, History, Ethics, Pure Mathematical Proofs, Macroeconomics theory) -> use "conceptual_and_mathematical".
    ${
      nonProgramming
        ? 'CRITICAL FOR NON-PROGRAMMING SUBJECT: NEVER assign format="coding_and_debugging".'
        : ''
    }
-3. Learning Objective Clarity:
-   - Every objectiveStatement MUST describe a concrete, observable action across the subject discipline (e.g., Design, Configure, Implement, Enforce, Containerize, Systematize, Derive, Prove, Subnet, Trace, Diagnose, Evaluate, Audit, Provision, Benchmark, Verify). NEVER use passive verbs like "Learn" or "Understand".
-   - Every measurableCriteria MUST specify concrete verification evidence explaining what successful completion looks like (artifacts produced, invariants proven, tests passing, latency/error thresholds, or failure cases resolved).
-4. Essential Topic Coverage (MANDATORY):
-   - You MUST weave EVERY essential topic below explicitly into module titles, lesson outlines, keyTopics, and practical assignments so zero essential topics are omitted.`;
+3. Compact Outline Clarity:
+   - Keep each lesson \`focus\` to one crisp, action-oriented sentence starting with a concrete verb (e.g., Build, Implement, Validate, Configure, Debug, Stream, Test, Deploy — NEVER passive verbs like "Learn" or "Understand" in practical tracks).
+   - Write every module rationale and milestone outcome in direct learner-facing language (e.g., "Build async FastAPI routes and return validated JSON"), never meta-teacher phrasing like "Introduce..." or "Teach how to...".
+   - REAL-WORLD SETUP LESSONS: Local environment initialization, package/CLI installs, and cloud account/CLI auth steps are welcome when genuinely needed so the learner builds a real working setup; keep them concise (5-10m) and clearly describe the commands and expected verification output.
+   - LOGICAL DEPENDENCY ORDER: In testing modules, place mocking / dependency overrides BEFORE CI integration.`;
 
   const prompt = `Architect the Pass-A Curriculum Outline for:
 - Subject: ${p.subject}
@@ -1306,9 +1387,7 @@ Strict Pass-A Standards:
 - Desired Proficiency: ${p.desiredProficiency}
 - Weekly Hours: ${p.weeklyHours}
 - Preferred Approach: ${p.preferredApproach}
-- Practical Outcomes: ${p.practicalOutcomes.join('; ')}
-- ESSENTIAL TOPICS THAT MUST BE COVERED: ${params.essentialTopics.join(', ')}
-- OPTIONAL ENRICHMENT TOPICS: ${params.enrichmentTopics.join(', ')}`;
+- Practical Outcomes: ${p.practicalOutcomes.join('; ')}`;
 
   return executeWithZodValidation({
     operationName: 'CurriculumOutlinePassA',
@@ -1320,6 +1399,7 @@ Strict Pass-A Standards:
           contents: `${correctionHint ? `CORRECTION REQUIRED: ${correctionHint}\n\n` : ''}${prompt}`,
           config: {
         systemInstruction,
+        maxOutputTokens: 8192,
         thinkingConfig: { thinkingLevel: ThinkingLevel.MEDIUM },
         responseMimeType: 'application/json',
         responseSchema: {
@@ -1402,29 +1482,16 @@ Strict Pass-A Standards:
                             properties: {
                               title: { type: Type.STRING },
                               estimatedMinutes: { type: Type.INTEGER },
+                              focus: { type: Type.STRING },
                               format: {
                                 type: Type.STRING,
                                 enum: [...INSTRUCTIONAL_FORMATS],
-                              },
-                              objectiveStatement: { type: Type.STRING },
-                              measurableCriteria: { type: Type.STRING },
-                              keyTopics: {
-                                type: Type.ARRAY,
-                                items: { type: Type.STRING },
-                              },
-                              prerequisites: {
-                                type: Type.ARRAY,
-                                items: { type: Type.STRING },
                               },
                             },
                             required: [
                               'title',
                               'estimatedMinutes',
-                              'format',
-                              'objectiveStatement',
-                              'measurableCriteria',
-                              'keyTopics',
-                              'prerequisites',
+                              'focus',
                             ],
                           },
                         },
@@ -1433,13 +1500,8 @@ Strict Pass-A Standards:
                         'moduleCode',
                         'title',
                         'rationale',
-                        'curriculumTier',
-                        'prerequisiteModuleCodes',
-                        'estimatedMinutes',
                         'format',
                         'competencyCodes',
-                        'practicalAssignmentTitle',
-                        'practicalAssignmentScenario',
                         'lessonOutlines',
                       ],
                     },
@@ -1448,8 +1510,6 @@ Strict Pass-A Standards:
                 required: [
                   'title',
                   'outcome',
-                  'completionCriteria',
-                  'estimatedHours',
                   'modules',
                 ],
               },
@@ -1482,11 +1542,8 @@ Strict Pass-A Standards:
             'startingProficiency',
             'desiredProficiency',
             'suggestedDurationWeeks',
-            'prerequisites',
-            'completionCriteria',
             'competencies',
             'milestones',
-            'capstoneProject',
           ],
         },
       },
@@ -1497,8 +1554,13 @@ Strict Pass-A Standards:
       if (compCodes.size !== data.competencies.length) {
         return 'competencies must have unique code values.';
       }
+      const totalMilestones = data.milestones.length;
+      let totalModules = 0;
+      let totalLessons = 0;
       for (const ms of data.milestones) {
         for (const mod of ms.modules) {
+          totalModules++;
+          totalLessons += mod.lessonOutlines.length;
           if (nonProgramming && mod.format === 'coding_and_debugging') {
             return `Module "${mod.title}" uses coding_and_debugging format for non-programming subject "${p.subject}".`;
           }
@@ -1516,8 +1578,34 @@ Strict Pass-A Standards:
           }
         }
       }
+
+      const statedWeeks = Math.max(1, data.suggestedDurationWeeks || 1);
+      const weeklyHours = Math.max(1, p.weeklyHours || 3);
+      const budgetHours = statedWeeks * weeklyHours;
+      const isNarrowScope =
+        statedWeeks <= 1 ||
+        budgetHours <= 5 ||
+        /\b(quick|crash course|single topic|1[- ]?week|basics only|short intro)\b/i.test(
+          `${params.rawGoalPrompt} ${p.learningObjective}`
+        );
+
+      if (!isNarrowScope) {
+        const minMilestones = statedWeeks >= 4 || budgetHours >= 14 ? 3 : 2;
+        const minModules = statedWeeks >= 4 || budgetHours >= 14 ? 5 : 3;
+        const minLessons = statedWeeks >= 4 || budgetHours >= 14 ? 20 : 12;
+
+        if (
+          totalMilestones < minMilestones ||
+          totalModules < minModules ||
+          totalLessons < minLessons
+        ) {
+          return `Curriculum outline is incomplete for a ${statedWeeks}-week (~${budgetHours}h) "${p.subject}" track: received only ${totalMilestones} milestone(s), ${totalModules} module(s), and ${totalLessons} micro-lesson(s). Expand the full end-to-end progression to at least ${minMilestones} milestones, ${minModules} modules, and ${minLessons}+ atomic 5-15m micro-lessons using compact { title, estimatedMinutes, focus } lesson entries covering foundations, core workflows, applied/AI integration, testing, and production readiness.`;
+        }
+      }
+
       return null;
     },
+    maxAttempts: 3,
   });
 }
 
@@ -1526,7 +1614,7 @@ Strict Pass-A Standards:
  * diagrams, trade-off tables, exercises, practical assignment deliverables,
  * and multi-format module assessments. Executed concurrently per module.
  */
-async function expandSingleModulePassB(params: {
+interface ExpandSingleModulePassBParams {
   subject: string;
   outlineTitle: string;
   desiredProficiency: string;
@@ -1536,23 +1624,40 @@ async function expandSingleModulePassB(params: {
   missingEssentialTopicsToInject: string[];
   nonProgramming: boolean;
   client?: GeminiClientLike;
-}): Promise<RawExpandedModulePayload> {
+}
+
+async function runModulePassBRequest(
+  params: ExpandSingleModulePassBParams,
+  options?: {
+    maxAttempts?: number;
+    operationSuffix?: string;
+    onPartialValid?: (data: RawExpandedModulePayload) => void;
+  }
+): Promise<RawExpandedModulePayload> {
   const ai = params.client ?? getGeminiClient();
   const model = getModelForRole('curriculum');
   const mod = params.moduleOutline;
+  const opName = `CurriculumExpandPassB:${mod.moduleCode}${options?.operationSuffix ?? ''}`;
+
+  const modHasSetupLesson = mod.lessonOutlines.some((lo) =>
+    isSetupConfirmationLesson(lo.title, '', lo.objectiveStatement)
+  );
 
   const systemInstruction = `You are the SkillForge AI Module Expansion Engine (Pass B of 2-Pass Generation).
 Write lessons so clearly that a regular person with ZERO prior background in this topic understands every line on the first read.
 
 STRICT ANTI-JARGON & CLARITY RULES (CRITICAL):
+- SINGLE-TOPIC FOCUS RULE: Teach ONLY the single topic in this lesson's title. Never pull future lessons into an earlier lesson (for example, an "Install Python, Git, and VS Code" lesson ONLY covers installing those tools and running \`--version\` checks — NEVER dump \`venv\`, \`pip install fastapi\`, \`sys.version.split()\`, or \`uvicorn.run()\` into it!).
 - BAN buzzword soup: NEVER write dense corporate/academic sentences like "API contracts require strict runtime validation to ensure LLM function calling and RAG context schemas never crash production microservices."
 - Talk like a patient human teacher explaining to a friend: short sentences (10-18 words), everyday analogies first (e.g. "Think of Pydantic like a bouncer checking IDs before data enters your app").
-- DECODE EVERY SYMBOL & TERM: Never drop an unexplained keyword, abbreviation, or syntax token into a code snippet or challenge (e.g., if you use \`ge=1\`, \`le=100\`, \`...\`, \`Optional[List[str]]\`, or \`ValidationError\`, explicitly explain what each one stands for and does in plain English!).
+- DECODE EVERY SYMBOL & TERM: Never drop an unexplained keyword, abbreviation, or syntax token into a code snippet or challenge. Format "Key Terms & Syntax Decoded" strictly as separate markdown bullet lines (\`- **Term**: plain explanation\`), NEVER as curly-brace blobs like \`{Term1:desc1;Term2:desc2}\`.
 - TEACH EVERYTHING THE CHALLENGE NEEDS: Every single function, parameter, type, or pattern needed to complete the lesson's exercise MUST be taught and demonstrated in the examples above it.
-- BITE-SIZED PROGRESSIVE EXAMPLES: Populate \`codeExamples\` with 3 short, progressive snippets (4-10 lines EACH, never one giant uncommented dump):
+- NEVER paste starter code inside \`exercisePrompt\` — put code ONLY in \`exerciseStarterCode\`.
+- BITE-SIZED PROGRESSIVE EXAMPLES: Populate \`codeExamples\` with 2-3 short, progressive snippets (4-8 lines EACH, concise and token-efficient, never one giant uncommented dump):
   * Example 1: Smallest working example (how to create/define it, with inline comments on key lines).
   * Example 2: Adding rules, options, or modifying/accessing values (decoding every parameter).
-  * Example 3: Running it in action — showing both valid usage AND what an error looks like when given bad input.
+  * Example 3 (optional): Running it in action — showing valid usage and what an error looks like when given bad input.
+- VALID JSON OUTPUT: Emit standard JSON strings (never double-escape newlines as literal \`\\\\n\` inside code blocks and never wrap code blocks in markdown fences).
 
 Strict Expansion Requirements:
 1. Lesson Depth (CRITICAL):
@@ -1561,7 +1666,7 @@ Strict Expansion Requirements:
      * objectiveStatement starting with a clear plain-English action verb + concrete measurableCriteria
      * motivation (2-3 plain sentences with an everyday analogy explaining what this is and why it's useful — ZERO unexplained jargon)
      * problemSolved & relationToPrevious (concrete everyday example of what goes wrong without this, and how it builds on the last lesson)
-     * conceptualExplanation (>= 80 chars: explain how it works in simple everyday words, followed by a short bulleted "Key Terms & Syntax Decoded" list defining any new words or abbreviations used in this lesson)
+     * conceptualExplanation (>= 80 chars: explain how it works in simple everyday words, followed by a bulleted "Key Terms & Syntax Decoded:" section using one \`- **Term**: explanation\` bullet per line)
      * internalMechanics (>= 120 chars: numbered 1-2-3 walkthrough of what happens step by step in plain English)
      * whenToUse, commonMistakes (>= 2 realistic beginner pitfalls explained simply), practicalApplications (>= 2 relatable real-world examples)
      * tradeoffsAndAlternatives (>= 2 comparative approaches with simple pros, cons, whenToUse)
@@ -1569,12 +1674,19 @@ Strict Expansion Requirements:
      * codeExamples (2-3 progressive snippets) + codeExampleTitle/Language/Code/Explanation (matching Example 1): ${
        params.nonProgramming
          ? 'NON-PROGRAMMING SUBJECT: NEVER assign format="coding_and_debugging" and NEVER write Python/JS/C#/Java functions or classes (no def/function/class). Use architecture_spec, http, dns, yaml, cli, or table artifacts.'
-         : 'Provide 3 short (4-10 line), line-by-line commented snippets progressing from basic creation -> rules/options -> running it with valid & invalid input.'
+         : modHasSetupLesson
+           ? 'For setup lessons (installing tools/packages, creating a venv, CLI login), keep codeExamples strictly to copy-pasteable terminal commands (`language: "bash"`) + expected output. For coding lessons, provide 2-3 short (4-10 line), line-by-line commented snippets.'
+           : 'Provide 3 short (4-10 line), line-by-line commented snippets progressing from basic creation -> rules/options -> running it with valid & invalid input.'
      }
-     * practicalDemonstration & ONE focused, IN-PLATFORM VERIFIABLE interactive challenge (exerciseTitle, exercisePrompt, exerciseResponseFormat, exerciseEvaluationStrategy, exercisePartialCreditRules, exerciseStarterCode, >= 2 exerciseAcceptanceCriteria, >= 2 progressive exerciseHints):
-       - CRITICAL: Target 15-25 minutes per lesson. Focus on ONE clear concept and ONE challenge verifiable directly inside SkillForge.
-       - NEVER instruct learners to perform unverifiable external actions (e.g. "create a new GitLab/GitHub repository", "push to a remote server", "provision a live AWS account", "install locally on your machine"). Instead, design an equivalent in-platform challenge (e.g. write the exact Git command sequence, author/fix a .gitlab-ci.yml config, write a testable function, debug a snippet, solve a numerical calculation, or analyze a concrete architecture scenario).
-       - Set exerciseResponseFormat to one of: code_writing, debugging, short_written, extended_written, numerical, multiple_choice, multiple_select, scenario, architecture_decision, configuration_analysis, practical_task (never force coding formats into non-programming subjects).
+     * practicalDemonstration & ONE focused interactive challenge (exerciseTitle, exercisePrompt, exerciseResponseFormat, exerciseEvaluationStrategy, exercisePartialCreditRules, exerciseStarterCode, >= 2 exerciseAcceptanceCriteria, >= 2 progressive exerciseHints):
+       - CRITICAL: Target 5-15 minutes per micro-lesson. Focus on ONE concrete skill directly matching this lesson's title.
+       - SETUP LESSONS (tool/package install, venv setup, cloud account/CLI auth, starting local dev server): write a clear setup verification prompt + concrete checks (e.g. \`python --version\` output), leave \`exerciseStarterCode: ""\`, and set \`exerciseResponseFormat: "multiple_choice"\`, \`exerciseEvaluationStrategy: "deterministic_objective"\` so SkillForge renders Setup Check radio confirmation buttons — NEVER invent an unrelated Python coding task!
+       - PRACTICAL-FIRST CHALLENGE RULE (CRITICAL): ${
+         params.nonProgramming
+           ? 'Never force coding formats into non-programming subjects. Prefer hands-on architecture_decision, configuration_analysis, or practical_task for DevOps/Cloud/Architecture/CLI; use short_written only when strictly theoretical.'
+           : 'For programming/framework lessons (excluding local/external setup lessons), EVERY lesson exercise MUST set exerciseResponseFormat to "code_writing" or "debugging" and exerciseEvaluationStrategy to "sandbox_execution" (if JS/TS/Python) — NEVER ask for a written essay ("short_written") explaining terminology when the learner can write or fix real code!'
+       }
+       - Set exerciseResponseFormat to one of: code_writing, debugging, short_written, extended_written, numerical, multiple_choice, multiple_select, scenario, architecture_decision, configuration_analysis, practical_task.
        - Set exerciseEvaluationStrategy to one of: sandbox_execution (for runnable JS/Python code), deterministic_objective, deterministic_numerical, or ai_rubric.
        - DOMETRAIN-STYLE GUIDED STARTER CODE (REQUIRED whenever exerciseResponseFormat is "code_writing" or "debugging"):
          * Provide realistic pre-written boilerplate in exerciseStarterCode: required imports, class/function/model signatures, type hints, and a runnable self-check block at the bottom (e.g., \`if __name__ == "__main__":\` in Python or sample calls/assertions in JS/TS) so the learner can click Run immediately.
@@ -1608,16 +1720,17 @@ ${mod.lessonOutlines
   )
   .join('\n')}`;
 
-  return executeWithZodValidation({
-    operationName: `CurriculumExpandPassB:${mod.moduleCode}`,
+  const result = await executeWithZodValidation({
+    operationName: opName,
     schema: ExpandedModuleSchema,
     generate: (correctionHint) =>
-      withGeminiRetry(`CurriculumExpandPassB:${mod.moduleCode}`, () =>
+      withGeminiRetry(opName, () =>
         ai.models.generateContent({
           model,
           contents: `${correctionHint ? `CORRECTION REQUIRED: ${correctionHint}\n\n` : ''}${prompt}`,
           config: {
         systemInstruction,
+        maxOutputTokens: 8192,
         thinkingConfig: { thinkingLevel: ThinkingLevel.MEDIUM },
         responseMimeType: 'application/json',
         responseSchema: {
@@ -1822,10 +1935,14 @@ ${mod.lessonOutlines
     })
   ),
     semanticValidate: (data) => {
-      if (data.lessons.length !== mod.lessonOutlines.length) {
+      if (data.lessons.length < mod.lessonOutlines.length) {
+        if (data.lessons.length >= 1) {
+          options?.onPartialValid?.(data);
+        }
         return `Expected ${mod.lessonOutlines.length} lessons for ${mod.moduleCode}, received ${data.lessons.length}.`;
       }
-      for (const l of data.lessons) {
+      const checkedLessons = data.lessons.slice(0, mod.lessonOutlines.length);
+      for (const l of checkedLessons) {
         if (params.nonProgramming && l.format === 'coding_and_debugging') {
           return `Lesson "${l.title}" cannot use coding_and_debugging for non-programming subject "${params.subject}".`;
         }
@@ -1866,19 +1983,253 @@ ${mod.lessonOutlines
       }
       return null;
     },
+    maxAttempts: options?.maxAttempts ?? 3,
   });
+
+  return {
+    ...result,
+    lessons: result.lessons.slice(0, mod.lessonOutlines.length),
+  };
+}
+
+/**
+ * Pass B orchestrator with automatic per-lesson fallback:
+ * Tries expanding all lessons in the module in one call; if a model with a lower
+ * output-token cap drops a lesson or truncates mid-module, automatically reuses
+ * any valid lessons already produced and expands only the missing lessons
+ * individually (1 lesson per compact call).
+ */
+async function expandSingleModulePassB(
+  params: ExpandSingleModulePassBParams
+): Promise<RawExpandedModulePayload> {
+  const mod = params.moduleOutline;
+  if (mod.lessonOutlines.length <= 1) {
+    return runModulePassBRequest(params, { maxAttempts: 3 });
+  }
+
+  let bestPartial: RawExpandedModulePayload | null = null;
+  try {
+    return await runModulePassBRequest(params, {
+      maxAttempts: 2,
+      onPartialValid: (partial) => {
+        if (!bestPartial || partial.lessons.length > bestPartial.lessons.length) {
+          bestPartial = partial;
+        }
+      },
+    });
+  } catch (err) {
+    console.warn(
+      `[AI:CurriculumExpandPassB:${mod.moduleCode}] Multi-lesson expansion failed (${err instanceof Error ? err.message : String(err)}); falling back to per-lesson expansion.`
+    );
+  }
+
+  const collectedLessons: RawExpandedModulePayload['lessons'] = bestPartial
+    ? [...(bestPartial as RawExpandedModulePayload).lessons]
+    : [];
+  let baseModule: RawExpandedModulePayload | null = bestPartial;
+
+  for (let idx = collectedLessons.length; idx < mod.lessonOutlines.length; idx++) {
+    const singleOutline = mod.lessonOutlines[idx];
+    const singleExpanded = await runModulePassBRequest(
+      {
+        ...params,
+        moduleOutline: {
+          ...mod,
+          lessonOutlines: [singleOutline],
+        },
+        previousLessonTitles: [
+          ...params.previousLessonTitles,
+          ...mod.lessonOutlines.slice(0, idx).map((l) => l.title),
+        ],
+        missingEssentialTopicsToInject:
+          idx === collectedLessons.length
+            ? params.missingEssentialTopicsToInject
+            : [],
+      },
+      {
+        maxAttempts: 3,
+        operationSuffix: `:L${idx + 1}`,
+      }
+    );
+
+    if (!baseModule) {
+      baseModule = singleExpanded;
+    }
+    if (singleExpanded.lessons[0]) {
+      collectedLessons.push(singleExpanded.lessons[0]);
+    }
+  }
+
+  if (!baseModule) {
+    throw new GeminiServiceError(
+      `CurriculumExpandPassB:${mod.moduleCode} failed to expand lessons.`,
+      502,
+      'INVALID_OUTPUT'
+    );
+  }
+
+  return {
+    ...baseModule,
+    lessons: collectedLessons.slice(0, mod.lessonOutlines.length),
+  };
+}
+
+/**
+ * Deterministic schema-valid fallback/lazy-outline module builder derived from Pass-A outline data.
+ * Allows instant curriculum generation for Modules 2..N (or resilient recovery if Pass B fails),
+ * while each lesson automatically expands Just-In-Time when the learner first opens it.
+ */
+function buildOutlinePlaceholderModule(params: {
+  subject: string;
+  milestoneTitle: string;
+  moduleOutline: RawOutlinePayload['milestones'][0]['modules'][0];
+  previousLessonTitles: string[];
+  nonProgramming: boolean;
+}): RawExpandedModulePayload {
+  const { subject, moduleOutline: mod, previousLessonTitles, nonProgramming } = params;
+  const prevTopic = previousLessonTitles[previousLessonTitles.length - 1] ?? 'earlier fundamentals';
+
+  const lessons = mod.lessonOutlines.map((lo) => {
+    const title = lo.title.trim();
+    const topicsSummary =
+      lo.keyTopics.length > 0 ? lo.keyTopics.join(', ') : title;
+    const challengeFormat = nonProgramming
+      ? lo.format === 'architecture_and_design'
+        ? 'architecture_decision'
+        : 'scenario'
+      : lo.format === 'coding_and_debugging'
+        ? 'code_writing'
+        : lo.format === 'cloud_and_operations' || lo.format === 'troubleshooting_and_cli'
+          ? 'configuration_analysis'
+          : 'short_written';
+
+    return {
+      title,
+      estimatedMinutes: lo.estimatedMinutes || 20,
+      format: lo.format,
+      objectiveStatement: lo.objectiveStatement,
+      measurableCriteria: lo.measurableCriteria,
+      prerequisites: lo.prerequisites ?? [],
+      motivation: `Mastering ${title} gives you practical fluency with ${topicsSummary} in ${subject}. Full plain-English walkthrough and bite-sized examples load automatically when you open this lesson.`,
+      problemSolved: `Prevents guesswork and fragile workarounds when working with ${topicsSummary}.`,
+      relationToPrevious: `Builds directly on ${prevTopic} within ${mod.title}.`,
+      conceptualExplanation: `${lo.objectiveStatement} Key topics covered: ${topicsSummary}. Open this lesson in Classroom to load the full plain-English explanation and worked examples.`,
+      internalMechanics: `1. Review ${topicsSummary}.\n2. Connect ${lo.objectiveStatement}.\n3. Verify completion against: ${lo.measurableCriteria}.`,
+      whenToUse: `Use these techniques whenever your ${subject} workflow involves ${topicsSummary}.`,
+      commonMistakes: [
+        `Skipping input/boundary verification when implementing ${title}.`,
+        `Confusing configuration defaults while applying ${topicsSummary}.`,
+      ],
+      practicalApplications: [
+        `Applying ${topicsSummary} in production ${subject} workflows.`,
+      ],
+      tradeoffsAndAlternatives: [
+        {
+          approach: `Structured ${title} Workflow`,
+          pros: 'Predictable, easy to test, and maintainable.',
+          cons: 'Takes explicit setup upfront.',
+          whenToUse: `Default approach for ${subject} tasks involving ${topicsSummary}.`,
+        },
+      ],
+      diagramTitle: `${title} Flow`,
+      diagramNodes: [
+        { id: 'n1', label: 'Input / Setup', role: `Prepare data or context for ${title}` },
+        { id: 'n2', label: title, role: lo.objectiveStatement },
+        { id: 'n3', label: 'Verified Result', role: lo.measurableCriteria },
+      ],
+      diagramEdges: [
+        { from: 'n1', to: 'n2', label: 'applies' },
+        { from: 'n2', to: 'n3', label: 'produces' },
+      ],
+      codeExampleTitle: `${title} Preview`,
+      codeExampleLanguage: nonProgramming ? 'text' : 'python',
+      codeExampleCode: '',
+      codeExampleExplanation: `Open this lesson to auto-generate interactive step-by-step examples for ${title}.`,
+      practicalDemonstration: `${lo.objectiveStatement} Verify against: ${lo.measurableCriteria}.`,
+      exerciseTitle: `Apply ${title}`,
+      exercisePrompt: `${lo.objectiveStatement} Complete the deliverable so it satisfies: ${lo.measurableCriteria}.`,
+      exerciseAcceptanceCriteria: [
+        lo.measurableCriteria,
+        `Correctly applies ${topicsSummary}`,
+      ],
+      exerciseHints: [
+        `Focus on the key topics: ${topicsSummary}.`,
+        `Check your solution directly against: ${lo.measurableCriteria}.`,
+      ],
+      exerciseResponseFormat: challengeFormat,
+      exerciseEvaluationStrategy: nonProgramming
+        ? 'ai_rubric'
+        : challengeFormat === 'code_writing'
+          ? 'sandbox_execution'
+          : 'ai_rubric',
+      summary: `${title}: ${lo.objectiveStatement}`,
+      acceptanceCriteria: [lo.measurableCriteria],
+    };
+  });
+
+  const primaryTitle = lessons[0]?.title ?? mod.title;
+  return {
+    practicalAssignment: {
+      title: mod.practicalAssignmentTitle || `${mod.title} Practical Assignment`,
+      scenario:
+        mod.practicalAssignmentScenario ||
+        `Apply the core skills from ${mod.title} in a focused practical task.`,
+      deliverables: [
+        `Complete working implementation for ${primaryTitle}`,
+        `Verification notes covering edge cases in ${mod.title}`,
+      ],
+      acceptanceCriteria: [
+        `All deliverables for ${mod.title} pass verification criteria`,
+      ],
+    },
+    lessons,
+    moduleAssessmentQuestions: [
+      {
+        type: 'conceptual_explanation',
+        difficulty: 'foundational',
+        prompt: `Explain the core concepts in "${mod.title}" (${primaryTitle}) and describe one common pitfall and how to prevent it.`,
+        options: [],
+        correctOptionIds: [],
+        expectedCriteria: [
+          `Accurately explains the core concepts of ${mod.title}`,
+          'Identifies at least one concrete pitfall and mitigation',
+        ],
+        rubric:
+          'Full credit for a clear, accurate explanation covering core mechanics and pitfall mitigation.',
+        maxPoints: 50,
+      },
+      {
+        type: 'practical_task',
+        difficulty: 'applied',
+        prompt: `Describe step-by-step how you would apply and test "${primaryTitle}" in a practical ${subject} scenario.`,
+        options: [],
+        correctOptionIds: [],
+        expectedCriteria: [
+          'Outlines concrete, workable implementation steps',
+          'Includes clear verification or test criteria',
+        ],
+        rubric:
+          'Award credit for practical feasibility and clear verification steps.',
+        maxPoints: 50,
+      },
+    ],
+  };
 }
 
 /**
  * Two-Pass Structured Curriculum Generation:
  * Pass A: Outline + Expected-Topic Coverage Audit
- * Pass B: Parallelized Module Expansion (with automated gap injection for any missing essential topics)
+ * Pass B: Just-In-Time Module Expansion (expands Module 1 immediately so the learner can start
+ *         right away; Modules 2..N are populated cleanly from Pass A outlines and auto-expand
+ *         on first lesson open, eliminating slow multi-module bottlenecks and mid-generation failures).
  */
 export async function generateStructuredCurriculum(params: {
   userId: string;
   diagnosticProfile: DiagnosticTurnResponse['collectedProfile'];
   rawGoalPrompt: string;
   client?: GeminiClientLike;
+  /** Optional override to force eager Pass-B expansion of all modules (default false: Module 1 upfront + JIT rest). */
+  expandAllModules?: boolean;
 }): Promise<{
   goal: LearningGoal;
   learningPath: LearningPath;
@@ -1893,34 +2244,15 @@ export async function generateStructuredCurriculum(params: {
     `${p.subject} ${params.rawGoalPrompt}`
   );
 
-  // Step 1: Synthesize expected essential vs enrichment topics for this subject & learner goal
-  const topicTargets = await synthesizeExpectedTopics({
-    subject: p.subject,
-    rawGoalPrompt: params.rawGoalPrompt,
-    diagnosticProfile: p,
-    client: params.client,
-  });
-
-  // Step 2: Pass A — Generate Curriculum Outline
+  // Step 1: Pass A — Generate Scope-Driven Curriculum Outline directly from learner goal & profile
+  // (No rigid topic-checklist prompt injection; the AI sizes modules and micro-lessons naturally.)
   const outline = await generateCurriculumOutline({
     diagnosticProfile: p,
     rawGoalPrompt: params.rawGoalPrompt,
-    essentialTopics: topicTargets.essentialTopics,
-    enrichmentTopics: topicTargets.enrichmentTopics,
     client: params.client,
   });
 
-  // Step 3: Evaluate Pass-A outline coverage to catch omissions BEFORE Pass B expansion
-  const outlineCorpus = buildOutlineCorpus(outline);
-  const passACoverage = evaluateExpectedTopicCoverage({
-    subject: outline.subject || p.subject,
-    corpus: outlineCorpus,
-    essentialTopics: topicTargets.essentialTopics,
-    enrichmentTopics: topicTargets.enrichmentTopics,
-    source: topicTargets.source,
-  });
-
-  // Flatten modules for parallel Pass B expansion, distributing any missing essential topics
+  // Flatten modules for JIT Pass B expansion
   const moduleTasks: {
     msIdx: number;
     modIdx: number;
@@ -1931,63 +2263,137 @@ export async function generateStructuredCurriculum(params: {
   }[] = [];
 
   const accumulatedLessonTitles: string[] = [];
-  const totalOutlineModules = outline.milestones.reduce(
-    (s, ms) => s + ms.modules.length,
-    0
-  );
-  const missingList = passACoverage.missingEssentialTopics;
-  let globalModIdx = 0;
 
   outline.milestones.forEach((ms, msIdx) => {
     ms.modules.forEach((mod, modIdx) => {
-      const assignedMissing = missingList.filter(
-        (_topic, tIdx) => tIdx % Math.max(1, totalOutlineModules) === globalModIdx
-      );
       moduleTasks.push({
         msIdx,
         modIdx,
         milestoneTitle: ms.title,
         moduleOutline: mod,
         previousLessonTitles: [...accumulatedLessonTitles],
-        missingTopicsForThisModule: assignedMissing,
+        missingTopicsForThisModule: [],
       });
       for (const l of mod.lessonOutlines) {
         accumulatedLessonTitles.push(l.title);
       }
-      globalModIdx++;
     });
   });
 
-  // Step 4: Pass B — Bounded Parallel Module Expansion (max 3 concurrent so
-  // 5+ module outlines never trip the default 4-request concurrency guardrail)
+  // Step 2: Pass B — Fast Upfront Expansion
+  // By default (`expandAllModules` false), expand ONLY Lesson 1 of Module 1 in a single fast call
+  // so even a 30-60+ micro-lesson curriculum builds quickly and reliably, while Lessons 2..N of
+  // Module 1 and all of Modules 2..N initialize instantaneously from Pass A outlines and auto-expand
+  // once on first Classroom visit. If Lesson 1 Pass B fails transiently, fall back gracefully to the
+  // outline placeholder so curriculum creation always succeeds.
+  const expandAll = params.expandAllModules === true;
   const PASS_B_MAX_CONCURRENCY = 3;
   const expandedResults: RawExpandedModulePayload[] = new Array(
     moduleTasks.length
   );
-  let nextTaskIdx = 0;
-  const runWorker = async () => {
-    while (nextTaskIdx < moduleTasks.length) {
-      const idx = nextTaskIdx++;
+  const expandedLessonKeys = new Set<string>();
+
+  if (expandAll) {
+    let nextQueuePos = 0;
+    const runWorker = async () => {
+      while (nextQueuePos < moduleTasks.length) {
+        const idx = nextQueuePos++;
+        const task = moduleTasks[idx];
+        try {
+          expandedResults[idx] = await expandSingleModulePassB({
+            subject: outline.subject || p.subject,
+            outlineTitle: outline.title,
+            desiredProficiency: outline.desiredProficiency || p.desiredProficiency,
+            milestoneTitle: task.milestoneTitle,
+            moduleOutline: task.moduleOutline,
+            previousLessonTitles: task.previousLessonTitles,
+            missingEssentialTopicsToInject: task.missingTopicsForThisModule,
+            nonProgramming,
+            client: params.client,
+          });
+          expandedResults[idx].lessons.forEach((_l, lesIdx) => {
+            expandedLessonKeys.add(`${task.msIdx}-${task.modIdx}-${lesIdx}`);
+          });
+        } catch (err) {
+          console.warn(
+            `[AI:CurriculumExpandPassB:${task.moduleOutline.moduleCode}] Falling back to outline placeholder (${err instanceof Error ? err.message : String(err)}).`
+          );
+          expandedResults[idx] = buildOutlinePlaceholderModule({
+            subject: outline.subject || p.subject,
+            milestoneTitle: task.milestoneTitle,
+            moduleOutline: task.moduleOutline,
+            previousLessonTitles: task.previousLessonTitles,
+            nonProgramming,
+          });
+        }
+      }
+    };
+    await Promise.all(
+      Array.from(
+        { length: Math.min(PASS_B_MAX_CONCURRENCY, moduleTasks.length) },
+        () => runWorker()
+      )
+    );
+  } else {
+    for (let idx = 0; idx < moduleTasks.length; idx++) {
       const task = moduleTasks[idx];
-      expandedResults[idx] = await expandSingleModulePassB({
+      const placeholderMod = buildOutlinePlaceholderModule({
         subject: outline.subject || p.subject,
-        outlineTitle: outline.title,
-        desiredProficiency: outline.desiredProficiency || p.desiredProficiency,
         milestoneTitle: task.milestoneTitle,
         moduleOutline: task.moduleOutline,
         previousLessonTitles: task.previousLessonTitles,
-        missingEssentialTopicsToInject: task.missingTopicsForThisModule,
         nonProgramming,
-        client: params.client,
       });
+
+      if (idx === 0 && task.moduleOutline.lessonOutlines.length > 0) {
+        try {
+          const firstLessonOnly = await runModulePassBRequest(
+            {
+              subject: outline.subject || p.subject,
+              outlineTitle: outline.title,
+              desiredProficiency: outline.desiredProficiency || p.desiredProficiency,
+              milestoneTitle: task.milestoneTitle,
+              moduleOutline: {
+                ...task.moduleOutline,
+                lessonOutlines: [task.moduleOutline.lessonOutlines[0]],
+              },
+              previousLessonTitles: task.previousLessonTitles,
+              missingEssentialTopicsToInject: [],
+              nonProgramming,
+              client: params.client,
+            },
+            {
+              maxAttempts: 2,
+              operationSuffix: ':L1',
+            }
+          );
+
+          const expandedFirstLesson = firstLessonOnly.lessons[0];
+          if (expandedFirstLesson) {
+            expandedLessonKeys.add(`${task.msIdx}-${task.modIdx}-0`);
+            expandedResults[idx] = {
+              practicalAssignment: firstLessonOnly.practicalAssignment,
+              lessons: [
+                expandedFirstLesson,
+                ...placeholderMod.lessons.slice(1),
+              ],
+              moduleAssessmentQuestions:
+                firstLessonOnly.moduleAssessmentQuestions.length > 0
+                  ? firstLessonOnly.moduleAssessmentQuestions
+                  : placeholderMod.moduleAssessmentQuestions,
+            };
+            continue;
+          }
+        } catch (err) {
+          console.warn(
+            `[AI:CurriculumExpandPassB:${task.moduleOutline.moduleCode}:L1] Falling back to outline placeholder so curriculum generation succeeds (${err instanceof Error ? err.message : String(err)}).`
+          );
+        }
+      }
+
+      expandedResults[idx] = placeholderMod;
     }
-  };
-  await Promise.all(
-    Array.from(
-      { length: Math.min(PASS_B_MAX_CONCURRENCY, moduleTasks.length) },
-      () => runWorker()
-    )
-  );
+  }
 
   const expandedMap = new Map<string, RawExpandedModulePayload>();
   moduleTasks.forEach((task, idx) => {
@@ -2064,15 +2470,7 @@ export async function generateStructuredCurriculum(params: {
 
   const milestones = outline.milestones.map((ms, msIdx) => {
     const msId = `ms-${stamp}-${msIdx}`;
-    return {
-      id: msId,
-      learningPathId: pathId,
-      orderIndex: msIdx,
-      title: ms.title,
-      outcome: ms.outcome,
-      completionCriteria: ms.completionCriteria,
-      estimatedHours: Math.max(1, ms.estimatedHours || 4),
-      modules: ms.modules.map((mod, modIdx): Module => {
+    const modules: Module[] = ms.modules.map((mod, modIdx): Module => {
         const meta = moduleMetaGrid[msIdx][modIdx];
         const modId = meta.id;
         const expanded = expandedMap.get(`${msIdx}-${modIdx}`)!;
@@ -2138,7 +2536,7 @@ export async function generateStructuredCurriculum(params: {
             moduleId: modId,
             orderIndex: lesIdx,
             title: lesTitle,
-            estimatedMinutes: clampEstimatedMinutes(les.estimatedMinutes, 15, 60, 30),
+            estimatedMinutes: clampEstimatedMinutes(les.estimatedMinutes, 5, 45, 10),
             format: lesFormat,
             objectives: [
               {
@@ -2192,6 +2590,33 @@ export async function generateStructuredCurriculum(params: {
             practicalDemonstration: les.practicalDemonstration,
             exercises: [
               (() => {
+                const isSetup = isSetupConfirmationLesson(
+                  lesTitle,
+                  les.exerciseTitle,
+                  les.exercisePrompt
+                );
+                if (isSetup) {
+                  return {
+                    id: `exe-${lesId}-0`,
+                    lessonId: lesId,
+                    title: `Setup Check: ${lesTitle}`,
+                    type: 'guided' as const,
+                    prompt: les.exercisePrompt,
+                    acceptanceCriteria:
+                      les.exerciseAcceptanceCriteria?.length > 0
+                        ? les.exerciseAcceptanceCriteria
+                        : [les.measurableCriteria],
+                    hints:
+                      les.exerciseHints?.length > 0
+                        ? les.exerciseHints
+                        : ['Run each verification command shown in the Lesson Guide and check its output.'],
+                    options: SETUP_CONFIRMATION_OPTIONS.map((o) => ({ ...o })),
+                    correctOptionIds: [SETUP_CONFIRMATION_OPTION_IDS.completed],
+                    verificationMode: 'deterministic_js' as const,
+                    responseFormat: 'multiple_choice' as const,
+                    evaluationStrategy: 'deterministic_objective' as const,
+                  };
+                }
                 const defaultFormat: import('../../../shared/types').PracticeExerciseFormat =
                   nonProgramming
                     ? les.format === 'architecture_and_design'
@@ -2275,7 +2700,9 @@ export async function generateStructuredCurriculum(params: {
               les.acceptanceCriteria?.length > 0
                 ? les.acceptanceCriteria
                 : [les.measurableCriteria],
-            generatedByModel: model,
+            generatedByModel: expandedLessonKeys.has(`${msIdx}-${modIdx}-${lesIdx}`)
+              ? model
+              : 'outline_pending_expansion',
             generatedAt: now,
           };
         });
@@ -2306,13 +2733,20 @@ export async function generateStructuredCurriculum(params: {
         });
 
         const assignment = expanded.practicalAssignment;
+        const computedModuleMinutes = lessons.reduce(
+          (sum, l) => sum + l.estimatedMinutes,
+          0
+        );
         return {
           id: modId,
           milestoneId: msId,
           orderIndex: modIdx,
           title: modTitle,
           rationale: mod.rationale,
-          estimatedMinutes: clampEstimatedMinutes(mod.estimatedMinutes, 30, 180, 60),
+          estimatedMinutes:
+            computedModuleMinutes > 0
+              ? computedModuleMinutes
+              : clampEstimatedMinutes(mod.estimatedMinutes, 15, 240, 45),
           format: modFormat,
           curriculumTier:
             mod.curriculumTier === 'enrichment' ? 'enrichment' : 'essential',
@@ -2333,7 +2767,24 @@ export async function generateStructuredCurriculum(params: {
           },
           lessons,
         };
-      }),
+      });
+
+    const milestoneMinutes = modules.reduce(
+      (sum, m) => sum + m.estimatedMinutes,
+      0
+    );
+    return {
+      id: msId,
+      learningPathId: pathId,
+      orderIndex: msIdx,
+      title: ms.title,
+      outcome: ms.outcome,
+      completionCriteria: ms.completionCriteria,
+      estimatedHours:
+        milestoneMinutes > 0
+          ? Math.max(1, Math.round(milestoneMinutes / 60))
+          : Math.max(1, ms.estimatedHours || 2),
+      modules,
     };
   });
 
@@ -2371,14 +2822,32 @@ export async function generateStructuredCurriculum(params: {
     updatedAt: now,
   };
 
-  // Step 6: Compute post-expansion expected coverage report
+  // Passive post-generation coverage audit (no upfront prompt constraints or extra LLM calls)
+  const descriptor = findMatchingDomainDescriptor(learningPath.subject);
+  const derivedOutlineTopics = Array.from(
+    new Set(
+      outline.milestones.flatMap((ms) =>
+        ms.modules.flatMap((m) =>
+          m.lessonOutlines.flatMap((l) => l.keyTopics)
+        )
+      )
+    )
+  ).slice(0, 12);
+  const auditEssential = descriptor
+    ? descriptor.essentialTopics
+    : derivedOutlineTopics.length > 0
+      ? derivedOutlineTopics
+      : [learningPath.subject];
+  const auditEnrichment = descriptor ? descriptor.enrichmentTopics : [];
+  const auditSource = descriptor ? 'rubric_extension' : 'hybrid_synthesizer';
+
   const finalCorpus = buildPathCorpus(learningPath, competencies, assessments);
   const expectedCoverage = evaluateExpectedTopicCoverage({
     subject: learningPath.subject,
     corpus: finalCorpus,
-    essentialTopics: topicTargets.essentialTopics,
-    enrichmentTopics: topicTargets.enrichmentTopics,
-    source: topicTargets.source,
+    essentialTopics: auditEssential,
+    enrichmentTopics: auditEnrichment,
+    source: auditSource,
   });
   learningPath.expectedCoverage = expectedCoverage;
 

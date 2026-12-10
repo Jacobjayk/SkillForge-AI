@@ -179,7 +179,6 @@ export function ClassroomView({
     let cancelled = false;
     const targetLessonId = activeLesson.id;
     enrichInFlightRef.current = targetLessonId;
-    autoExpandedLessonIdsRef.current.add(targetLessonId);
     setEnriching(true);
     setErrorMsg(null);
 
@@ -190,8 +189,9 @@ export function ClassroomView({
         lessonId: targetLessonId,
       })
       .then(async () => {
+        autoExpandedLessonIdsRef.current.add(targetLessonId);
+        await onWorkspaceRefresh();
         if (!cancelled) {
-          await onWorkspaceRefresh();
           setPracticeReloadTick((t) => t + 1);
         }
       })

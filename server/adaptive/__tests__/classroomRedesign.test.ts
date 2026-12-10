@@ -9,6 +9,7 @@ import { createIsolatedTestDataDir } from '../../routes/testDataDir';
 import { createSeedState } from '../../data/seedData';
 import {
   buildPracticeExerciseFromLessonExercise,
+  isCliCommandLesson,
   isPracticeSessionStaleForLesson,
   isSetupConfirmationLesson,
   selectAdaptivePractice,
@@ -377,16 +378,20 @@ test('Setup Confirmation lessons convert external/local setup chores into radio 
   // 1. Positive & negative detection accuracy
   assert.equal(isSetupConfirmationLesson('Install Python, Git, and VS Code'), true);
   assert.equal(isSetupConfirmationLesson('Create virtual environment and install packages'), true);
-  assert.equal(isSetupConfirmationLesson('Initialize Git repository and initial commit'), true);
   assert.equal(isSetupConfirmationLesson('Create Fly.io account and install CLI'), true);
   assert.equal(isSetupConfirmationLesson('Add transformers to project dependencies'), true);
-  assert.equal(isSetupConfirmationLesson('Initialize project and start dev server'), true);
-  assert.equal(isSetupConfirmationLesson('Run the container locally'), true);
 
+  assert.equal(isSetupConfirmationLesson('Run first FastAPI app with uvicorn'), false);
+  assert.equal(isSetupConfirmationLesson('Verify endpoint with curl'), false);
+  assert.equal(isSetupConfirmationLesson('Initialize Git repository and initial commit'), false);
   assert.equal(isSetupConfirmationLesson('Define a GET /health endpoint'), false);
   assert.equal(isSetupConfirmationLesson('Write a minimal Dockerfile'), false);
   assert.equal(isSetupConfirmationLesson('Add Pydantic Request Model'), false);
   assert.equal(isSetupConfirmationLesson('Write unit test for /predict success'), false);
+
+  assert.equal(isCliCommandLesson('Verify endpoint with curl'), true);
+  assert.equal(isCliCommandLesson('Initialize Git repository and initial commit'), true);
+  assert.equal(isCliCommandLesson('Run first FastAPI app with uvicorn'), false);
 
   // 2. Building Setup Confirmation PracticeExerciseFull produces multiple_choice radio options and omits stale starterCode
   const snapshot = createSeedState();
@@ -495,6 +500,68 @@ test('Setup Confirmation lessons convert external/local setup chores into radio 
   assert.equal(aheadEval.scorePercent, 50);
   assert.equal(aheadEval.outcome, 'partially_correct');
   assert.match(aheadEval.feedbackSummary, /reading ahead/i);
+
+  // 4. Verify real FastAPI coding & CLI lessons are NOT hijacked into Setup Check
+  const uvicornLesson: Lesson = {
+    ...setupLesson,
+    id: 'les-uvicorn-app',
+    title: 'Run first FastAPI app with uvicorn',
+    format: 'coding_and_debugging',
+    exercises: [
+      {
+        id: 'exe-uvicorn-app',
+        lessonId: 'les-uvicorn-app',
+        title: 'Apply Run first FastAPI app with uvicorn',
+        type: 'guided',
+        prompt: 'Create a minimal app.py, define a FastAPI() route, and start uvicorn.',
+        acceptanceCriteria: ['Defines FastAPI() app instance and root route'],
+        hints: ['Use @app.get("/")'],
+        verificationMode: 'sandbox_execution',
+        responseFormat: 'code_writing',
+        evaluationStrategy: 'sandbox_execution',
+      },
+    ],
+  };
+  const builtUvicorn = buildPracticeExerciseFromLessonExercise({
+    lesson: uvicornLesson,
+    exercise: uvicornLesson.exercises[0],
+    context: ctx,
+    decision,
+    nowIso: '2026-12-10T00:00:00.000Z',
+  });
+  assert.equal(builtUvicorn.format, 'code_writing');
+  assert.equal(builtUvicorn.codeLanguage, 'python');
+  assert.ok(builtUvicorn.starterCode?.includes('FastAPI()'));
+
+  const curlLesson: Lesson = {
+    ...setupLesson,
+    id: 'les-curl-cli',
+    title: 'Verify endpoint with curl',
+    format: 'coding_and_debugging',
+    exercises: [
+      {
+        id: 'exe-curl-cli',
+        lessonId: 'les-curl-cli',
+        title: 'Apply Verify endpoint with curl',
+        type: 'guided',
+        prompt: 'Send a GET request using curl and inspect the JSON response.',
+        acceptanceCriteria: ['Uses curl to inspect status and JSON payload'],
+        hints: ['Use curl -i http://localhost:8000'],
+        verificationMode: 'ai_rubric',
+        responseFormat: 'code_writing',
+        evaluationStrategy: 'ai_rubric',
+      },
+    ],
+  };
+  const builtCurl = buildPracticeExerciseFromLessonExercise({
+    lesson: curlLesson,
+    exercise: curlLesson.exercises[0],
+    context: ctx,
+    decision,
+    nowIso: '2026-12-10T00:00:00.000Z',
+  });
+  assert.equal(builtCurl.format, 'configuration_analysis');
+  assert.equal(builtCurl.starterCode, undefined);
 });
 
 test('isPracticeSessionStaleForLesson flags unsubmitted stale setup, broken __main__, or re-enriched sessions while preserving submitted attempts', () => {
@@ -503,17 +570,17 @@ test('isPracticeSessionStaleForLesson flags unsubmitted stale setup, broken __ma
   const mod = lp.milestones[0].modules[0];
   const setupLesson: Lesson = {
     ...mod.lessons[0],
-    id: 'les-git-init',
-    title: 'Initialize Git repository and initial commit',
+    id: 'les-install-tools',
+    title: 'Install Python, Git, and VS Code',
     exercises: [
       {
-        id: 'exe-git-new',
-        lessonId: 'les-git-init',
-        title: 'Setup Check: Initialize Git repository',
+        id: 'exe-install-new',
+        lessonId: 'les-install-tools',
+        title: 'Setup Check: Install Python, Git, and VS Code',
         type: 'guided',
-        prompt: 'Run git init locally.',
-        acceptanceCriteria: ['git status succeeds'],
-        hints: ['Run git init'],
+        prompt: 'Install Python, Git, and VS Code locally.',
+        acceptanceCriteria: ['python --version succeeds'],
+        hints: ['Check PATH'],
         verificationMode: 'deterministic_js',
         responseFormat: 'multiple_choice',
         evaluationStrategy: 'deterministic_objective',
@@ -613,7 +680,20 @@ test('isPracticeSessionStaleForLesson flags unsubmitted stale setup, broken __ma
   };
   assert.equal(isPracticeSessionStaleForLesson(matchingSession, codingLesson), false);
 
-  // 5. Never flags sessions with existing learner attempts
+  // 5. Bidirectional stale check: Setup Check session on a real FastAPI coding lesson -> stale!
+  const staleSetupOnCodingSession: PracticeSession = {
+    ...baseSession,
+    currentExercise: {
+      ...baseSession.currentExercise!,
+      id: `lesson-chal-${codingLesson.id}-exe-coding-1`,
+      format: 'multiple_choice',
+      options: [{ id: 'setup_completed', label: 'Yes — completed' }],
+      starterCode: undefined,
+    },
+  };
+  assert.equal(isPracticeSessionStaleForLesson(staleSetupOnCodingSession, codingLesson), true);
+
+  // 6. Never flags sessions with existing learner attempts
   const withAttempt: PracticeSession = {
     ...baseSession,
     attempts: [

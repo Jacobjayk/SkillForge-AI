@@ -78,25 +78,61 @@ export function isSetupConfirmationLesson(
   const titleLower = lessonTitle.trim().toLowerCase();
   const combined = `${lessonTitle} ${exerciseTitle} ${exercisePrompt}`.toLowerCase();
 
-  // Exclude lessons that author application code, schemas, endpoints, tests, Dockerfiles, or CI YAML
+  // Exclude lessons that author code, endpoints, schemas, tests, Dockerfiles, CI YAML, or CLI command practice
   if (
-    /\b(write a (?:minimal |multi-stage )?dockerfile|define a\b|create a (?:get|post|put|patch|delete)\b|implement the\b|add pydantic|request model|request schema|unit test|snapshot test|github actions|ci\/cd pipeline|benchmark|streamingresponse|model loader|dependency injection|depends\b|handle .* errors)\b/i.test(
+    /\b(write a (?:minimal |multi-stage )?dockerfile|write a\b|define a\b|create a (?:get|post|put|patch|delete|minimal)\b|implement\b|build\b|add pydantic|request model|request schema|unit test|snapshot test|github actions|ci\/cd pipeline|benchmark|streamingresponse|model loader|dependency injection|depends\b|handle .* errors|app\.py|uvicorn|curl|httpie|endpoint|route|git\s+(?:repo|init|commit))\b/i.test(
       titleLower
     )
   ) {
     return false;
   }
 
-  return /\b(create\s+(?:a\s+|an\s+)?[\w.-]+\s+account|sign\s*up|install\s+(?:the\s+)?(?:python|git|vs\s*code|vscode|node|docker|cli|sdk|uvicorn|pytest|fastapi|packages|dependencies|[\w.-]+\s+(?:cli|sdk|docker|python|node|uvicorn|pytest|package|tool))|auth\s+login|add\s+[\w.-]+\s+to\s+(?:project\s+)?dependencies|pip\s+install|npm\s+install|pnpm\s+add|poetry\s+add|uv\s+add|install\s+dependencies|create\s+(?:a\s+)?(?:virtual\s+env|venv)|init(?:ialize)?\s+(?:a\s+|the\s+)?(?:new\s+)?(?:git(?:\s+repo(?:sitory)?)?|(?:python\s+|fastapi\s+)?project)|set\s*up\s+(?:virtual\s+env|venv|local\s+env|environment)|start\s+(?:the\s+)?dev\s+server|run\s+(?:first\s+[\w.-]+\s+app\s+with\s+uvicorn|(?:the\s+)?container\s+locally)|(?:verify|test)\s+.*with\s+(?:curl|httpie))\b/i.test(
+  return /\b(create\s+(?:a\s+|an\s+)?[\w.-]+\s+account|sign\s*up|auth\s+login|authenticate\s+.*cli|install\s+(?:the\s+)?(?:python|git|vs\s*code|vscode|node|docker|cli|sdk|flyctl|aws\s+cli|gcloud|kubectl|terraform|packages|dependencies|[\w.-]+\s+cli)|add\s+[\w.-]+\s+to\s+(?:project\s+)?dependencies|pip\s+install|npm\s+install|pnpm\s+add|poetry\s+add|uv\s+add|install\s+dependencies|create\s+(?:a\s+)?(?:virtual\s+env|venv)|set\s*up\s+(?:virtual\s+env|venv|local\s+env))\b/i.test(
     combined
   );
 }
 
 /**
+ * Identifies lessons whose practical deliverable is writing/verifying CLI commands
+ * (e.g., curl/httpie API testing, git repo init/commits, docker/kubectl CLI commands)
+ * rather than authoring Python/JS/TS application code.
+ */
+export function isCliCommandLesson(
+  lessonTitle: string,
+  exerciseTitle = '',
+  exercisePrompt = ''
+): boolean {
+  const titleLower = lessonTitle.trim().toLowerCase();
+  const combined = `${lessonTitle} ${exerciseTitle} ${exercisePrompt}`.toLowerCase();
+
+  if (isSetupConfirmationLesson(lessonTitle, exerciseTitle, exercisePrompt)) {
+    return false;
+  }
+
+  // If the lesson/task asks to write application code, keep it in the Code IDE
+  if (
+    /\b(app\.py|main\.py|\.py\b|fastapi\(\)|def\s+|function\s+|class\s+|pydantic|basemodel|pytest|unittest|uvicorn)\b/i.test(
+      combined
+    )
+  ) {
+    return false;
+  }
+
+  return (
+    /\b(curl|httpie|git\s+(?:init|add|commit|branch|merge|rebase|push|status|log)|initialize\s+git\s+repo(?:sitory)?|initial\s+commit|docker\s+(?:build|run|ps)|kubectl)\b/i.test(
+      titleLower
+    ) ||
+    /\b(send\s+a\s+(?:get|post|put|delete)\s+request\s+(?:using|with)\s+(?:curl|httpie)|run\s+git\s+init)\b/i.test(
+      combined
+    )
+  );
+}
+
+/**
  * Returns true if an unsubmitted active practice session is stale for the current
- * lesson state (for example, it holds a coding exercise for a Setup Check lesson,
- * broken `async def __main__` starter code, or an outdated embedded exercise ID
- * before lesson re-enrichment). Never flags sessions that already have learner attempts.
+ * lesson state (for example, mismatched Setup Check vs real challenge, broken
+ * `async def __main__` starter code, or an outdated embedded exercise ID before
+ * lesson re-enrichment). Never flags sessions that already have learner attempts.
  */
 export function isPracticeSessionStaleForLesson(
   session: PracticeSession,
@@ -112,11 +148,19 @@ export function isPracticeSessionStaleForLesson(
     primaryExercise?.title ?? '',
     primaryExercise?.prompt ?? ''
   );
-  if (
-    isSetup &&
-    (session.currentExercise.format !== 'multiple_choice' ||
-      !session.currentExercise.options?.some((o) => o.id === 'setup_completed'))
-  ) {
+  const sessionIsSetupCheck =
+    session.currentExercise.format === 'multiple_choice' &&
+    Boolean(session.currentExercise.options?.some((o) => o.id === 'setup_completed'));
+  if (isSetup !== sessionIsSetupCheck) {
+    return true;
+  }
+
+  const isCli = isCliCommandLesson(
+    lesson.title,
+    primaryExercise?.title ?? '',
+    primaryExercise?.prompt ?? ''
+  );
+  if (isCli && session.currentExercise.format === 'code_writing') {
     return true;
   }
 
@@ -1173,36 +1217,44 @@ export function buildPracticeExerciseFromLessonExercise(params: {
     !exercise.sandboxTestCode?.trim() &&
     isSetupConfirmationLesson(lesson.title, exercise.title, exercise.prompt);
 
+  const isCliCmd =
+    !isSetupConfirm &&
+    !exercise.sandboxTestCode?.trim() &&
+    isCliCommandLesson(lesson.title, exercise.title, exercise.prompt);
+
   const inferredFormat: PracticeExerciseFormat = isSetupConfirm
     ? 'multiple_choice'
-    : exercise.responseFormat === 'short_written' &&
-        lesson.format === 'coding_and_debugging' &&
-        detectedCodeLang
-      ? exercise.type === 'debugging'
-        ? 'debugging'
-        : 'code_writing'
-      : exercise.responseFormat ??
-        (exercise.options && exercise.options.length >= 2
-          ? exercise.correctOptionIds && exercise.correctOptionIds.length > 1
-            ? 'multiple_select'
-            : 'multiple_choice'
-          : typeof exercise.expectedNumericValue === 'number'
-            ? 'numerical'
-            : exercise.type === 'debugging' && detectedCodeLang
-              ? 'debugging'
-              : exercise.starterCode && detectedCodeLang
-                ? 'code_writing'
-                : exercise.type === 'design'
-                  ? 'architecture_decision'
-                  : lesson.format === 'coding_and_debugging'
-                    ? 'code_writing'
-                    : lesson.format === 'cloud_and_operations' ||
-                        lesson.format === 'troubleshooting_and_cli'
-                      ? 'configuration_analysis'
-                      : 'short_written');
+    : isCliCmd
+      ? 'configuration_analysis'
+      : exercise.responseFormat === 'short_written' &&
+          lesson.format === 'coding_and_debugging' &&
+          detectedCodeLang
+        ? exercise.type === 'debugging'
+          ? 'debugging'
+          : 'code_writing'
+        : exercise.responseFormat ??
+          (exercise.options && exercise.options.length >= 2
+            ? exercise.correctOptionIds && exercise.correctOptionIds.length > 1
+              ? 'multiple_select'
+              : 'multiple_choice'
+            : typeof exercise.expectedNumericValue === 'number'
+              ? 'numerical'
+              : exercise.type === 'debugging' && detectedCodeLang
+                ? 'debugging'
+                : exercise.starterCode && detectedCodeLang
+                  ? 'code_writing'
+                  : exercise.type === 'design'
+                    ? 'architecture_decision'
+                    : lesson.format === 'coding_and_debugging'
+                      ? 'code_writing'
+                      : lesson.format === 'cloud_and_operations' ||
+                          lesson.format === 'troubleshooting_and_cli'
+                        ? 'configuration_analysis'
+                        : 'short_written');
 
   const isCode =
     !isSetupConfirm &&
+    !isCliCmd &&
     (inferredFormat === 'code_writing' || inferredFormat === 'debugging');
   const codeLanguage = isCode ? detectedCodeLang ?? 'python' : undefined;
 
@@ -1297,6 +1349,7 @@ export function buildPracticeExerciseFromLessonExercise(params: {
         }
       : {}),
     ...(!isSetupConfirm &&
+    !isCliCmd &&
     exercise.starterCode &&
     exercise.starterCode.trim().length > 0 &&
     !exercise.starterCode.includes('async def __main__')

@@ -2,6 +2,7 @@ import { ThinkingLevel, Type } from '@google/genai';
 import { z } from 'zod';
 import type { Lesson, LearningPath, Module } from '../../../shared/types';
 import {
+  isCliCommandLesson,
   isSetupConfirmationLesson,
   SETUP_CONFIRMATION_OPTION_IDS,
   SETUP_CONFIRMATION_OPTIONS,
@@ -98,14 +99,21 @@ export async function enrichLessonContent(params: {
   const model = getModelForRole('lesson');
   const researchModel = getModelForRole('research');
 
-  const nonCodeFormat = params.lesson.format !== 'coding_and_debugging';
-  const subjectIsPractical =
-    params.lesson.format !== 'conceptual_and_mathematical';
   const isSetupLesson = isSetupConfirmationLesson(
     params.lesson.title,
     params.lesson.exercises[0]?.title ?? '',
     params.lesson.exercises[0]?.prompt ?? ''
   );
+  const isCliLesson =
+    !isSetupLesson &&
+    isCliCommandLesson(
+      params.lesson.title,
+      params.lesson.exercises[0]?.title ?? '',
+      params.lesson.exercises[0]?.prompt ?? ''
+    );
+  const nonCodeFormat = params.lesson.format !== 'coding_and_debugging' || isCliLesson;
+  const subjectIsPractical =
+    params.lesson.format !== 'conceptual_and_mathematical';
 
   const systemInstruction = `You are the SkillForge AI Lesson Generation Engine.
 Rewrite this micro-lesson (5-15 min scope) so that a REGULAR PERSON with ZERO prior background in this topic understands every single sentence and every single line of code on the first read.
@@ -134,7 +142,9 @@ Pedagogical & Domain Standards:
    ${
      isSetupLesson
        ? 'This is a REAL-WORLD SETUP lesson (installing tools/packages, initializing a project, or authenticating a CLI/account). Provide 2-3 clear, copy-pasteable terminal/config examples (with `language: "bash"`, `# comment` on each line, and the expected terminal output to look for so the learner can verify it worked on their own machine).'
-       : nonCodeFormat
+       : isCliLesson
+         ? 'This is a CLI / TERMINAL COMMAND lesson (such as `git` or `curl`). Provide 2-3 short, well-commented `bash` command examples showing the exact flags, arguments, and expected output — do NOT generate unrelated Python boilerplate.'
+         : nonCodeFormat
          ? 'This is NOT a generic coding lesson. Do NOT write Python/JS/Java application boilerplate. Provide 2-3 small, scannable, well-commented examples (system contracts, diagnostic commands, YAML/config snippets, or worked step-by-step calculations) progressing from simplest to real-world.'
          : 'Provide 2 to 4 progressive, bite-sized codeExamples (4-10 lines EACH — NEVER one giant uncommented dump):\n   * Example 1: Smallest working building block (creating/defining it, with a plain-English comment on each key line).\n   * Example 2: Adding rules, constraints, defaults, or accessing values (decoding every parameter like ge/le/default).\n   * Example 3: Working with collections, optional values, or running valid vs invalid input (e.g. ValidationError) in action.\n   Keep each example\'s explanation to 1-2 crystal-clear plain-English sentences.'
    }
@@ -144,7 +154,9 @@ Pedagogical & Domain Standards:
    - ${
      isSetupLesson
        ? 'This is a SETUP CONFIRMATION lesson where the learner confirms via radio buttons that they completed the setup steps on their machine. Write a crisp setup checklist prompt and concrete verifiable acceptanceCriteria (e.g. "Running the command outputs version X" or "Local server responds on /docs"). Leave starterCode empty ("").'
-       : !nonCodeFormat
+       : isCliLesson
+         ? 'This is a hands-on CLI COMMAND challenge where the learner writes the exact shell commands (e.g. `git init && git add ...` or `curl -i ...`). Set clear acceptanceCriteria and leave starterCode empty ("").'
+         : !nonCodeFormat
          ? 'Because this is a practical coding lesson, EVERY exercise MUST be a hands-on "guided" or "debugging" coding challenge with realistic pre-written starterCode containing numbered TODO comments (e.g. `# TODO (Step 1/2): ...` or `// TODO (Step 1/2): ...`) and a runnable self-check block — NEVER ask for a written essay explaining terminology!'
          : subjectIsPractical
            ? 'This is a practical infrastructure/CLI/architecture lesson — make exercises hands-on configuration, CLI command, or design deliverables with concrete templates rather than essay questions.'

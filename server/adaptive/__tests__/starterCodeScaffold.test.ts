@@ -1,8 +1,12 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { synthesizeGuidedStarterCode } from '../starterCodeScaffold';
-import { sanitizeExerciseForLearner } from '../practiceSelector';
-import type { PracticeExerciseFull } from '../../../shared/types';
+import {
+  isPracticeSessionStaleForLesson,
+  isSetupConfirmationLesson,
+  sanitizeExerciseForLearner,
+} from '../practiceSelector';
+import type { Lesson, PracticeExerciseFull, PracticeSession } from '../../../shared/types';
 
 test('synthesizeGuidedStarterCode generates Dometrain-style Pydantic scaffold with TODOs and self-check', () => {
   const code = synthesizeGuidedStarterCode({
@@ -104,4 +108,38 @@ test('synthesizeGuidedStarterCode ignores __main__ dunder and avoids FastAPI boi
   assert.ok(!code.includes('def __main__'));
   assert.ok(!code.includes('FastAPI()'));
   assert.match(code, /def get_python_version/);
+});
+
+test('isSetupConfirmationLesson recognizes Poetry virtual environment lessons and flags stale generic TODO sessions', () => {
+  assert.equal(
+    isSetupConfirmationLesson('Install Poetry and create a virtual environment'),
+    true
+  );
+  assert.equal(isSetupConfirmationLesson('Create a virtual env and install pytest'), true);
+  assert.equal(isSetupConfirmationLesson('Implement POST /items with Pydantic validation'), false);
+
+  const lesson = {
+    id: 'les-poetry',
+    title: 'Install Poetry and create a virtual environment',
+    objectives: [],
+    prerequisites: [],
+    estimatedMinutes: 10,
+    status: 'Available',
+    contentBlocks: [],
+    exercises: [],
+  } as unknown as Lesson;
+
+  const staleSession = {
+    id: 'ps-stale-1',
+    status: 'active',
+    attempts: [],
+    currentExercise: {
+      id: 'ex-1',
+      format: 'code_writing',
+      starterCode:
+        'def practice_install_poetry_and_crea(data):\n    # TODO (Step 1/1): Solution meets all functional and validation requirements\n    pass',
+    },
+  } as unknown as PracticeSession;
+
+  assert.equal(isPracticeSessionStaleForLesson(staleSession, lesson), true);
 });

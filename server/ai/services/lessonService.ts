@@ -182,7 +182,7 @@ Pedagogical & Domain Standards:
        : isCliLesson
          ? 'This is a hands-on CLI COMMAND challenge where the learner writes the exact shell commands (e.g. `git init && git add ...` or `curl -i ...`). Set clear acceptanceCriteria and leave starterCode empty ("").'
          : !nonCodeFormat
-         ? 'Because this is a practical coding lesson, EVERY exercise MUST be a hands-on "guided" or "debugging" coding challenge with realistic pre-written starterCode containing numbered TODO comments (e.g. `# TODO (Step 1/2): ...` or `// TODO (Step 1/2): ...`) and a runnable self-check block — NEVER ask for a written essay explaining terminology!'
+         ? 'Because this is a practical coding lesson, EVERY exercise MUST be a hands-on "guided" or "debugging" coding challenge (DomeTrain style) with realistic pre-written starterCode containing concrete, step-by-step TODO comments specifying exact inputs, behavior, and return format (e.g. `# TODO (Step 1/2): Parse the request payload and validate status == "ok"` — NEVER vague text like "Solution meets all functional and validation requirements") and a runnable self-check block — NEVER ask for a written essay explaining terminology!'
          : subjectIsPractical
            ? 'This is a practical infrastructure/CLI/architecture lesson — make exercises hands-on configuration, CLI command, or design deliverables with concrete templates rather than essay questions.'
            : 'Provide focused theoretical/analytical exercises appropriate to the discipline.'

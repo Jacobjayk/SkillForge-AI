@@ -33,6 +33,9 @@ export const PYODIDE_UNSUPPORTED_PACKAGES = [
   'ctypes',
   'celery',
   'redis',
+  'js',
+  'pyodide-js',
+  'pyodide_js',
 ] as const;
 
 const PYTHON_STDLIB_MODULES = new Set([

@@ -3,6 +3,7 @@ import type { LabExecutionResult, LabLanguage } from './types';
 export type ExecutionStatus =
   | 'passed'
   | 'failed'
+  | 'executed_no_tests'
   | 'compilation_error'
   | 'runtime_error'
   | 'timeout'
@@ -182,11 +183,19 @@ export function toCodeExecutionResultFromLabResult(params: {
   const passedTests = result.passedTests ?? testResults.filter((t) => t.passed).length;
   const totalTests = result.totalTests ?? testResults.length;
   const failedTests = Math.max(0, totalTests - passedTests);
+  const resolvedStatus: ExecutionStatus =
+    mappedStatus === 'passed' && totalTests === 0
+      ? 'executed_no_tests'
+      : mappedStatus;
+  const effectivePassed =
+    genuinelyExecuted && resolvedStatus === 'passed' && totalTests > 0
+      ? Boolean(result.passed)
+      : false;
 
   return {
     executionId: params.executionId,
-    status: mappedStatus,
-    passed: genuinelyExecuted ? Boolean(result.passed) : false,
+    status: resolvedStatus,
+    passed: effectivePassed,
     executed: genuinelyExecuted,
     mode: params.mode,
     runtimeId:
@@ -199,7 +208,7 @@ export function toCodeExecutionResultFromLabResult(params: {
     ...(params.runtimeVersion ? { runtimeVersion: params.runtimeVersion } : {}),
     stdout: result.stdout ?? '',
     stderr: result.stderr ?? '',
-    ...(mappedStatus === 'runtime_error' && result.stderr
+    ...(resolvedStatus === 'runtime_error' && result.stderr
       ? { runtimeError: result.stderr }
       : {}),
     testResults,
@@ -207,6 +216,12 @@ export function toCodeExecutionResultFromLabResult(params: {
     failedTests,
     totalTests,
     durationMs: result.durationMs ?? 0,
+    ...(resolvedStatus === 'executed_no_tests' && !result.sandboxIsolation?.containerUnavailableReason
+      ? {
+          limitationNote:
+            'Execution completed cleanly with no runnable assertion fixtures. Empty tests never count as a challenge pass.',
+        }
+      : {}),
     ...(result.sandboxIsolation?.containerUnavailableReason
       ? { limitationNote: result.sandboxIsolation.containerUnavailableReason }
       : {}),

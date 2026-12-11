@@ -6,7 +6,10 @@ import {
   type ExecutionProgressEvent,
   type ExecutionProgressPhase,
 } from '../../shared/executionContract';
+import { detectUnsupportedNodeApis } from '../../shared/runtimeRouting';
 import type { LabLanguage } from '../../shared/types';
+import { createSandboxedIframeWorker } from './sandboxedIframeBridge';
+import { transpileForBrowser } from './tsTranspiler';
 
 export interface WorkerMessagePayload {
   type: 'progress' | 'result';
@@ -31,12 +34,18 @@ export interface BrowserRuntimeManagerOptions {
 }
 
 function defaultCreateJsTsWorker(): WorkerLike {
+  if (typeof document !== 'undefined' && document.body) {
+    return createSandboxedIframeWorker('js');
+  }
   return new Worker(new URL('./jsTsWorker.ts', import.meta.url), {
     type: 'module',
   }) as unknown as WorkerLike;
 }
 
 function defaultCreatePythonWorker(): WorkerLike {
+  if (typeof document !== 'undefined' && document.body) {
+    return createSandboxedIframeWorker('python');
+  }
   return new Worker(new URL('./pythonWorker.ts', import.meta.url), {
     type: 'module',
   }) as unknown as WorkerLike;
@@ -175,6 +184,10 @@ export class BrowserCodeExecutionManager implements CodeExecutionEngine {
     return this.latestByScope.get(scopeKey) === executionId;
   }
 
+  getActiveSandboxCount(): number {
+    return (this.jsWorker ? 1 : 0) + (this.pyWorker ? 1 : 0);
+  }
+
   async execute(
     request: CodeExecutionRequest,
     options?: {
@@ -205,6 +218,45 @@ export class BrowserCodeExecutionManager implements CodeExecutionEngine {
       if (oldPending.scopeKey === scopeKey && oldId !== request.executionId) {
         this.cancel(oldId);
       }
+    }
+
+    // For JS/TS, enforce Node API guard and transpile TypeScript/ESM BEFORE sending
+    // compiled JS into the opaque-origin iframe (`connect-src 'none'`).
+    let outboundRequest: CodeExecutionRequest & { compiledJsCode?: string } = request;
+    if (kind === 'js') {
+      const runtimeId =
+        request.language === 'typescript' ? 'browser_ts_worker' : 'browser_js_worker';
+      const runtimeName =
+        request.language === 'typescript'
+          ? 'Browser TypeScript Worker (Sandboxed)'
+          : 'Browser JavaScript Worker (Sandboxed)';
+      const nodeApis = detectUnsupportedNodeApis(request.sourceCode);
+      if (nodeApis.length > 0) {
+        return createNonExecutedResult({
+          executionId: request.executionId,
+          status: 'unsupported_challenge',
+          mode: request.mode,
+          runtimeId,
+          runtimeName,
+          reason: `Node.js-specific APIs (${nodeApis.join(', ')}) are unavailable in the browser runtime.`,
+        });
+      }
+      const transpiled = transpileForBrowser(
+        request.sourceCode,
+        request.language === 'typescript' ? 'typescript' : 'javascript'
+      );
+      if (transpiled.ok === false) {
+        return createNonExecutedResult({
+          executionId: request.executionId,
+          status: 'compilation_error',
+          mode: request.mode,
+          runtimeId,
+          runtimeName,
+          compilationError: transpiled.error,
+          stderr: transpiled.error,
+        });
+      }
+      outboundRequest = { ...request, compiledJsCode: transpiled.jsCode };
     }
 
     let worker: WorkerLike;
@@ -281,7 +333,7 @@ export class BrowserCodeExecutionManager implements CodeExecutionEngine {
         finish,
       });
 
-      worker.postMessage({ type: 'execute', request });
+      worker.postMessage({ type: 'execute', request: outboundRequest });
     });
   }
 

@@ -120,6 +120,25 @@ test('toCodeExecutionResultFromLabResult maps unavailable_runtime and security_b
   assert.equal(passed.status, 'passed');
   assert.equal(passed.passedTests, 1);
   assert.equal(passed.totalTests, 1);
+
+  const emptySuite = toCodeExecutionResultFromLabResult({
+    executionId: 'srv-4',
+    mode: 'server_authoritative',
+    result: makeLabResult({
+      status: 'passed',
+      passed: true,
+      stdout: 'ran script cleanly',
+      stderr: '',
+      testResults: [],
+      passedTests: 0,
+      totalTests: 0,
+      durationMs: 9,
+    }),
+  });
+  assert.equal(emptySuite.executed, true);
+  assert.equal(emptySuite.passed, false);
+  assert.equal(emptySuite.status, 'executed_no_tests');
+  assert.match(emptySuite.limitationNote ?? '', /Empty tests never count as a challenge pass/i);
 });
 
 test('extractImportedPythonPackages ignores stdlib and comments while detecting external modules', () => {
@@ -240,4 +259,13 @@ test('routeChallengeExecution detects Node-only APIs in JS/TS and never claims G
   });
   assert.equal(goWithServer.supported, true);
   assert.equal(goWithServer.target, 'server_sandbox');
+
+  const pyodideJsBlocked = routeChallengeExecution({
+    language: 'python',
+    sourceCode: 'import js\njs.fetch("https://example.com")',
+    browserWorkerAvailable: true,
+    serverRuntimes: { python: false },
+  });
+  assert.equal(pyodideJsBlocked.supported, false);
+  assert.equal(pyodideJsBlocked.statusIfUnsupported, 'unsupported_challenge');
 });

@@ -307,7 +307,7 @@ const PYTHON_TYPING_EXPORTS = new Set([
   'overload',
 ]);
 
-function analyzeCodeDiagnostics(
+export function analyzeCodeDiagnostics(
   code: string,
   language: LabLanguage
 ): CodeDiagnostic[] {
@@ -315,35 +315,140 @@ function analyzeCodeDiagnostics(
   const diagnostics: CodeDiagnostic[] = [];
   const lines = code.split('\n');
 
-  // 1. Bracket/parenthesis balance check across all languages
+  // 1. Bracket/parenthesis and string balance check across all languages,
+  // tracking Python triple-quoted docstrings ("""...""", '''...'''),
+  // C-style block comments (/*...*/), and JS/TS template literals (`...`) across lines.
   const stack: Array<{ ch: string; line: number }> = [];
   const matchOpen: Record<string, string> = { ')': '(', ']': '[', '}': '{' };
+  const multilineIgnoredLines = new Set<number>();
+
+  let pyTripleQuote: '"""' | "'''" | null = null;
+  let pyTripleOpenLine = 1;
+  let inBlockComment = false;
+  let inTemplateLiteral = false;
+  let templateOpenLine = 1;
+
   for (let i = 0; i < lines.length; i++) {
     const lineText = lines[i];
     let inSingle = false;
     let inDouble = false;
     let escaped = false;
+    let lineEnteredMultiline = pyTripleQuote !== null || inBlockComment || inTemplateLiteral;
+
     for (let j = 0; j < lineText.length; j++) {
       const ch = lineText[j];
-      if (escaped) {
-        escaped = false;
-        continue;
+      const next = lineText[j + 1] ?? '';
+      const next2 = lineText[j + 2] ?? '';
+
+      if (language === 'python') {
+        if (pyTripleQuote) {
+          lineEnteredMultiline = true;
+          if (escaped) {
+            escaped = false;
+            continue;
+          }
+          if (ch === '\\') {
+            escaped = true;
+            continue;
+          }
+          if (ch === pyTripleQuote[0] && next === pyTripleQuote[1] && next2 === pyTripleQuote[2]) {
+            pyTripleQuote = null;
+            j += 2;
+          }
+          continue;
+        }
+        if (escaped) {
+          escaped = false;
+          continue;
+        }
+        if (ch === '\\') {
+          escaped = true;
+          continue;
+        }
+        if (!inSingle && !inDouble) {
+          if (ch === '#') break;
+          if (ch === '"' && next === '"' && next2 === '"') {
+            pyTripleQuote = '"""';
+            pyTripleOpenLine = i + 1;
+            lineEnteredMultiline = true;
+            j += 2;
+            continue;
+          }
+          if (ch === "'" && next === "'" && next2 === "'") {
+            pyTripleQuote = "'''";
+            pyTripleOpenLine = i + 1;
+            lineEnteredMultiline = true;
+            j += 2;
+            continue;
+          }
+        }
+        if (!inDouble && ch === "'") {
+          inSingle = !inSingle;
+          continue;
+        }
+        if (!inSingle && ch === '"') {
+          inDouble = !inDouble;
+          continue;
+        }
+        if (inSingle || inDouble) continue;
+      } else {
+        if (inBlockComment) {
+          lineEnteredMultiline = true;
+          if (ch === '*' && next === '/') {
+            inBlockComment = false;
+            j++;
+          }
+          continue;
+        }
+        if (inTemplateLiteral) {
+          lineEnteredMultiline = true;
+          if (escaped) {
+            escaped = false;
+            continue;
+          }
+          if (ch === '\\') {
+            escaped = true;
+            continue;
+          }
+          if (ch === '`') {
+            inTemplateLiteral = false;
+          }
+          continue;
+        }
+        if (escaped) {
+          escaped = false;
+          continue;
+        }
+        if (ch === '\\') {
+          escaped = true;
+          continue;
+        }
+        if (!inSingle && !inDouble) {
+          if (ch === '/' && next === '/') break;
+          if (ch === '/' && next === '*') {
+            inBlockComment = true;
+            lineEnteredMultiline = true;
+            j++;
+            continue;
+          }
+          if ((language === 'javascript' || language === 'typescript') && ch === '`') {
+            inTemplateLiteral = true;
+            templateOpenLine = i + 1;
+            lineEnteredMultiline = true;
+            continue;
+          }
+        }
+        if (!inDouble && ch === "'") {
+          inSingle = !inSingle;
+          continue;
+        }
+        if (!inSingle && ch === '"') {
+          inDouble = !inDouble;
+          continue;
+        }
+        if (inSingle || inDouble) continue;
       }
-      if (ch === '\\') {
-        escaped = true;
-        continue;
-      }
-      if (!inDouble && ch === "'") {
-        inSingle = !inSingle;
-        continue;
-      }
-      if (!inSingle && ch === '"') {
-        inDouble = !inDouble;
-        continue;
-      }
-      if (inSingle || inDouble) continue;
-      if (language === 'python' && ch === '#') break;
-      if (language !== 'python' && ch === '/' && lineText[j + 1] === '/') break;
+
       if (ch === '(' || ch === '[' || ch === '{') {
         stack.push({ ch, line: i + 1 });
       } else if (ch === ')' || ch === ']' || ch === '}') {
@@ -359,6 +464,11 @@ function analyzeCodeDiagnostics(
         }
       }
     }
+
+    if (lineEnteredMultiline) {
+      multilineIgnoredLines.add(i);
+    }
+
     if (inSingle || inDouble) {
       diagnostics.push({
         line: i + 1,
@@ -366,6 +476,20 @@ function analyzeCodeDiagnostics(
         message: 'Unclosed string literal',
       });
     }
+  }
+  if (pyTripleQuote !== null) {
+    diagnostics.push({
+      line: pyTripleOpenLine,
+      severity: 'error',
+      message: `Unclosed multiline string (${pyTripleQuote})`,
+    });
+  }
+  if (inTemplateLiteral) {
+    diagnostics.push({
+      line: templateOpenLine,
+      severity: 'error',
+      message: 'Unclosed template literal',
+    });
   }
   for (const unclosed of stack) {
     diagnostics.push({
@@ -378,6 +502,7 @@ function analyzeCodeDiagnostics(
   // 2. Python-specific live checks (imports, colons, typing, Pydantic Field bounds)
   if (language === 'python') {
     for (let i = 0; i < lines.length; i++) {
+      if (multilineIgnoredLines.has(i)) continue;
       const raw = lines[i];
       const trimmed = raw.replace(/#.*$/, '').trim();
       if (!trimmed) continue;
@@ -518,6 +643,7 @@ function analyzeCodeDiagnostics(
       }
     }
     for (let i = 0; i < lines.length; i++) {
+      if (multilineIgnoredLines.has(i)) continue;
       const t = lines[i].replace(/#.*$/, '').trim();
       if (!t || t.startsWith('from ') || t.startsWith('import ')) continue;
       const bracketTypes = t.match(/\[([A-Z][A-Za-z0-9_]*)\]/g) ?? [];
@@ -1309,11 +1435,15 @@ export const CodeIdeEditor: React.FC<CodeIdeEditorProps> = ({
                   {terminalOutput && (
                     <span
                       className={`w-1.5 h-1.5 rounded-full ${
-                        terminalOutput.passed && terminalOutput.executed !== false
+                        terminalOutput.passed &&
+                        terminalOutput.executed !== false &&
+                        terminalOutput.status !== 'executed_no_tests'
                           ? 'bg-emerald-400'
-                          : terminalOutput.executed === false
-                            ? 'bg-amber-400'
-                            : 'bg-red-400'
+                          : terminalOutput.status === 'executed_no_tests'
+                            ? 'bg-cyan-400'
+                            : terminalOutput.executed === false
+                              ? 'bg-amber-400'
+                              : 'bg-red-400'
                       }`}
                     />
                   )}
@@ -1526,8 +1656,13 @@ export const CodeIdeEditor: React.FC<CodeIdeEditorProps> = ({
             ) : (
               <div aria-live="polite" data-testid="ide-console-output" className="space-y-2.5 font-mono">
                 {(() => {
+                  const isExecutedNoTests =
+                    terminalOutput.status === 'executed_no_tests' &&
+                    terminalOutput.executed !== false;
                   const effectivePassed =
-                    terminalOutput.passed && terminalOutput.executed !== false;
+                    terminalOutput.passed &&
+                    terminalOutput.executed !== false &&
+                    !isExecutedNoTests;
                   const isNonExecutedNotice = terminalOutput.executed === false;
                   const noticeText =
                     terminalOutput.unsupportedReason ??
@@ -1544,16 +1679,20 @@ export const CodeIdeEditor: React.FC<CodeIdeEditorProps> = ({
                             className={`px-1.5 py-0.5 rounded text-[10px] font-semibold ${
                               effectivePassed
                                 ? 'bg-emerald-500/15 text-emerald-300'
-                                : isNonExecutedNotice
-                                  ? 'bg-amber-500/15 text-amber-300'
-                                  : 'bg-red-500/15 text-red-300'
+                                : isExecutedNoTests
+                                  ? 'bg-cyan-500/15 text-cyan-200'
+                                  : isNonExecutedNotice
+                                    ? 'bg-amber-500/15 text-amber-300'
+                                    : 'bg-red-500/15 text-red-300'
                             }`}
                           >
                             {effectivePassed
                               ? `passed (${terminalOutput.durationMs}ms)`
-                              : isNonExecutedNotice
-                                ? `${terminalOutput.status} — not executed`
-                                : `${terminalOutput.status} (${terminalOutput.durationMs}ms)`}
+                              : isExecutedNoTests
+                                ? `executed · no public tests (${terminalOutput.durationMs}ms)`
+                                : isNonExecutedNotice
+                                  ? `${terminalOutput.status} — not executed`
+                                  : `${terminalOutput.status} (${terminalOutput.durationMs}ms)`}
                           </span>
                           {terminalOutput.runtimeName && (
                             <span className="px-1.5 py-0.5 rounded bg-white/[0.05] text-slate-300 text-[10px]">
@@ -1678,13 +1817,15 @@ export const CodeIdeEditor: React.FC<CodeIdeEditorProps> = ({
                         </div>
                       )}
 
-                      {effectivePassed &&
+                      {(effectivePassed || isExecutedNoTests) &&
                         !terminalOutput.stdout &&
                         !terminalOutput.stderr &&
                         !(terminalOutput.testResults && terminalOutput.testResults.length > 0) &&
                         !noticeText && (
-                          <div className="text-emerald-300 text-[11px]">
-                            ✓ Executed cleanly with zero syntax or runtime errors.
+                          <div className={effectivePassed ? 'text-emerald-300 text-[11px]' : 'text-cyan-200 text-[11px]'}>
+                            {effectivePassed
+                              ? '✓ Executed cleanly and passed public checks.'
+                              : 'Executed cleanly with zero errors, but no runnable public assertions exist for this lesson — click Submit for server evaluation.'}
                           </div>
                         )}
                     </>

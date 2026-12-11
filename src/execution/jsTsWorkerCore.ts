@@ -288,12 +288,14 @@ export async function executeJsTsInWorkerCore(
   const passedTests = testResults.filter((t) => t.passed).length;
   const totalTests = testResults.length;
   const failedTests = totalTests - passedTests;
-  const allPassed = totalTests === 0 ? true : failedTests === 0;
+  const status =
+    totalTests === 0 ? 'executed_no_tests' : failedTests === 0 ? 'passed' : 'failed';
+  const passed = totalTests > 0 && failedTests === 0;
 
   return {
     executionId: request.executionId,
-    status: allPassed ? 'passed' : 'failed',
-    passed: allPassed,
+    status,
+    passed,
     executed: true,
     mode: request.mode,
     runtimeId,
@@ -308,7 +310,7 @@ export async function executeJsTsInWorkerCore(
     ...(totalTests === 0
       ? {
           limitationNote:
-            'Formative browser run executed your module cleanly without runnable assertion fixtures; submit for authoritative evaluation.',
+            'Execution succeeded with zero runnable public test assertions (not counted as passed); submit for authoritative server evaluation.',
         }
       : {}),
   };

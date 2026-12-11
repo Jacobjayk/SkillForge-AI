@@ -13,6 +13,83 @@ import {
   type BrowserManagedExecutionResult,
 } from './browserRuntimeManager';
 
+const CALLABLE_EXPRESSION_RE = /^[A-Za-z_$][\w$.]*\s*\([\s\S]*\)$/;
+
+export function isRunnableExpressionFixture(candidate?: string): boolean {
+  const trimmed = candidate?.trim() ?? '';
+  return Boolean(trimmed && CALLABLE_EXPRESSION_RE.test(trimmed));
+}
+
+export interface PartitionedPublicFixtures {
+  executableFixtures: ExecutionTestFixture[];
+  descriptiveExamples: Array<{
+    id: string;
+    name: string;
+    input?: string;
+    expectedOutput?: string;
+  }>;
+}
+
+/**
+ * Separates callable expression fixtures (executable in browser workers) from
+ * descriptive examples (such as prose checklists or HTTP curl illustrations)
+ * while strictly reading only public learner-safe fields.
+ */
+export function partitionPublicFixtures(
+  exercise: PracticeExercisePublic
+): PartitionedPublicFixtures {
+  const examples = exercise.publicExamples ?? exercise.expectedExamples ?? [];
+  const checks = exercise.visibleChecks ?? [];
+  const executableFixtures: ExecutionTestFixture[] = [];
+  const descriptiveExamples: PartitionedPublicFixtures['descriptiveExamples'] = [];
+
+  examples.forEach((ex, idx) => {
+    const id = `ex-${idx + 1}`;
+    const name = ex.description?.trim() || `Example ${idx + 1}`;
+    if (isRunnableExpressionFixture(ex.input)) {
+      executableFixtures.push({
+        id,
+        name,
+        input: ex.input.trim(),
+        expectedOutput: ex.output,
+      });
+    } else {
+      descriptiveExamples.push({
+        id,
+        name,
+        ...(ex.input ? { input: ex.input } : {}),
+        ...(ex.output ? { expectedOutput: ex.output } : {}),
+      });
+    }
+  });
+
+  checks.forEach((c, idx) => {
+    const id = c.id || `chk-${idx + 1}`;
+    if (isRunnableExpressionFixture(c.input)) {
+      const alreadyIncluded = executableFixtures.some(
+        (f) => f.input === c.input?.trim() && f.expectedOutput === c.expectedOutput
+      );
+      if (!alreadyIncluded) {
+        executableFixtures.push({
+          id,
+          name: c.label,
+          input: c.input!.trim(),
+          ...(c.expectedOutput ? { expectedOutput: c.expectedOutput } : {}),
+        });
+      }
+    } else {
+      descriptiveExamples.push({
+        id,
+        name: c.label,
+        ...(c.input ? { input: c.input } : {}),
+        ...(c.expectedOutput ? { expectedOutput: c.expectedOutput } : {}),
+      });
+    }
+  });
+
+  return { executableFixtures, descriptiveExamples };
+}
+
 /**
  * Builds a CodeExecutionRequest strictly from public learner-facing challenge fields
  * (publicExamples / expectedExamples / visibleChecks). Never includes private tests or reference solutions.
@@ -25,23 +102,7 @@ export function buildPublicExecutionRequest(params: {
   executionId: string;
 }): CodeExecutionRequest {
   const { exercise } = params;
-  const examples = exercise.publicExamples ?? exercise.expectedExamples ?? [];
-  const checks = exercise.visibleChecks ?? [];
-
-  const fixtures: ExecutionTestFixture[] =
-    examples.length > 0
-      ? examples.map((ex, idx) => ({
-          id: `ex-${idx + 1}`,
-          name: ex.description?.trim() || `Example ${idx + 1}`,
-          input: ex.input,
-          expectedOutput: ex.output,
-        }))
-      : checks.map((c, idx) => ({
-          id: c.id || `chk-${idx + 1}`,
-          name: c.label,
-          ...(c.input ? { input: c.input } : {}),
-          ...(c.expectedOutput ? { expectedOutput: c.expectedOutput } : {}),
-        }));
+  const { executableFixtures } = partitionPublicFixtures(exercise);
 
   return {
     executionId: params.executionId,
@@ -53,7 +114,7 @@ export function buildPublicExecutionRequest(params: {
     ...(exercise.runtimeRequirements?.packages
       ? { packages: [...exercise.runtimeRequirements.packages] }
       : {}),
-    fixtures,
+    fixtures: executableFixtures,
     mode: 'browser_formative',
   };
 }

@@ -90,7 +90,7 @@ export function isSetupConfirmationLesson(
     return false;
   }
 
-  return /\b(create\s+(?:a\s+|an\s+)?[\w.-]+\s+account|sign\s*up|auth\s+login|authenticate\s+.*cli|install\s+(?:the\s+)?(?:python|git|vs\s*code|vscode|node|docker|cli|sdk|flyctl|aws\s+cli|gcloud|kubectl|terraform|packages|dependencies|[\w.-]+\s+cli)|add\s+[\w.-]+\s+to\s+(?:project\s+)?dependencies|pip\s+install|npm\s+install|pnpm\s+add|poetry\s+add|uv\s+add|install\s+dependencies|create\s+(?:a\s+)?(?:virtual\s+env|venv)|set\s*up\s+(?:virtual\s+env|venv|local\s+env))\b/i.test(
+  return /\b(create\s+(?:a\s+|an\s+)?[\w.-]+\s+account|sign\s*up|auth\s+login|authenticate\s+.*cli|install\s+(?:the\s+)?(?:python|git|vs\s*code|vscode|node|docker|poetry|pipenv|conda|uv|pyenv|nvm|virtualenv|cli|sdk|flyctl|aws\s+cli|gcloud|kubectl|terraform|packages|dependencies|[\w.-]+\s+cli)|add\s+[\w.-]+\s+to\s+(?:project\s+)?dependencies|pip\s+install|npm\s+install|pnpm\s+add|poetry\s+(?:install|add|init|env)|uv\s+(?:add|venv)|install\s+dependencies|create\s+(?:a\s+|an\s+)?(?:virtual\s+env(?:ironment)?|venv|poetry\s+env(?:ironment)?|conda\s+env(?:ironment)?)|set\s*up\s+(?:a\s+|an\s+)?(?:virtual\s+env(?:ironment)?|venv|local\s+env(?:ironment)?|dev(?:elopment)?\s+env(?:ironment)?))\b/i.test(
     combined
   );
 }
@@ -167,7 +167,13 @@ export function isPracticeSessionStaleForLesson(
     return true;
   }
 
-  if (session.currentExercise.starterCode?.includes('async def __main__')) {
+  if (
+    session.currentExercise.starterCode?.includes('async def __main__') ||
+    session.currentExercise.starterCode?.includes(
+      'Solution meets all functional and validation requirements'
+    ) ||
+    /\bdef practice_[a-z0-9_]+\(/i.test(session.currentExercise.starterCode ?? '')
+  ) {
     return true;
   }
 

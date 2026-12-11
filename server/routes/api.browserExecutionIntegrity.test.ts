@@ -123,9 +123,11 @@ test('buildPublicExecutionRequest strips private tests, reference solutions, and
   assert.equal(serialized.includes('privateTestCases'), false);
   assert.equal(serialized.includes('sandboxTestCode'), false);
   assert.equal(req.mode, 'browser_formative');
-  assert.equal(req.fixtures?.length, 1);
+  assert.equal(req.fixtures?.length, 2);
   assert.equal(req.fixtures?.[0]?.input, 'double(3)');
   assert.equal(req.fixtures?.[0]?.expectedOutput, '6');
+  assert.equal(req.fixtures?.[1]?.input, 'double(5)');
+  assert.equal(req.fixtures?.[1]?.expectedOutput, '10');
 });
 
 test('GET /api/labs/runtimes and POST /api/labs/quick-run conform to unified execution contract without false passes', async () => {

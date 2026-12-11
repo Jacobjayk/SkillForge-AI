@@ -1,6 +1,14 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import type { CodeExecutionRequest } from '../../../shared/executionContract';
+import type { PracticeExercisePublic } from '../../../shared/types';
+import { partitionPublicFixtures } from '../challengeExecutionClient';
+import {
+  buildJsSandboxSrcdoc,
+  buildPythonSandboxSrcdoc,
+  JS_SANDBOX_CSP,
+  PYTHON_SANDBOX_CSP,
+} from '../sandboxedIframeBridge';
 import { transpileForBrowser } from '../tsTranspiler';
 import { executeJsTsInWorkerCore } from '../jsTsWorkerCore';
 import {
@@ -148,14 +156,26 @@ test('createPythonWorkerRuntime lazy-loads and caches Pyodide, handles syntax vs
           testResults: [],
         });
       }
+      const fx = JSON.parse(String(globalsMap.get('_sf_fixtures_json') ?? '[]')) as Array<unknown>;
       return JSON.stringify({
         phase: 'ok',
         pythonVersion: '3.12.7',
         stdout: 'hello from pyodide\n',
         stderr: '',
-        testResults: [
-          { id: 'py-1', name: 'double(4)', passed: true, status: 'passed', expected: '8', actual: '8', durationMs: 2 },
-        ],
+        testResults:
+          fx.length > 0
+            ? [
+                {
+                  id: 'py-1',
+                  name: 'double(4)',
+                  passed: true,
+                  status: 'passed',
+                  expected: '8',
+                  actual: '8',
+                  durationMs: 2,
+                },
+              ]
+            : [],
       });
     },
   };
@@ -238,7 +258,73 @@ test('createPythonWorkerRuntime lazy-loads and caches Pyodide, handles syntax vs
     sourceCode: 'print(1)',
   });
   assert.equal(attempts, 2);
-  assert.equal(initRecovered.status, 'passed');
+  assert.equal(initRecovered.status, 'executed_no_tests');
+  assert.equal(initRecovered.executed, true);
+  assert.equal(initRecovered.passed, false);
+});
+
+test('partitionPublicFixtures separates descriptive examples from executable fixtures and empty suites return executed_no_tests', async () => {
+  const exercise = {
+    id: 'ex-part-1',
+    mode: 'reinforcement',
+    difficulty: 'Beginner',
+    format: 'code_writing',
+    title: 'Add numbers',
+    prompt: 'Implement add(a, b)',
+    instructions: ['Return a + b'],
+    estimatedMinutes: 5,
+    targetCompetencyId: 'c1',
+    targetCompetencyCode: 'C1',
+    targetCompetencyTitle: 'Basics',
+    selectionRationale: 'Practice',
+    acceptanceCriteria: [],
+    hintsRevealedCount: 0,
+    totalHintsAvailable: 0,
+    revealedHints: [],
+    workedSolutionRevealed: false,
+    expectedExamples: [
+      { input: 'add(2, 3)', output: '5', description: 'Callable addition' },
+      { input: 'GET /health', output: '{"status": "ok"}', description: 'Descriptive HTTP example' },
+    ],
+    visibleChecks: [
+      { id: 'vc-1', label: 'Descriptive requirement without callable syntax' },
+      { id: 'vc-2', label: 'Negative sum', input: 'add(-1, 1)', expectedOutput: '0' },
+    ],
+  } as unknown as PracticeExercisePublic;
+
+  const partitioned = partitionPublicFixtures(exercise);
+  assert.equal(partitioned.executableFixtures.length, 2);
+  assert.equal(partitioned.executableFixtures[0]?.input, 'add(2, 3)');
+  assert.equal(partitioned.executableFixtures[1]?.input, 'add(-1, 1)');
+  assert.equal(partitioned.descriptiveExamples.length, 2);
+  assert.equal(partitioned.descriptiveExamples[0]?.input, 'GET /health');
+
+  const noTestsRes = await executeJsTsInWorkerCore({
+    executionId: 'js-no-tests',
+    language: 'javascript',
+    mode: 'browser_formative',
+    sourceCode: 'console.log("script ran");',
+    fixtures: [],
+  });
+  assert.equal(noTestsRes.status, 'executed_no_tests');
+  assert.equal(noTestsRes.executed, true);
+  assert.equal(noTestsRes.passed, false);
+  assert.match(noTestsRes.stdout, /script ran/);
+});
+
+test('sandboxed iframe CSP srcdoc templates isolate network, storage, and worker bridge', () => {
+  const jsDoc = buildJsSandboxSrcdoc('tok-js-123');
+  assert.ok(jsDoc.includes(JS_SANDBOX_CSP));
+  assert.match(jsDoc, /connect-src 'none'/);
+  assert.match(jsDoc, /default-src 'none'/);
+  assert.match(jsDoc, /worker-src blob:/);
+  assert.match(jsDoc, /Object\.defineProperty\(self, ['"]postMessage['"]/);
+
+  const pyDoc = buildPythonSandboxSrcdoc('tok-py-123');
+  assert.ok(pyDoc.includes(PYTHON_SANDBOX_CSP));
+  assert.match(pyDoc, /connect-src https:\/\/cdn\.jsdelivr\.net/);
+  assert.match(pyDoc, /'wasm-unsafe-eval'/);
+  assert.match(pyDoc, /new Worker\(workerUrl\)/);
 });
 
 class MockWorker implements WorkerLike {

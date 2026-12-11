@@ -65,7 +65,7 @@ export function RichText({ text }: RichTextProps) {
                 return (
                   <div
                     key={bIdx}
-                    className="rounded-lg border border-white/8 bg-white/[0.025] p-3.5 space-y-2"
+                    className="rounded-lg border border-white/8 bg-white/2.5 p-3.5 space-y-2"
                   >
                     <div className="text-xs font-semibold uppercase tracking-wider text-slate-300">
                       {glossary.heading}
@@ -175,7 +175,7 @@ export function renderInline(line: string) {
       return (
         <code
           key={i}
-          className="px-1.5 py-0.5 rounded bg-white/[0.06] border border-white/10 font-mono text-[13px] text-blue-200"
+          className="px-1.5 py-0.5 rounded bg-white/6 border border-white/10 font-mono text-[13px] text-blue-200"
         >
           {tok.slice(1, -1)}
         </code>

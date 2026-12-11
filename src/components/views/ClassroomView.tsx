@@ -531,6 +531,9 @@ export function ClassroomView({
   const isCompleted = workspace.progressRecords.some(
     (r) => r.lessonId === activeLesson.id && r.completed
   );
+  const challengePassed = Boolean(
+    practiceSession?.attempts.some((a) => a.evaluation.outcome === 'correct')
+  );
   const isBookmarked = workspace.bookmarks.some(
     (b) => b.lessonId === activeLesson.id
   );
@@ -1255,6 +1258,30 @@ export function ClassroomView({
           busyAction={practiceBusyAction}
           error={practiceError}
           conflictError={practiceConflictError}
+          lessonCompleted={isCompleted}
+          prevLesson={prevEntry ? { title: prevEntry.lesson.title } : null}
+          nextLesson={nextEntry ? { title: nextEntry.lesson.title } : null}
+          onNavigatePreviousLesson={
+            prevEntry
+              ? () =>
+                  onSelectLesson(
+                    activePath.id,
+                    prevEntry.moduleId,
+                    prevEntry.lesson.id
+                  )
+              : undefined
+          }
+          onNavigateNextLesson={
+            nextEntry
+              ? () =>
+                  onSelectLesson(
+                    activePath.id,
+                    nextEntry.moduleId,
+                    nextEntry.lesson.id
+                  )
+              : undefined
+          }
+          onOpenModuleQuiz={() => onOpenAssessment(activeMod.id)}
           onStartLessonChallenge={() =>
             void handleStartPracticeSession({
               source: 'lesson_challenge',
@@ -1376,7 +1403,7 @@ export function ClassroomView({
           activeLesson.generatedByModel === 'outline_pending_expansion' && (
             <div
               role="status"
-              className="p-3.5 rounded-lg border border-cyan-400/25 bg-cyan-500/[0.08] flex items-center gap-2.5 text-xs text-cyan-100"
+              className="p-3.5 rounded-lg border border-cyan-400/25 bg-cyan-500/8 flex items-center gap-2.5 text-xs text-cyan-100"
             >
               <Loader2 className="w-4 h-4 animate-spin text-cyan-400 shrink-0" />
               <span>
@@ -1466,7 +1493,7 @@ export function ClassroomView({
               <ol className="space-y-2 text-sm text-slate-200 list-none pl-0">
                 {activeChallengeCriteria.map((criterion, idx) => (
                   <li key={idx} className="flex items-start gap-2.5 leading-relaxed">
-                    <span className="mt-0.5 w-5 h-5 rounded-full bg-white/[0.06] border border-white/12 flex items-center justify-center text-[11px] font-mono text-cyan-300 shrink-0">
+                    <span className="mt-0.5 w-5 h-5 rounded-full bg-white/6 border border-white/12 flex items-center justify-center text-[11px] font-mono text-cyan-300 shrink-0">
                       {idx + 1}
                     </span>
                     <span>{renderInline(criterion)}</span>
@@ -1511,12 +1538,12 @@ export function ClassroomView({
                 <button
                   type="button"
                   onClick={() => setHintsOpen((v) => !v)}
-                  className="w-full px-3.5 py-2.5 flex items-center justify-between gap-2 text-xs font-medium text-slate-200 hover:bg-white/[0.03] transition-colors"
+                  className="w-full px-3.5 py-2.5 flex items-center justify-between gap-2 text-xs font-medium text-slate-200 hover:bg-white/3 transition-colors"
                 >
                   <span className="inline-flex items-center gap-2">
                     <Lightbulb className="w-3.5 h-3.5 text-amber-400" />
                     <span>Hints</span>
-                    <span className="px-1.5 py-0.5 rounded bg-white/[0.06] text-[10px] font-mono text-slate-300">
+                    <span className="px-1.5 py-0.5 rounded bg-white/6 text-[10px] font-mono text-slate-300">
                       {revealedHints.length}/{totalHintsAvailable}
                     </span>
                   </span>
@@ -1532,7 +1559,7 @@ export function ClassroomView({
                       revealedHints.map((h) => (
                         <div
                           key={h.level}
-                          className="p-2.5 rounded-md border border-amber-500/20 bg-amber-500/[0.06] text-amber-100 leading-relaxed"
+                          className="p-2.5 rounded-md border border-amber-500/20 bg-amber-500/6 text-amber-100 leading-relaxed"
                         >
                           <span className="font-semibold text-amber-300">
                             Hint {h.level}:{' '}
@@ -1587,7 +1614,7 @@ export function ClassroomView({
               type="button"
               aria-expanded={moreContextOpen}
               onClick={() => setMoreContextOpen((v) => !v)}
-              className="w-full px-4 py-3 flex items-center justify-between gap-3 text-left hover:bg-white/[0.03] transition-colors"
+              className="w-full px-4 py-3 flex items-center justify-between gap-3 text-left hover:bg-white/3 transition-colors"
             >
               <div className="space-y-0.5 min-w-0">
                 <div className="text-xs font-semibold text-slate-200">
@@ -1616,7 +1643,7 @@ export function ClassroomView({
                     <div className="rounded-lg border border-white/10 overflow-hidden bg-[#080B12]">
                       <table className="w-full text-left text-xs border-collapse">
                         <thead>
-                          <tr className="bg-white/[0.04] border-b border-white/10 text-slate-300">
+                          <tr className="bg-white/4 border-b border-white/10 text-slate-300">
                             <th className="py-2.5 px-3 font-semibold">Approach</th>
                             <th className="py-2.5 px-3 font-semibold">Strengths</th>
                             <th className="py-2.5 px-3 font-semibold">Best Used When</th>
@@ -1682,7 +1709,7 @@ export function ClassroomView({
       {showSyllabus && (
         <aside
           aria-label="Course outline"
-          className="relative z-10 hidden md:flex flex-col w-[248px] shrink-0 h-full border-r border-white/8 bg-[#0A0D14]"
+          className="relative z-10 hidden md:flex flex-col w-62 shrink-0 h-full border-r border-white/8 bg-[#0A0D14]"
         >
           <div className="h-13 shrink-0 px-3.5 border-b border-white/10 flex items-center justify-between gap-2">
             <button
@@ -1698,7 +1725,7 @@ export function ClassroomView({
               onClick={() => setSyllabusOpen(false)}
               aria-label="Collapse course outline"
               title="Hide outline (Zen mode)"
-              className="p-1.5 rounded-md text-slate-400 hover:text-white hover:bg-white/[0.06]"
+              className="p-1.5 rounded-md text-slate-400 hover:text-white hover:bg-white/6"
             >
               <List className="w-3.5 h-3.5" />
             </button>
@@ -1753,7 +1780,7 @@ export function ClassroomView({
                   return (
                     <div
                       key={mod.id}
-                      className="rounded-lg border border-white/6 bg-white/[0.015] p-1.5 space-y-0.5"
+                      className="rounded-lg border border-white/6 bg-white/1.5 p-1.5 space-y-0.5"
                     >
                       <div className="text-[11px] font-semibold text-slate-200 px-2 py-1.5 flex items-center justify-between gap-1.5">
                         <span className="truncate">{mod.title}</span>
@@ -1795,8 +1822,8 @@ export function ClassroomView({
                               active
                                 ? 'bg-blue-600/20 text-white border border-blue-500/35 font-medium'
                                 : modGate
-                                  ? 'text-slate-500 hover:bg-white/[0.03] border border-transparent'
-                                  : 'text-slate-300 hover:bg-white/[0.05] hover:text-white border border-transparent'
+                                  ? 'text-slate-500 hover:bg-white/3 border border-transparent'
+                                  : 'text-slate-300 hover:bg-white/5 hover:text-white border border-transparent'
                             }`}
                           >
                             {done ? (
@@ -1831,7 +1858,7 @@ export function ClassroomView({
                   );
                 }
               }}
-              className="inline-flex items-center justify-center gap-1.5 px-2.5 py-2 rounded-lg border border-white/10 bg-white/[0.03] hover:bg-white/[0.07] disabled:opacity-35 text-xs font-medium text-slate-200 transition-colors"
+              className="inline-flex items-center justify-center gap-1.5 px-2.5 py-2 rounded-lg border border-white/10 bg-white/3 hover:bg-white/7 disabled:opacity-35 text-xs font-medium text-slate-200 transition-colors"
             >
               <ArrowLeft className="w-3.5 h-3.5" />
               <span>Previous</span>
@@ -1868,7 +1895,7 @@ export function ClassroomView({
       {/* Main Studio Area (SkillForge Obsidian Forge Top Bar + Resizable Dual Panes) */}
       <div className="flex-1 min-w-0 flex flex-col h-full overflow-hidden">
         <div
-          className="h-[2px] w-full shrink-0 bg-gradient-to-r from-cyan-400/70 via-blue-500/40 to-transparent"
+          className="h-0.5 w-full shrink-0 bg-linear-to-r from-cyan-400/70 via-blue-500/40 to-transparent"
           aria-hidden="true"
         />
         {/* Slim Studio Top Bar */}
@@ -1881,7 +1908,7 @@ export function ClassroomView({
                   onClick={() => onExitClassroom?.()}
                   aria-label="Back to paths"
                   title="Back to My Paths"
-                  className="p-1.5 rounded-full border border-white/10 bg-white/[0.03] hover:bg-white/[0.07] text-slate-300 hover:text-white"
+                  className="p-1.5 rounded-full border border-white/10 bg-white/3 hover:bg-white/7 text-slate-300 hover:text-white"
                 >
                   <ArrowLeft className="w-3.5 h-3.5" />
                 </button>
@@ -1890,7 +1917,7 @@ export function ClassroomView({
                   onClick={() => setSyllabusOpen(true)}
                   aria-label="Show course outline"
                   title="Show outline"
-                  className="p-1.5 rounded-full border border-white/10 bg-white/[0.03] hover:bg-white/[0.07] text-slate-300 hover:text-white"
+                  className="p-1.5 rounded-full border border-white/10 bg-white/3 hover:bg-white/7 text-slate-300 hover:text-white"
                 >
                   <List className="w-3.5 h-3.5" />
                 </button>
@@ -1911,7 +1938,7 @@ export function ClassroomView({
               <button
                 type="button"
                 onClick={() => setIdeCollapsed((v) => !v)}
-                className="hidden lg:inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-full border border-white/10 bg-white/[0.03] hover:bg-white/[0.08] text-xs font-medium text-slate-200 transition-colors"
+                className="hidden lg:inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-full border border-white/10 bg-white/3 hover:bg-white/8 text-xs font-medium text-slate-200 transition-colors"
                 title={ideCollapsed ? 'Expand IDE panel' : 'Shrink IDE panel'}
               >
                 {ideCollapsed ? (
@@ -1932,7 +1959,7 @@ export function ClassroomView({
               <button
                 type="button"
                 onClick={() => setSplitStudio((v) => !v)}
-                className="hidden lg:inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-full border border-white/10 bg-white/[0.03] hover:bg-white/[0.07] text-xs font-medium text-slate-300"
+                className="hidden lg:inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-full border border-white/10 bg-white/3 hover:bg-white/7 text-xs font-medium text-slate-300"
                 title="Switch between Split Studio and Single Column"
               >
                 {splitStudio ? (
@@ -1951,7 +1978,7 @@ export function ClassroomView({
               onClick={handleToggleBookmark}
               aria-label={isBookmarked ? 'Remove bookmark' : 'Bookmark lesson'}
               title={isBookmarked ? 'Saved' : 'Save lesson'}
-              className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-full border border-white/10 bg-white/[0.03] hover:bg-white/[0.07] text-xs text-slate-300"
+              className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-full border border-white/10 bg-white/3 hover:bg-white/7 text-xs text-slate-300"
             >
               {isBookmarked ? (
                 <BookmarkCheck className="w-3.5 h-3.5 text-cyan-400" />
@@ -1966,7 +1993,7 @@ export function ClassroomView({
                 onClick={() =>
                   onOpenRetentionReview((dueRetention ?? retentionPool[0])?.id)
                 }
-                className="hidden sm:inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-full border border-white/10 bg-white/[0.03] hover:bg-white/[0.07] text-xs font-medium text-slate-200"
+                className="hidden sm:inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-full border border-white/10 bg-white/3 hover:bg-white/7 text-xs font-medium text-slate-200"
               >
                 <Brain className="w-3.5 h-3.5 text-amber-400" />
                 <span className="hidden xl:inline">Review</span>
@@ -1983,7 +2010,7 @@ export function ClassroomView({
               className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-full border text-xs font-medium transition-colors ${
                 tutorDrawerOpen
                   ? 'bg-cyan-500/15 border-cyan-400/40 text-cyan-200'
-                  : 'border-white/10 bg-white/[0.03] hover:bg-white/[0.07] text-slate-200'
+                  : 'border-white/10 bg-white/3 hover:bg-white/7 text-slate-200'
               }`}
             >
               <Sparkles className="w-3.5 h-3.5 text-cyan-400" />
@@ -2023,7 +2050,7 @@ export function ClassroomView({
                   : undefined
               }
               className={`${
-                ideCollapsed ? 'flex-1' : 'lg:flex-none lg:min-w-[280px]'
+                ideCollapsed ? 'flex-1' : 'lg:flex-none lg:min-w-70'
               } h-1/2 lg:h-full flex flex-col border-b lg:border-b-0 border-white/8 bg-[#0C0F17] min-w-0`}
             >
               <div className="h-11 shrink-0 px-5 border-b border-white/8 bg-[#0A0D14] flex items-center justify-between gap-2">
@@ -2032,7 +2059,7 @@ export function ClassroomView({
                   <span className="text-xs font-semibold text-slate-100">
                     Lesson Guide
                   </span>
-                  <span className="hidden sm:inline-flex px-2 py-0.5 rounded-full bg-white/[0.04] border border-white/10 text-[10px] font-medium text-slate-300">
+                  <span className="hidden sm:inline-flex px-2 py-0.5 rounded-full bg-white/4 border border-white/10 text-[10px] font-medium text-slate-300">
                     {presentation.formatLabel}
                   </span>
                 </div>
@@ -2059,9 +2086,9 @@ export function ClassroomView({
               </div>
 
               {/* Subtle SkillForge Reading Progress Hairline */}
-              <div className="h-[2px] w-full bg-white/[0.04] shrink-0 overflow-hidden">
+              <div className="h-0.5 w-full bg-white/4 shrink-0 overflow-hidden">
                 <div
-                  className="h-full bg-gradient-to-r from-cyan-400 to-emerald-400 transition-[width] duration-150"
+                  className="h-full bg-linear-to-r from-cyan-400 to-emerald-400 transition-[width] duration-150"
                   style={{ width: `${readProgress}%` }}
                 />
               </div>
@@ -2093,7 +2120,7 @@ export function ClassroomView({
                     role="status"
                     aria-label="Module prerequisite gate"
                     data-testid="locked-module-gate-notice"
-                    className="p-3.5 rounded-lg border border-amber-500/30 bg-amber-500/[0.07] flex items-start justify-between gap-3 text-xs text-amber-100"
+                    className="p-3.5 rounded-lg border border-amber-500/30 bg-amber-500/7 flex items-start justify-between gap-3 text-xs text-amber-100"
                   >
                     <div className="flex items-start gap-2">
                       <Lock className="w-4 h-4 text-amber-300 shrink-0 mt-0.5" />
@@ -2122,6 +2149,64 @@ export function ClassroomView({
                 )}
 
                 {renderDometrainInstructions()}
+
+                {(isCompleted || challengePassed) && (
+                  <div
+                    data-testid="lesson-complete-navigation"
+                    className="p-3.5 rounded-xl border border-emerald-500/25 bg-emerald-500/8 flex flex-wrap items-center justify-between gap-3"
+                  >
+                    <div className="flex items-center gap-2 text-xs font-medium text-emerald-200">
+                      <CheckCircle2 className="w-4 h-4 text-emerald-400 shrink-0" />
+                      <span>
+                        {isCompleted ? 'Lesson completed' : 'Challenge passed'}
+                      </span>
+                    </div>
+                    <div className="flex flex-wrap items-center gap-2">
+                      <button
+                        type="button"
+                        disabled={!prevEntry}
+                        onClick={() => {
+                          if (prevEntry) {
+                            onSelectLesson(
+                              activePath.id,
+                              prevEntry.moduleId,
+                              prevEntry.lesson.id
+                            );
+                          }
+                        }}
+                        className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg border border-white/15 bg-white/5 hover:bg-white/10 disabled:opacity-35 text-xs font-medium text-slate-100 transition-colors"
+                      >
+                        <ArrowLeft className="w-3.5 h-3.5" />
+                        <span>Previous Lesson</span>
+                      </button>
+                      {nextEntry ? (
+                        <button
+                          type="button"
+                          onClick={() =>
+                            onSelectLesson(
+                              activePath.id,
+                              nextEntry.moduleId,
+                              nextEntry.lesson.id
+                            )
+                          }
+                          className="inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-500 text-xs font-semibold text-white transition-colors"
+                        >
+                          <span>Next Lesson</span>
+                          <ArrowRight className="w-3.5 h-3.5" />
+                        </button>
+                      ) : (
+                        <button
+                          type="button"
+                          onClick={() => onOpenAssessment(activeMod.id)}
+                          className="inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-500 text-xs font-semibold text-white transition-colors"
+                        >
+                          <FileCheck2 className="w-3.5 h-3.5" />
+                          <span>Take Module Quiz</span>
+                        </button>
+                      )}
+                    </div>
+                  </div>
+                )}
 
                 {(isLastLessonInModule || !nextEntry) && (
                   <div className="pt-4 border-t border-white/8 flex items-center justify-between gap-3">
@@ -2157,7 +2242,7 @@ export function ClassroomView({
                     // ignore
                   }
                 }}
-                className="hidden lg:flex w-1.5 shrink-0 cursor-col-resize items-center justify-center bg-white/[0.04] hover:bg-cyan-400/40 active:bg-cyan-400/70 transition-colors group"
+                className="hidden lg:flex w-1.5 shrink-0 cursor-col-resize items-center justify-center bg-white/4 hover:bg-cyan-400/40 active:bg-cyan-400/70 transition-colors group"
               >
                 <div className="w-0.5 h-8 rounded-full bg-white/20 group-hover:bg-cyan-300 transition-colors" />
               </div>
@@ -2193,7 +2278,7 @@ export function ClassroomView({
                 aria-label="Interactive challenge workbench"
                 ref={practiceSectionRef}
                 style={{ flexBasis: `${ideWidthPercent}%` }}
-                className="lg:flex-none lg:min-w-[280px] h-1/2 lg:h-full flex flex-col bg-[#07090E] min-w-0 overflow-hidden"
+                className="lg:flex-none lg:min-w-70 h-1/2 lg:h-full flex flex-col bg-[#07090E] min-w-0 overflow-hidden"
               >
               <LessonChallengeSection
                 studioMode
@@ -2205,6 +2290,30 @@ export function ClassroomView({
                 busyAction={practiceBusyAction}
                 error={practiceError}
                 conflictError={practiceConflictError}
+                lessonCompleted={isCompleted}
+                prevLesson={prevEntry ? { title: prevEntry.lesson.title } : null}
+                nextLesson={nextEntry ? { title: nextEntry.lesson.title } : null}
+                onNavigatePreviousLesson={
+                  prevEntry
+                    ? () =>
+                        onSelectLesson(
+                          activePath.id,
+                          prevEntry.moduleId,
+                          prevEntry.lesson.id
+                        )
+                    : undefined
+                }
+                onNavigateNextLesson={
+                  nextEntry
+                    ? () =>
+                        onSelectLesson(
+                          activePath.id,
+                          nextEntry.moduleId,
+                          nextEntry.lesson.id
+                        )
+                    : undefined
+                }
+                onOpenModuleQuiz={() => onOpenAssessment(activeMod.id)}
                 onStartLessonChallenge={() =>
                   void handleStartPracticeSession({
                     source: 'lesson_challenge',
@@ -2260,7 +2369,7 @@ export function ClassroomView({
                 activeLesson.generatedByModel === 'outline_pending_expansion' && (
                   <div
                     role="status"
-                    className="p-3.5 rounded-lg border border-cyan-400/25 bg-cyan-500/[0.08] flex items-center gap-2.5 text-xs text-cyan-100"
+                    className="p-3.5 rounded-lg border border-cyan-400/25 bg-cyan-500/8 flex items-center gap-2.5 text-xs text-cyan-100"
                   >
                     <Loader2 className="w-4 h-4 animate-spin text-cyan-400 shrink-0" />
                     <span>
@@ -2362,6 +2471,64 @@ export function ClassroomView({
                   renderExamplesAndFlow()
                 ) : (
                   renderPracticeAndSummary()
+                )}
+
+                {(isCompleted || challengePassed) && (
+                  <div
+                    data-testid="lesson-complete-navigation"
+                    className="p-3.5 rounded-xl border border-emerald-500/25 bg-emerald-500/8 flex flex-wrap items-center justify-between gap-3"
+                  >
+                    <div className="flex items-center gap-2 text-xs font-medium text-emerald-200">
+                      <CheckCircle2 className="w-4 h-4 text-emerald-400 shrink-0" />
+                      <span>
+                        {isCompleted ? 'Lesson completed' : 'Challenge passed'}
+                      </span>
+                    </div>
+                    <div className="flex flex-wrap items-center gap-2">
+                      <button
+                        type="button"
+                        disabled={!prevEntry}
+                        onClick={() => {
+                          if (prevEntry) {
+                            onSelectLesson(
+                              activePath.id,
+                              prevEntry.moduleId,
+                              prevEntry.lesson.id
+                            );
+                          }
+                        }}
+                        className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg border border-white/15 bg-white/5 hover:bg-white/10 disabled:opacity-35 text-xs font-medium text-slate-100 transition-colors"
+                      >
+                        <ArrowLeft className="w-3.5 h-3.5" />
+                        <span>Previous Lesson</span>
+                      </button>
+                      {nextEntry ? (
+                        <button
+                          type="button"
+                          onClick={() =>
+                            onSelectLesson(
+                              activePath.id,
+                              nextEntry.moduleId,
+                              nextEntry.lesson.id
+                            )
+                          }
+                          className="inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-500 text-xs font-semibold text-white transition-colors"
+                        >
+                          <span>Next Lesson</span>
+                          <ArrowRight className="w-3.5 h-3.5" />
+                        </button>
+                      ) : (
+                        <button
+                          type="button"
+                          onClick={() => onOpenAssessment(activeMod.id)}
+                          className="inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-500 text-xs font-semibold text-white transition-colors"
+                        >
+                          <FileCheck2 className="w-3.5 h-3.5" />
+                          <span>Take Module Quiz</span>
+                        </button>
+                      )}
+                    </div>
+                  </div>
                 )}
               </section>
             </article>

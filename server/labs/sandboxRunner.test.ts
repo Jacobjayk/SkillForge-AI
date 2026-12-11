@@ -226,12 +226,29 @@ test('sandboxRunner honestly reports unavailable_runtime when Go or C# toolchain
 });
 
 test('detectRuntimeCapabilities explicitly probes all 5 runtimes and sandboxRunner fails closed when container isolation is required', async () => {
-  const { detectRuntimeCapabilities } = await import('./exercises');
+  const { detectRuntimeCapabilities, resolvePythonInterpreter } = await import('./exercises');
   const {
     buildContainerRunArgs,
     ContainerSandboxAdapter,
     detectContainerCapabilities,
   } = await import('./sandboxRunner');
+
+  const pyFallback = resolvePythonInterpreter((cmd, args) => {
+    if (cmd === 'python3') return { ok: false, output: null };
+    if (cmd === 'python') return { ok: true, output: 'Python was not found; run without arguments...' };
+    if (cmd === 'py' && args[0] === '-3') return { ok: true, output: 'Python 3.14.7' };
+    return { ok: false, output: null };
+  });
+  assert.equal(pyFallback.ok, true);
+  assert.equal(pyFallback.cmd, 'py');
+  assert.deepEqual(pyFallback.prefixArgs, ['-3']);
+  assert.equal(pyFallback.version, 'Python 3.14.7');
+
+  const py2Rejected = resolvePythonInterpreter((cmd) => {
+    if (cmd === 'python') return { ok: true, output: 'Python 2.7.18' };
+    return { ok: false, output: null };
+  });
+  assert.equal(py2Rejected.ok, false);
 
   const caps = detectRuntimeCapabilities();
   assert.equal(caps.javascript.supported, true);

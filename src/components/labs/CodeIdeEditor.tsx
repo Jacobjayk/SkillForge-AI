@@ -1114,7 +1114,7 @@ export const CodeIdeEditor: React.FC<CodeIdeEditorProps> = ({
             <button
               type="button"
               onClick={onResetStarter}
-              className="inline-flex items-center justify-center px-2 py-1 rounded-md border border-white/10 bg-white/[0.03] hover:bg-white/[0.08] text-slate-300 text-xs font-medium transition-colors"
+              className="inline-flex items-center justify-center px-2 py-1 rounded-md border border-white/10 bg-white/3 hover:bg-white/8 text-slate-300 text-xs font-medium transition-colors"
               title="Reset editor back to starter template"
             >
               ↺
@@ -1171,12 +1171,12 @@ export const CodeIdeEditor: React.FC<CodeIdeEditorProps> = ({
               : ''
           }${
             submissionBanner.outcomeTone === 'success'
-              ? 'border-emerald-500/30 bg-emerald-500/[0.08] text-emerald-100'
+              ? 'border-emerald-500/30 bg-emerald-500/8 text-emerald-100'
               : submissionBanner.outcomeTone === 'warning'
-                ? 'border-amber-500/30 bg-amber-500/[0.08] text-amber-100'
+                ? 'border-amber-500/30 bg-amber-500/8 text-amber-100'
                 : submissionBanner.outcomeTone === 'info'
-                  ? 'border-blue-500/30 bg-blue-500/[0.08] text-blue-100'
-                  : 'border-red-500/30 bg-red-500/[0.08] text-red-100'
+                  ? 'border-blue-500/30 bg-blue-500/8 text-blue-100'
+                  : 'border-red-500/30 bg-red-500/8 text-red-100'
           }`}
         >
           <div className="flex items-center gap-2 min-w-0">
@@ -1202,14 +1202,14 @@ export const CodeIdeEditor: React.FC<CodeIdeEditorProps> = ({
       {/* Main Code Canvas */}
       <div
         className={`relative flex ${
-          fullHeight ? 'flex-1 min-h-[200px]' : editorHeightClass
+          fullHeight ? 'flex-1 min-h-50' : editorHeightClass
         } overflow-hidden font-mono text-[13px] leading-6`}
       >
         {/* Line numbers gutter */}
         <div
           ref={gutterRef}
           aria-hidden="true"
-          className="select-none overflow-hidden bg-[#0c1018] border-r border-white/8 text-right px-3 py-3 text-slate-600 shrink-0 min-w-[3.25rem]"
+          className="select-none overflow-hidden bg-[#0c1018] border-r border-white/8 text-right px-3 py-3 text-slate-600 shrink-0 min-w-13"
         >
           {lines.map((_, idx) => {
             const lineNum = idx + 1;
@@ -1321,7 +1321,7 @@ export const CodeIdeEditor: React.FC<CodeIdeEditorProps> = ({
                   className={`w-full text-left px-2.5 py-1.5 text-xs flex items-center justify-between gap-2 transition-colors ${
                     idx === selectedIdx
                       ? 'bg-blue-600/30 text-white'
-                      : 'text-slate-300 hover:bg-white/[0.06]'
+                      : 'text-slate-300 hover:bg-white/6'
                   }`}
                 >
                   <span className="flex items-center gap-2 min-w-0">
@@ -1343,7 +1343,7 @@ export const CodeIdeEditor: React.FC<CodeIdeEditorProps> = ({
                     <span className="truncate font-mono">{item.label}</span>
                   </span>
                   {item.detail && (
-                    <span className="text-[10px] text-slate-400 truncate max-w-[110px]">
+                    <span className="text-[10px] text-slate-400 truncate max-w-27.5">
                       {item.detail}
                     </span>
                   )}
@@ -1361,7 +1361,7 @@ export const CodeIdeEditor: React.FC<CodeIdeEditorProps> = ({
             fullHeight
               ? consoleCollapsed
                 ? 'h-9 shrink-0'
-                : 'h-[235px] shrink-0'
+                : 'h-58.75 shrink-0'
               : ''
           }`}
         >
@@ -1504,7 +1504,7 @@ export const CodeIdeEditor: React.FC<CodeIdeEditorProps> = ({
                 onClick={() => setConsoleCollapsed((v) => !v)}
                 aria-label={consoleCollapsed ? 'Expand console' : 'Shrink console'}
                 title={consoleCollapsed ? 'Expand console' : 'Minimize console'}
-                className="px-1.5 py-0.5 rounded text-[11px] font-mono text-slate-400 hover:text-white hover:bg-white/[0.06]"
+                className="px-1.5 py-0.5 rounded text-[11px] font-mono text-slate-400 hover:text-white hover:bg-white/6"
               >
                 {consoleCollapsed ? '▴' : '▾'}
               </button>
@@ -1514,7 +1514,7 @@ export const CodeIdeEditor: React.FC<CodeIdeEditorProps> = ({
           {!consoleCollapsed && (
           <div
             className={`p-3 overflow-y-auto text-xs space-y-2 ${
-              fullHeight ? 'flex-1 min-h-0' : 'min-h-[92px] max-h-48'
+              fullHeight ? 'flex-1 min-h-0' : 'min-h-23 max-h-48'
             }`}
           >
             {panelTab === 'cases' ? (
@@ -1526,7 +1526,7 @@ export const CodeIdeEditor: React.FC<CodeIdeEditorProps> = ({
                         className="flex flex-wrap items-center justify-between gap-2 px-3 py-2 rounded-lg border border-white/8 bg-[#101624] text-slate-200"
                       >
                         <div className="flex items-center gap-2.5 min-w-0">
-                          <span className="w-5 h-5 rounded bg-white/[0.06] border border-white/10 flex items-center justify-center text-[10px] font-mono text-slate-400 shrink-0">
+                          <span className="w-5 h-5 rounded bg-white/6 border border-white/10 flex items-center justify-center text-[10px] font-mono text-slate-400 shrink-0">
                             {idx + 1}
                           </span>
                           <span className="text-xs leading-snug">{tc.label}</span>
@@ -1534,7 +1534,7 @@ export const CodeIdeEditor: React.FC<CodeIdeEditorProps> = ({
                         {(tc.input || tc.expectedOutput) && (
                           <div className="flex flex-wrap items-center gap-1.5 font-mono text-[11px]">
                             {tc.input && (
-                              <span className="px-1.5 py-0.5 rounded bg-white/[0.05] text-slate-300">
+                              <span className="px-1.5 py-0.5 rounded bg-white/5 text-slate-300">
                                 IN <span className="text-cyan-300">{tc.input}</span>
                               </span>
                             )}
@@ -1552,7 +1552,7 @@ export const CodeIdeEditor: React.FC<CodeIdeEditorProps> = ({
                         key={idx}
                         className="flex items-center gap-3 px-3 py-2 rounded-lg border border-white/8 bg-[#101624] text-slate-200"
                       >
-                        <span className="w-5 h-5 rounded bg-white/[0.06] border border-white/10 flex items-center justify-center text-[10px] font-mono text-slate-400 shrink-0">
+                        <span className="w-5 h-5 rounded bg-white/6 border border-white/10 flex items-center justify-center text-[10px] font-mono text-slate-400 shrink-0">
                           {idx + 1}
                         </span>
                         <span className="text-xs leading-snug">{criterion}</span>
@@ -1562,7 +1562,7 @@ export const CodeIdeEditor: React.FC<CodeIdeEditorProps> = ({
                   expectedExamples.map((ex, idx) => (
                     <div
                       key={`ex-${idx}`}
-                      className="flex flex-wrap items-center justify-between gap-2 px-3 py-2 rounded-lg border border-cyan-500/20 bg-cyan-500/[0.04] font-mono text-[11px]"
+                      className="flex flex-wrap items-center justify-between gap-2 px-3 py-2 rounded-lg border border-cyan-500/20 bg-cyan-500/4 font-mono text-[11px]"
                     >
                       <span className="text-slate-300">
                         IN <span className="text-cyan-300">{ex.input}</span>
@@ -1584,7 +1584,7 @@ export const CodeIdeEditor: React.FC<CodeIdeEditorProps> = ({
                     key={`${todo.line}-${idx}`}
                     type="button"
                     onClick={() => jumpToLine(todo.line)}
-                    className="w-full text-left flex items-start gap-2 px-2.5 py-1.5 rounded-lg border border-amber-500/15 bg-amber-500/[0.04] hover:bg-amber-500/[0.09] text-amber-200 font-mono"
+                    className="w-full text-left flex items-start gap-2 px-2.5 py-1.5 rounded-lg border border-amber-500/15 bg-amber-500/4 hover:bg-amber-500/9 text-amber-200 font-mono"
                   >
                     <span className="shrink-0 font-semibold text-amber-400">
                       ☐ Ln {todo.line}
@@ -1604,7 +1604,7 @@ export const CodeIdeEditor: React.FC<CodeIdeEditorProps> = ({
                     key={`${d.line}-${idx}`}
                     type="button"
                     onClick={() => jumpToLine(d.line)}
-                    className={`w-full text-left flex items-start gap-2 px-2.5 py-1.5 rounded-lg hover:bg-white/[0.04] font-mono ${
+                    className={`w-full text-left flex items-start gap-2 px-2.5 py-1.5 rounded-lg hover:bg-white/4 font-mono ${
                       d.severity === 'error' ? 'text-red-300' : 'text-amber-300'
                     }`}
                   >
@@ -1695,7 +1695,7 @@ export const CodeIdeEditor: React.FC<CodeIdeEditorProps> = ({
                                   : `${terminalOutput.status} (${terminalOutput.durationMs}ms)`}
                           </span>
                           {terminalOutput.runtimeName && (
-                            <span className="px-1.5 py-0.5 rounded bg-white/[0.05] text-slate-300 text-[10px]">
+                            <span className="px-1.5 py-0.5 rounded bg-white/5 text-slate-300 text-[10px]">
                               {terminalOutput.runtimeName}
                               {terminalOutput.runtimeVersion
                                 ? ` v${terminalOutput.runtimeVersion}`
@@ -1720,7 +1720,7 @@ export const CodeIdeEditor: React.FC<CodeIdeEditorProps> = ({
                       </div>
 
                       {noticeText && (
-                        <div className="px-2.5 py-2 rounded border border-amber-500/25 bg-amber-500/[0.08] text-amber-200 whitespace-pre-wrap text-[11px]">
+                        <div className="px-2.5 py-2 rounded border border-amber-500/25 bg-amber-500/8 text-amber-200 whitespace-pre-wrap text-[11px]">
                           {noticeText}
                         </div>
                       )}
@@ -1728,7 +1728,7 @@ export const CodeIdeEditor: React.FC<CodeIdeEditorProps> = ({
                       {terminalOutput.compilationError && (
                         <div
                           data-testid="ide-compilation-error"
-                          className="px-2.5 py-2 rounded border border-red-500/30 bg-red-500/[0.08] space-y-1"
+                          className="px-2.5 py-2 rounded border border-red-500/30 bg-red-500/8 space-y-1"
                         >
                           <div className="text-[10px] uppercase tracking-wider text-red-300 font-semibold">
                             Compilation / Syntax Error
@@ -1742,7 +1742,7 @@ export const CodeIdeEditor: React.FC<CodeIdeEditorProps> = ({
                       {terminalOutput.runtimeError && (
                         <div
                           data-testid="ide-runtime-error"
-                          className="px-2.5 py-2 rounded border border-red-500/30 bg-red-500/[0.08] space-y-1"
+                          className="px-2.5 py-2 rounded border border-red-500/30 bg-red-500/8 space-y-1"
                         >
                           <div className="text-[10px] uppercase tracking-wider text-red-300 font-semibold">
                             Runtime Error / Traceback
@@ -1766,8 +1766,8 @@ export const CodeIdeEditor: React.FC<CodeIdeEditorProps> = ({
                                 key={tr.id}
                                 className={`px-2.5 py-1.5 rounded border text-[11px] space-y-0.5 ${
                                   tr.passed
-                                    ? 'border-emerald-500/25 bg-emerald-500/[0.06] text-emerald-200'
-                                    : 'border-red-500/25 bg-red-500/[0.06] text-red-200'
+                                    ? 'border-emerald-500/25 bg-emerald-500/6 text-emerald-200'
+                                    : 'border-red-500/25 bg-red-500/6 text-red-200'
                                 }`}
                               >
                                 <div className="flex items-center justify-between gap-2">

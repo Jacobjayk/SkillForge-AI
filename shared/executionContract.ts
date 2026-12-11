@@ -164,9 +164,11 @@ export function toCodeExecutionResultFromLabResult(params: {
           ? 'unavailable_runtime'
           : result.status === 'security_blocked'
             ? 'unsupported_challenge'
-            : result.status === 'runtime_error'
-              ? 'runtime_error'
-              : 'failed';
+            : result.status === 'compile_error'
+              ? 'compilation_error'
+              : result.status === 'runtime_error'
+                ? 'runtime_error'
+                : 'failed';
 
   const genuinelyExecuted =
     result.status !== 'unavailable_runtime' && result.status !== 'security_blocked';
@@ -208,6 +210,9 @@ export function toCodeExecutionResultFromLabResult(params: {
     ...(params.runtimeVersion ? { runtimeVersion: params.runtimeVersion } : {}),
     stdout: result.stdout ?? '',
     stderr: result.stderr ?? '',
+    ...(resolvedStatus === 'compilation_error' && result.stderr
+      ? { compilationError: result.stderr }
+      : {}),
     ...(resolvedStatus === 'runtime_error' && result.stderr
       ? { runtimeError: result.stderr }
       : {}),

@@ -4729,13 +4729,205 @@ apiRouter.get(
   })
 );
 
+function sanitizeQuickRunFixtures(raw: unknown): Array<{
+  id: string;
+  name: string;
+  input: string;
+  expectedOutput?: string;
+}> {
+  if (!Array.isArray(raw)) return [];
+  const out: Array<{
+    id: string;
+    name: string;
+    input: string;
+    expectedOutput?: string;
+  }> = [];
+  for (let i = 0; i < raw.length && out.length < 12; i++) {
+    const item = raw[i];
+    if (!item || typeof item !== 'object') continue;
+    const obj = item as Record<string, unknown>;
+    const rawInput =
+      typeof obj.expression === 'string' && obj.expression.trim()
+        ? obj.expression.trim()
+        : typeof obj.input === 'string'
+          ? obj.input.trim()
+          : '';
+    if (!rawInput || rawInput.length > 500) continue;
+    const id =
+      typeof obj.id === 'string' && obj.id.trim()
+        ? obj.id.trim().slice(0, 64)
+        : `fx-${i + 1}`;
+    const name =
+      typeof obj.name === 'string' && obj.name.trim()
+        ? obj.name.trim().slice(0, 120)
+        : rawInput.slice(0, 80);
+    const expectedOutput =
+      typeof obj.expectedOutput === 'string' && obj.expectedOutput.trim()
+        ? obj.expectedOutput.trim().slice(0, 1000)
+        : undefined;
+    out.push({ id, name, input: rawInput, ...(expectedOutput ? { expectedOutput } : {}) });
+  }
+  return out;
+}
+
+function buildPythonQuickRunHarness(
+  fixtures: Array<{
+    id: string;
+    name: string;
+    input: string;
+    expectedOutput?: string;
+  }>
+): string {
+  const fixturesJsonLiteral = JSON.stringify(fixtures);
+  return `import ast
+import asyncio
+import inspect
+import json
+import re
+import solution
+
+_SF_FIXTURES = json.loads(${JSON.stringify(fixturesJsonLiteral)})
+
+def _sf_find_fastapi_app(mod):
+    candidate = getattr(mod, "app", None)
+    if candidate is not None and hasattr(candidate, "routes") and callable(candidate):
+        return candidate
+    for attr_name in dir(mod):
+        if attr_name.startswith("_"):
+            continue
+        val = getattr(mod, attr_name, None)
+        if val is not None and hasattr(val, "routes") and callable(val):
+            return val
+    return None
+
+def _sf_normalize(val):
+    if hasattr(val, "model_dump") and callable(val.model_dump):
+        return val.model_dump()
+    if hasattr(val, "dict") and callable(val.dict):
+        return val.dict()
+    return val
+
+def _sf_parse_struct(raw_text):
+    txt = str(raw_text).strip()
+    if not txt:
+        return None
+    try:
+        return json.loads(txt)
+    except Exception:
+        pass
+    try:
+        return ast.literal_eval(txt)
+    except Exception:
+        return txt
+
+def _sf_assert_expected(actual_val, expected_raw):
+    norm_actual = _sf_normalize(actual_val)
+    parsed_exp = _sf_parse_struct(expected_raw)
+    if isinstance(norm_actual, (dict, list, bool, int, float)) and norm_actual == parsed_exp:
+        return
+    try:
+        actual_json = json.dumps(norm_actual) if not isinstance(norm_actual, str) else norm_actual
+    except Exception:
+        actual_json = repr(norm_actual)
+    exp_clean = str(expected_raw).strip().strip("'\\"")
+    act_clean = str(actual_json).strip().strip("'\\"")
+    if act_clean == exp_clean or repr(norm_actual).strip() == str(expected_raw).strip():
+        return
+    raise AssertionError(f"Expected {expected_raw}, got {actual_json}")
+
+def _sf_run_fixture(fx):
+    expr = str(fx.get("input", "")).strip()
+    expected = fx.get("expectedOutput")
+    http_match = re.match(r"^(GET|POST|PUT|DELETE|PATCH)\\s+(/[^\\s]*)(?:\\s+(.+))?$", expr, re.IGNORECASE | re.DOTALL)
+    if http_match:
+        app = _sf_find_fastapi_app(solution)
+        if app is None:
+            raise AssertionError("No FastAPI \`app\` instance found in solution.py.")
+        from fastapi.testclient import TestClient
+        method = http_match.group(1).upper()
+        url_path = http_match.group(2)
+        body_raw = http_match.group(3)
+        req_kwargs = {}
+        if body_raw is not None and body_raw.strip():
+            parsed_body = _sf_parse_struct(body_raw)
+            if isinstance(parsed_body, (dict, list)):
+                req_kwargs["json"] = parsed_body
+            else:
+                req_kwargs["content"] = body_raw.strip()
+        client = TestClient(app)
+        resp = client.request(method, url_path, **req_kwargs)
+        print(f"[HTTP] {method} {url_path} -> {resp.status_code} {resp.text}")
+        if not (200 <= resp.status_code < 300):
+            raise AssertionError(f"Expected HTTP 2xx for {method} {url_path}, got {resp.status_code}: {resp.text}")
+        if expected is not None:
+            try:
+                actual_body = resp.json()
+            except Exception:
+                actual_body = resp.text
+            _sf_assert_expected(actual_body, expected)
+        return
+
+    node = ast.parse(expr, mode="eval")
+    if not isinstance(node.body, ast.Call) or not isinstance(node.body.func, ast.Name):
+        raise ValueError(f"Unsupported public fixture expression: {expr}")
+    fn_name = node.body.func.id
+    fn = getattr(solution, fn_name, None)
+    if fn is None or not callable(fn):
+        raise AssertionError(f"Function '{fn_name}' is not defined or not callable in solution.py.")
+    call_args = [ast.literal_eval(a) for a in node.body.args]
+    call_kwargs = {kw.arg: ast.literal_eval(kw.value) for kw in node.body.keywords if kw.arg is not None}
+    out = fn(*call_args, **call_kwargs)
+    if inspect.isawaitable(out):
+        out = asyncio.run(out)
+    norm_out = _sf_normalize(out)
+    print(f"[CALL] {expr} -> {json.dumps(norm_out) if not isinstance(norm_out, str) else norm_out}")
+    if expected is not None:
+        _sf_assert_expected(norm_out, expected)
+
+def _sf_smoke():
+    assert solution is not None
+    app = _sf_find_fastapi_app(solution)
+    if app is not None:
+        skip_paths = {"/openapi.json", "/docs", "/docs/oauth2-redirect", "/redoc"}
+        routes = [r for r in getattr(app, "routes", []) if getattr(r, "path", "") not in skip_paths]
+        route_labels = []
+        for r in routes:
+            methods = sorted([m for m in (getattr(r, "methods", None) or []) if m != "HEAD"])
+            path = getattr(r, "path", "")
+            route_labels.append(f"{'/'.join(methods) or 'ROUTE'} {path}")
+        print("[FastAPI] Registered routes:", ", ".join(route_labels) if route_labels else "(none)")
+        try:
+            from fastapi.testclient import TestClient
+            client = TestClient(app)
+            probed = 0
+            for r in routes:
+                methods = getattr(r, "methods", None) or set()
+                path = getattr(r, "path", "")
+                if "GET" in methods and path and "{" not in path and probed < 2:
+                    resp = client.get(path)
+                    print(f"[Smoke GET] {path} -> {resp.status_code} {resp.text}")
+                    probed += 1
+        except ImportError:
+            pass
+    else:
+        exported = [name for name in dir(solution) if not name.startswith("_") and callable(getattr(solution, name, None))]
+        print("[Module] Loaded solution.py. Exported callables:", ", ".join(exported) if exported else "(none)")
+
+if _SF_FIXTURES:
+    TESTS = [(fx.get("name") or fx.get("input") or f"Check {i + 1}", (lambda f=fx: _sf_run_fixture(f))) for i, fx in enumerate(_SF_FIXTURES)]
+else:
+    TESTS = [("module loads cleanly", _sf_smoke)]
+`;
+}
+
 apiRouter.post(
   '/labs/quick-run',
   asyncHandler(async (req, res) => {
-    const { language, code, executionId } = (req.body ?? {}) as {
+    const { language, code, executionId, fixtures } = (req.body ?? {}) as {
       language?: LabLanguage;
       code?: string;
       executionId?: string;
+      fixtures?: unknown;
     };
     const allowed: LabLanguage[] = ['python', 'javascript', 'typescript'];
     if (!language || !allowed.includes(language)) {
@@ -4758,9 +4950,11 @@ apiRouter.post(
         ? executionId.trim()
         : `qrun-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
 
+    const sanitizedFixtures = sanitizeQuickRunFixtures(fixtures);
+
     const smokeHarness =
       language === 'python'
-        ? `import solution\n\ndef test_module_loads():\n    assert solution is not None\n`
+        ? buildPythonQuickRunHarness(sanitizedFixtures)
         : language === 'typescript'
           ? `import * as mod from './solution';\nconst tests = [{ name: 'module loads', fn: () => { if (!mod) throw new Error('Module failed to load'); } }];\n`
           : `const mod = require('./solution.js');\nconst tests = [{ name: 'module loads', fn: () => { if (!mod) throw new Error('Module failed to load'); } }];\n`;
@@ -4773,11 +4967,37 @@ apiRouter.post(
       timeoutMs: 4000,
     });
 
+    const cap = detectRuntimeCapabilities()[language];
     const unified = toCodeExecutionResultFromLabResult({
       executionId: reqExecId,
       mode: 'server_authoritative',
       result,
+      runtimeName:
+        language === 'python'
+          ? 'Server Python Sandbox'
+          : language === 'typescript'
+            ? 'Server TypeScript Sandbox'
+            : 'Server Node.js Sandbox',
+      ...(cap?.version ? { runtimeVersion: cap.version } : {}),
     });
+
+    if (sanitizedFixtures.length === 0 && result.status === 'passed') {
+      res.json({
+        ...unified,
+        status: 'executed_no_tests',
+        passed: false,
+        executed: true,
+        testResults: [],
+        passedTests: 0,
+        failedTests: 0,
+        totalTests: 0,
+        limitationNote:
+          unified.limitationNote ||
+          'Executed cleanly in the server sandbox with zero runnable public test fixtures. Review stdout above and click Submit for authoritative grading.',
+        unavailableReason: result.sandboxIsolation?.containerUnavailableReason,
+      });
+      return;
+    }
 
     res.json({
       ...unified,

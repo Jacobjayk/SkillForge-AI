@@ -595,3 +595,129 @@ test('Recursive serialization audit: NO forbidden answer/rubric/test fields or m
     assert.ok(postPatchSession.status === 200 || postPatchSession.status === 201);
   });
 });
+
+test('POST /labs/quick-run executes FastAPI code against public HTTP fixtures without hanging on __main__ uvicorn.run', async () => {
+  await withTestServer(async (baseUrl) => {
+    const runtimesRes = await reqJson<{
+      runtimes: Record<string, boolean>;
+      runtimeCapabilities: Record<string, { supported: boolean; version: string | null }>;
+    }>(baseUrl, '/labs/runtimes');
+    assert.equal(runtimesRes.status, 200);
+    if (!runtimesRes.body.runtimes.python) {
+      return;
+    }
+
+    const validFastApiCode = `from fastapi import FastAPI
+from pydantic import BaseModel
+
+app = FastAPI()
+
+class GreetingResponse(BaseModel):
+    message: str
+
+@app.get("/greet/{name}", response_model=GreetingResponse)
+def greet(name: str):
+    return {"message": f"Hello, {name}!"}
+
+if __name__ == "__main__":
+    import uvicorn
+    uvicorn.run(app, host="127.0.0.1", port=8000)
+`;
+
+    // 1. Zero fixtures -> smoke run reports executed_no_tests (never passed: true) and prints registered routes
+    const smokeRes = await reqJson<{
+      status: string;
+      passed: boolean;
+      executed: boolean;
+      stdout: string;
+    }>(baseUrl, '/labs/quick-run', {
+      method: 'POST',
+      body: JSON.stringify({
+        language: 'python',
+        code: validFastApiCode,
+        executionId: 'qrun-smoke-1',
+      }),
+    });
+    assert.equal(smokeRes.status, 200);
+    assert.equal(smokeRes.body.executed, true);
+    assert.equal(smokeRes.body.passed, false);
+    assert.equal(smokeRes.body.status, 'executed_no_tests');
+    assert.match(smokeRes.body.stdout, /\/greet\/\{name\}/);
+
+    // 2. Public HTTP fixture passes when endpoint interpolates f-string properly
+    const passRes = await reqJson<{
+      status: string;
+      passed: boolean;
+      executed: boolean;
+      passedTests: number;
+      totalTests: number;
+      stdout: string;
+    }>(baseUrl, '/labs/quick-run', {
+      method: 'POST',
+      body: JSON.stringify({
+        language: 'python',
+        code: validFastApiCode,
+        executionId: 'qrun-pass-1',
+        fixtures: [
+          {
+            id: 'fx-1',
+            name: 'Greets Alice',
+            input: 'GET /greet/Alice',
+            expectedOutput: '{"message": "Hello, Alice!"}',
+          },
+        ],
+      }),
+    });
+    assert.equal(passRes.status, 200);
+    assert.equal(passRes.body.status, 'passed');
+    assert.equal(passRes.body.passed, true);
+    assert.equal(passRes.body.executed, true);
+    assert.equal(passRes.body.passedTests, 1);
+    assert.equal(passRes.body.totalTests, 1);
+
+    // 3. Buggy non-f-string implementation fails the HTTP fixture cleanly
+    const buggyCode = validFastApiCode.replace('f"Hello, {name}!"', '"Hello, {name}!"');
+    const failRes = await reqJson<{
+      status: string;
+      passed: boolean;
+      failedTests: number;
+    }>(baseUrl, '/labs/quick-run', {
+      method: 'POST',
+      body: JSON.stringify({
+        language: 'python',
+        code: buggyCode,
+        executionId: 'qrun-fail-1',
+        fixtures: [
+          {
+            id: 'fx-1',
+            name: 'Greets Alice',
+            input: 'GET /greet/Alice',
+            expectedOutput: '{"message": "Hello, Alice!"}',
+          },
+        ],
+      }),
+    });
+    assert.equal(failRes.status, 200);
+    assert.equal(failRes.body.status, 'failed');
+    assert.equal(failRes.body.passed, false);
+    assert.equal(failRes.body.failedTests, 1);
+
+    // 4. Syntax error maps to compilation_error with compilationError populated
+    const syntaxRes = await reqJson<{
+      status: string;
+      passed: boolean;
+      compilationError?: string;
+    }>(baseUrl, '/labs/quick-run', {
+      method: 'POST',
+      body: JSON.stringify({
+        language: 'python',
+        code: 'def broken(:\n    pass\n',
+        executionId: 'qrun-syntax-1',
+      }),
+    });
+    assert.equal(syntaxRes.status, 200);
+    assert.equal(syntaxRes.body.status, 'compilation_error');
+    assert.equal(syntaxRes.body.passed, false);
+    assert.ok(syntaxRes.body.compilationError && syntaxRes.body.compilationError.includes('SyntaxError'));
+  });
+});

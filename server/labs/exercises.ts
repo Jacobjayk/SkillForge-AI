@@ -30,6 +30,48 @@ function probeCommand(
   }
 }
 
+export interface PythonInterpreterSpec {
+  ok: boolean;
+  cmd: string;
+  prefixArgs: string[];
+  version: string | null;
+}
+
+const PYTHON3_VERSION_RE = /\bPython\s+3\.\d+/i;
+
+/**
+ * Resolves a working Python 3 interpreter across Linux/macOS (`python3`, `python`)
+ * and Windows (`python`, `py -3`), rejecting Microsoft Store stubs or Python 2.
+ */
+export function resolvePythonInterpreter(
+  probeFn: CommandProbeFn = probeCommand
+): PythonInterpreterSpec {
+  const candidates: Array<{ cmd: string; prefixArgs: string[] }> = [
+    { cmd: 'python3', prefixArgs: [] },
+    { cmd: 'python', prefixArgs: [] },
+    { cmd: 'py', prefixArgs: ['-3'] },
+  ];
+
+  for (const candidate of candidates) {
+    const res = probeFn(candidate.cmd, [...candidate.prefixArgs, '--version']);
+    if (res.ok && res.output && PYTHON3_VERSION_RE.test(res.output)) {
+      return {
+        ok: true,
+        cmd: candidate.cmd,
+        prefixArgs: candidate.prefixArgs,
+        version: res.output,
+      };
+    }
+  }
+
+  return {
+    ok: false,
+    cmd: 'python3',
+    prefixArgs: [],
+    version: null,
+  };
+}
+
 export function detectRuntimeCapabilities(
   probeFn: CommandProbeFn = probeCommand
 ): Record<LabLanguage, LabRuntimeCapability> {
@@ -51,7 +93,7 @@ export function detectRuntimeCapabilities(
       ])
     : { ok: false, output: null };
 
-  const pyProbe = probeFn('python3', ['--version']);
+  const pySpec = resolvePythonInterpreter(probeFn);
   const goProbe = probeFn('go', ['version']);
   const dotnetProbe = probeFn('dotnet', ['--version']);
 
@@ -90,15 +132,18 @@ export function detectRuntimeCapabilities(
     },
     python: {
       language: 'python',
-      supported: pyProbe.ok,
-      command: 'python3',
-      version: pyProbe.output,
-      isolationLevel: pyProbe.ok ? 'dev_subprocess' : 'unavailable',
-      ...(pyProbe.ok
+      supported: pySpec.ok,
+      command:
+        pySpec.prefixArgs.length > 0
+          ? `${pySpec.cmd} ${pySpec.prefixArgs.join(' ')}`
+          : pySpec.cmd,
+      version: pySpec.version,
+      isolationLevel: pySpec.ok ? 'dev_subprocess' : 'unavailable',
+      ...(pySpec.ok
         ? {}
         : {
-            missingDependency: 'Python 3 interpreter (`python3`)',
-            installHint: 'Install Python 3.10+ (`python3`) on PATH.',
+            missingDependency: 'Python 3 interpreter (`python3` / `py -3`)',
+            installHint: 'Install Python 3.10+ (`python3` or `py -3`) on PATH.',
           }),
     },
     go: {

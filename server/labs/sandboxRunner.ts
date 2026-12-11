@@ -12,6 +12,7 @@ import type {
 import {
   detectAvailableRuntimes,
   findExerciseById,
+  resolvePythonInterpreter,
 } from './exercises';
 
 export interface ContainerCapabilities {
@@ -653,8 +654,9 @@ if any(not r["passed"] for r in results):
     sys.exit(1)
 `;
       fs.writeFileSync(path.join(tmpDir, '__harness__.py'), driverCode, 'utf-8');
-      cmd = 'python3';
-      args = ['-I', '-B', '__harness__.py'];
+      const py = resolvePythonInterpreter();
+      cmd = py.cmd;
+      args = [...py.prefixArgs, '-I', '-B', '__harness__.py'];
     }
 
     const proc = await spawnIsolatedProcess({
@@ -673,7 +675,9 @@ if any(not r["passed"] for r in results):
       status = 'timeout';
     } else if (totalTests === 0 && proc.exitCode !== 0) {
       status =
-        proc.stderr.includes('SyntaxError') || proc.stderr.includes('TS')
+        proc.stderr.includes('SyntaxError') ||
+        proc.stderr.includes('IndentationError') ||
+        proc.stderr.includes('TS')
           ? 'compile_error'
           : 'runtime_error';
     } else if (passedTests < totalTests || proc.exitCode !== 0) {
@@ -934,8 +938,9 @@ if len(results) == 0 or any(not r["passed"] for r in results):
     sys.exit(1)
 `;
       fs.writeFileSync(path.join(tmpDir, '__harness__.py'), driverCode, 'utf-8');
-      cmd = 'python3';
-      args = ['-I', '-B', '__harness__.py'];
+      const py = resolvePythonInterpreter();
+      cmd = py.cmd;
+      args = [...py.prefixArgs, '-I', '-B', '__harness__.py'];
     }
 
     const proc = await spawnIsolatedProcess({
@@ -954,7 +959,9 @@ if len(results) == 0 or any(not r["passed"] for r in results):
       status = 'timeout';
     } else if (totalTests === 0 && proc.exitCode !== 0) {
       status =
-        proc.stderr.includes('SyntaxError') || proc.stderr.includes('TS')
+        proc.stderr.includes('SyntaxError') ||
+        proc.stderr.includes('IndentationError') ||
+        proc.stderr.includes('TS')
           ? 'compile_error'
           : 'runtime_error';
     } else if (totalTests === 0 || passedTests < totalTests || proc.exitCode !== 0) {

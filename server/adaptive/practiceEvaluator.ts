@@ -314,12 +314,41 @@ export function evaluateNumericalSubmission(params: {
   };
 }
 
+function sanitizeSandboxTextForLearner(
+  rawText: string,
+  harnessCode?: string,
+  learnerCode?: string
+): string {
+  if (!rawText) return '';
+  let out = rawText.replace(
+    /File\s+"[^"]*__harness__[^"]*"[^\n]*(?:\n[ \t]+[^\n]+)*/g,
+    'Private test harness frame (source redacted)'
+  );
+  const trimmedHarness = harnessCode?.trim();
+  if (!trimmedHarness) return out;
+  if (out.includes(trimmedHarness)) {
+    out = out.split(trimmedHarness).join('[private test harness redacted]');
+  }
+  const learner = learnerCode ?? '';
+  const harnessLines = trimmedHarness
+    .split(/\r?\n/)
+    .map((l) => l.trim())
+    .filter((l) => l.length >= 6);
+  for (const line of harnessLines) {
+    if (!learner.includes(line) && out.includes(line)) {
+      out = out.split(line).join('[private test harness redacted]');
+    }
+  }
+  return out;
+}
+
 function buildSandboxEvaluationResult(params: {
   exercise: PracticeExerciseFull;
   execResult: LabExecutionResult;
+  learnerCode?: string;
   nowIso: string;
 }): PracticeEvaluationResult {
-  const { exercise, execResult, nowIso } = params;
+  const { exercise, execResult, learnerCode, nowIso } = params;
   const total = execResult.totalTests;
   const passedCount = execResult.passedTests;
   const scorePercent =
@@ -332,6 +361,12 @@ function buildSandboxEvaluationResult(params: {
         ? 'partially_correct'
         : 'incorrect';
 
+  const safeStderr = sanitizeSandboxTextForLearner(
+    execResult.stderr,
+    exercise.sandboxTestCode,
+    learnerCode
+  );
+
   const criterionResults: PracticeCriterionEvaluation[] =
     execResult.testResults.length > 0
       ? execResult.testResults.map((t, idx) => ({
@@ -341,7 +376,11 @@ function buildSandboxEvaluationResult(params: {
           scorePercent: t.passed ? 100 : 0,
           feedback: t.passed
             ? `Passed in ${t.durationMs}ms.`
-            : t.message || 'Assertion failed.',
+            : sanitizeSandboxTextForLearner(
+                t.message || 'Assertion failed.',
+                exercise.sandboxTestCode,
+                learnerCode
+              ),
         }))
       : exercise.rubricCriteria.map((c) => ({
           criterionId: c.id,
@@ -349,18 +388,25 @@ function buildSandboxEvaluationResult(params: {
           met: 'missed',
           scorePercent: 0,
           feedback:
-            execResult.stderr ||
+            safeStderr ||
             execResult.blockedReason ||
             `Sandbox execution finished with status ${execResult.status}.`,
         }));
 
   const reasoningGaps = execResult.testResults
     .filter((t) => !t.passed)
-    .map((t) => `Test "${t.name}" failed: ${t.message || 'assertion error'}`);
+    .map(
+      (t) =>
+        `Test "${t.name}" failed: ${sanitizeSandboxTextForLearner(
+          t.message || 'assertion error',
+          exercise.sandboxTestCode,
+          learnerCode
+        )}`
+    );
 
   if (reasoningGaps.length === 0 && !execResult.passed) {
     reasoningGaps.push(
-      execResult.stderr.trim() ||
+      safeStderr.trim() ||
         execResult.blockedReason ||
         `Execution failed (${execResult.status}).`
     );
@@ -395,7 +441,7 @@ function buildSandboxEvaluationResult(params: {
       passedTests: passedCount,
       totalTests: total,
       stdout: execResult.stdout,
-      stderr: execResult.stderr,
+      stderr: safeStderr,
       durationMs: execResult.durationMs,
       isolationMode: execResult.sandboxIsolation.mode,
       note:
@@ -477,6 +523,7 @@ export async function evaluatePracticeSubmission(params: {
         return buildSandboxEvaluationResult({
           exercise,
           execResult,
+          learnerCode,
           nowIso,
         });
       }

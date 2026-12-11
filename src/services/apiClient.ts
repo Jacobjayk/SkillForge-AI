@@ -1,4 +1,7 @@
-import type { CodeExecutionResult } from '../../shared/executionContract';
+import type {
+  CodeExecutionResult,
+  ExecutionTestFixture,
+} from '../../shared/executionContract';
 import type {
   AdaptiveAssessmentActionResponse,
   AdaptiveAssessmentSessionPublic,
@@ -1007,6 +1010,7 @@ export const apiClient = {
     language: LabLanguage;
     code: string;
     executionId?: string;
+    fixtures?: ExecutionTestFixture[];
   }): Promise<CodeExecutionResult & { unavailableReason?: string }> {
     return request('/api/labs/quick-run', {
       method: 'POST',

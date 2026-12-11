@@ -1,8 +1,11 @@
 import { useEffect, useRef, useState } from 'react';
 import {
   AlertTriangle,
+  ArrowLeft,
+  ArrowRight,
   CheckCircle2,
   Code2,
+  FileCheck2,
   HelpCircle,
   History,
   Lightbulb,
@@ -78,6 +81,12 @@ interface LessonChallengeSectionProps {
   onReloadSession: () => void;
   onDismissError: () => void;
   onOpenMistakeTutor: () => void;
+  lessonCompleted?: boolean;
+  prevLesson?: { title: string } | null;
+  nextLesson?: { title: string } | null;
+  onNavigatePreviousLesson?: () => void;
+  onNavigateNextLesson?: () => void;
+  onOpenModuleQuiz?: () => void;
   /** Full-bleed Dometrain Studio mode: pure full-height IDE + bottom Test Cases/Results/Console */
   studioMode?: boolean;
 }
@@ -136,6 +145,12 @@ export function LessonChallengeSection({
   onReloadSession,
   onDismissError,
   onOpenMistakeTutor,
+  lessonCompleted = false,
+  prevLesson = null,
+  nextLesson = null,
+  onNavigatePreviousLesson,
+  onNavigateNextLesson,
+  onOpenModuleQuiz,
   studioMode = false,
 }: LessonChallengeSectionProps) {
   const [selectedOptionIds, setSelectedOptionIds] = useState<string[]>([]);
@@ -456,6 +471,68 @@ export function LessonChallengeSection({
     return hasPartial ? 'in_progress' : 'attempted';
   })();
 
+  const showLessonNavigation =
+    (challengeStatus === 'passed' || Boolean(lessonCompleted)) &&
+    Boolean(onNavigatePreviousLesson || onNavigateNextLesson || onOpenModuleQuiz);
+
+  const renderLessonNavigationBar = (compact = false) => {
+    if (!showLessonNavigation) return null;
+    return (
+      <div
+        data-testid="challenge-lesson-navigation"
+        className={
+          compact
+            ? 'px-3.5 py-2.5 border-t border-emerald-500/25 bg-emerald-500/8 flex flex-wrap items-center justify-between gap-2.5 shrink-0'
+            : 'p-3.5 rounded-xl border border-emerald-500/25 bg-emerald-500/8 flex flex-wrap items-center justify-between gap-3'
+        }
+      >
+        <div className="flex items-center gap-2 text-xs text-emerald-200 font-medium min-w-0">
+          <CheckCircle2 className="w-4 h-4 text-emerald-400 shrink-0" />
+          <span className="truncate">
+            {lessonCompleted
+              ? 'Lesson completed — continue navigating:'
+              : 'Challenge passed — move to another lesson:'}
+          </span>
+        </div>
+        <div className="flex flex-wrap items-center gap-2 shrink-0">
+          <button
+            type="button"
+            data-testid="challenge-prev-lesson-btn"
+            disabled={!prevLesson || !onNavigatePreviousLesson}
+            onClick={() => onNavigatePreviousLesson?.()}
+            title={prevLesson ? `Previous: ${prevLesson.title}` : 'At first lesson'}
+            className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg border border-white/15 bg-white/5 hover:bg-white/10 disabled:opacity-35 text-xs font-medium text-slate-100 transition-colors"
+          >
+            <ArrowLeft className="w-3.5 h-3.5" />
+            <span>Previous Lesson</span>
+          </button>
+          {nextLesson && onNavigateNextLesson ? (
+            <button
+              type="button"
+              data-testid="challenge-next-lesson-btn"
+              onClick={() => onNavigateNextLesson()}
+              title={`Next: ${nextLesson.title}`}
+              className="inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-500 text-xs font-semibold text-white transition-colors"
+            >
+              <span>Next Lesson</span>
+              <ArrowRight className="w-3.5 h-3.5" />
+            </button>
+          ) : onOpenModuleQuiz ? (
+            <button
+              type="button"
+              data-testid="challenge-module-quiz-btn"
+              onClick={() => onOpenModuleQuiz()}
+              className="inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-500 text-xs font-semibold text-white transition-colors"
+            >
+              <FileCheck2 className="w-3.5 h-3.5" />
+              <span>Take Module Quiz</span>
+            </button>
+          ) : null}
+        </div>
+      </div>
+    );
+  };
+
   const renderEvaluationFeedback = () =>
     viewedAttempt && exercise ? (
       <div
@@ -774,6 +851,7 @@ export function LessonChallengeSection({
             }
           />
         </div>
+        {renderLessonNavigationBar(true)}
       </section>
     );
   }
@@ -1455,6 +1533,8 @@ export function LessonChallengeSection({
               )}
             </div>
           )}
+
+          {renderLessonNavigationBar(false)}
 
           {/* Previous Attempt History */}
           {historyOpen && session.attempts.length > 0 && (

@@ -2,7 +2,11 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import type { CodeExecutionRequest } from '../../../shared/executionContract';
 import type { PracticeExercisePublic } from '../../../shared/types';
-import { partitionPublicFixtures } from '../challengeExecutionClient';
+import {
+  collectServerHttpFixtures,
+  executeChallengeInBestRuntime,
+  partitionPublicFixtures,
+} from '../challengeExecutionClient';
 import {
   buildJsSandboxSrcdoc,
   buildPythonSandboxSrcdoc,
@@ -476,4 +480,89 @@ test('BrowserCodeExecutionManager enforces timeouts, cancellation, worker crash 
   assert.equal(c2.stale, undefined);
 
   manager.dispose();
+});
+
+test('collectServerHttpFixtures extracts public HTTP route checks and forwards them to server quick-run', async () => {
+  const exercise = {
+    id: 'ex-fastapi-greet',
+    competencyId: 'comp-1',
+    title: 'Greeting Endpoint',
+    format: 'code_implementation',
+    difficulty: 'foundation',
+    prompt: 'Create GET /greet/{name}',
+    instructions: ['Return GreetingResponse JSON'],
+    codeLanguage: 'python',
+    targetSignature: '@app.get("/greet/{name}")\ndef greet(name: str)',
+    publicExamples: [
+      { input: 'GET /greet/Alice', output: '{"message": "Hello, Alice!"}', description: 'Greets Alice' },
+      { input: 'Run uvicorn locally', output: 'Starts server' },
+    ],
+    visibleChecks: [
+      { id: 'chk-1', label: 'Greets Bob', input: 'GET /greet/Bob', expectedOutput: '{"message": "Hello, Bob!"}' },
+      { id: 'chk-2', label: 'Duplicate Alice', input: 'GET /greet/Alice', expectedOutput: '{"message": "Hello, Alice!"}' },
+    ],
+    hintsRevealedCount: 0,
+    totalHintsAvailable: 0,
+    revealedHints: [],
+    workedSolutionRevealed: false,
+    expectedExamples: [],
+  } as unknown as PracticeExercisePublic;
+
+  const httpFixtures = collectServerHttpFixtures(exercise);
+  assert.equal(httpFixtures.length, 2);
+  assert.equal(httpFixtures[0]?.input, 'GET /greet/Alice');
+  assert.equal(httpFixtures[1]?.input, 'GET /greet/Bob');
+
+  const prevFetch = globalThis.fetch;
+  const captured: { body: { language?: string; fixtures?: unknown[] } | null } = {
+    body: null,
+  };
+  globalThis.fetch = (async (_url, init) => {
+    captured.body = JSON.parse(String(init?.body ?? '{}')) as {
+      language?: string;
+      fixtures?: unknown[];
+    };
+    return new Response(
+      JSON.stringify({
+        executionId: 'exec-fastapi-1',
+        status: 'passed',
+        passed: true,
+        executed: true,
+        mode: 'server_authoritative',
+        runtimeId: 'server_sandbox',
+        runtimeName: 'Server Python Sandbox',
+        stdout: '[HTTP] GET /greet/Alice -> 200 {"message":"Hello, Alice!"}',
+        stderr: '',
+        testResults: [
+          { id: 'srv-tc-1', name: 'Greets Alice', passed: true, status: 'passed', durationMs: 12 },
+          { id: 'srv-tc-2', name: 'Greets Bob', passed: true, status: 'passed', durationMs: 8 },
+        ],
+        passedTests: 2,
+        failedTests: 0,
+        totalTests: 2,
+        durationMs: 25,
+      }),
+      { status: 200, headers: { 'Content-Type': 'application/json' } }
+    );
+  }) as typeof fetch;
+
+  try {
+    const res = await executeChallengeInBestRuntime({
+      exercise,
+      sourceCode: 'from fastapi import FastAPI\napp = FastAPI()\n@app.get("/greet/{name}")\ndef greet(name: str):\n    return {"message": f"Hello, {name}!"}',
+      language: 'python',
+      scopeKey: 'lesson-1:ex-fastapi-greet',
+      executionId: 'exec-fastapi-1',
+      serverRuntimes: { python: true },
+    });
+    assert.equal(res.status, 'passed');
+    assert.equal(res.passed, true);
+    assert.equal(res.passedTests, 2);
+    assert.ok(captured.body);
+    assert.equal(captured.body.language, 'python');
+    assert.ok(Array.isArray(captured.body.fixtures));
+    assert.equal(captured.body.fixtures.length, 2);
+  } finally {
+    globalThis.fetch = prevFetch;
+  }
 });

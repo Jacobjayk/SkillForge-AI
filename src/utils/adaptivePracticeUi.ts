@@ -6,6 +6,10 @@ import type {
   PracticeSessionPublic,
   PracticeVerificationMethod,
 } from '../../shared/types';
+import {
+  extractStarterCodeAndCleanPrompt,
+  splitStructuredCriteria,
+} from '../../shared/challengeUtils';
 
 export function formatPracticeModeLabel(mode: PracticeMode): string {
   switch (mode) {
@@ -214,3 +218,140 @@ export function formatPracticeSessionMetadata(
 
   return parts;
 }
+
+export interface ChallengeDraftValues {
+  code?: string;
+  text?: string;
+  numeric?: string;
+  options?: string[];
+}
+
+export interface ResolvedChallengeEditorState {
+  isLockedSubmitted: boolean;
+  isReadOnly: boolean;
+  initialCode: string;
+  initialText: string;
+  initialNumeric: string;
+  initialOptions: string[];
+  attemptNumber: number;
+  latestOutcome: PracticeOutcome | null;
+  primaryActionLabel: 'Submit' | 'Edit & Retry';
+}
+
+/**
+ * Resolves the authoritative editor lock, initial draft content, and action label
+ * for a lesson challenge across initial entry, submission lock, Edit & Retry,
+ * browser refresh, and navigating away/returning.
+ */
+export function resolveChallengeEditorState(params: {
+  session: PracticeSessionPublic | null;
+  savedDraft: ChallengeDraftValues | null;
+  busy: boolean;
+}): ResolvedChallengeEditorState {
+  const { session, savedDraft, busy } = params;
+  const exercise = session?.currentExercise ?? null;
+
+  if (!session || !exercise) {
+    return {
+      isLockedSubmitted: false,
+      isReadOnly: busy,
+      initialCode: '',
+      initialText: '',
+      initialNumeric: '',
+      initialOptions: [],
+      attemptNumber: 0,
+      latestOutcome: null,
+      primaryActionLabel: 'Submit',
+    };
+  }
+
+  const baseExerciseId = exercise.id.replace(/-retry-\d+$/, '');
+  const matchingAttempts = session.attempts.filter(
+    (a) =>
+      a.exerciseId === exercise.id ||
+      a.exerciseId.replace(/-retry-\d+$/, '') === baseExerciseId
+  );
+  const exactAttempt = [...session.attempts]
+    .reverse()
+    .find((a) => a.exerciseId === exercise.id);
+  const latestSameChallengeAttempt =
+    exactAttempt ??
+    matchingAttempts[matchingAttempts.length - 1] ??
+    null;
+
+  const isLockedSubmitted = Boolean(session.currentExerciseSubmitted);
+  const isReadOnly = isLockedSubmitted || busy;
+  const isRetryAttempt = /-retry-\d+$/.test(exercise.id);
+
+  const starter = exercise.starterCode ?? '';
+
+  if (isLockedSubmitted) {
+    return {
+      isLockedSubmitted: true,
+      isReadOnly,
+      initialCode:
+        latestSameChallengeAttempt?.submission.codeResponse ??
+        (savedDraft?.code && savedDraft.code.trim().length > 0
+          ? savedDraft.code
+          : starter),
+      initialText:
+        latestSameChallengeAttempt?.submission.textResponse ??
+        savedDraft?.text ??
+        '',
+      initialNumeric:
+        latestSameChallengeAttempt?.submission.numericResponse ??
+        savedDraft?.numeric ??
+        '',
+      initialOptions:
+        latestSameChallengeAttempt?.submission.selectedOptionIds ??
+        savedDraft?.options ??
+        [],
+      attemptNumber: Math.max(1, matchingAttempts.length || session.attempts.length),
+      latestOutcome: latestSameChallengeAttempt?.evaluation.outcome ?? null,
+      primaryActionLabel: 'Edit & Retry',
+    };
+  }
+
+  const restoredCode =
+    savedDraft?.code && savedDraft.code.trim().length > 0
+      ? savedDraft.code
+      : isRetryAttempt && latestSameChallengeAttempt?.submission.codeResponse
+        ? latestSameChallengeAttempt.submission.codeResponse
+        : starter;
+
+  const restoredText =
+    savedDraft?.text && savedDraft.text.trim().length > 0
+      ? savedDraft.text
+      : isRetryAttempt && latestSameChallengeAttempt?.submission.textResponse
+        ? latestSameChallengeAttempt.submission.textResponse
+        : '';
+
+  const restoredNumeric =
+    savedDraft?.numeric && savedDraft.numeric.trim().length > 0
+      ? savedDraft.numeric
+      : isRetryAttempt && latestSameChallengeAttempt?.submission.numericResponse
+        ? latestSameChallengeAttempt.submission.numericResponse
+        : '';
+
+  const restoredOptions =
+    savedDraft?.options && savedDraft.options.length > 0
+      ? savedDraft.options
+      : isRetryAttempt &&
+          latestSameChallengeAttempt?.submission.selectedOptionIds
+        ? latestSameChallengeAttempt.submission.selectedOptionIds
+        : [];
+
+  return {
+    isLockedSubmitted: false,
+    isReadOnly,
+    initialCode: restoredCode,
+    initialText: restoredText,
+    initialNumeric: restoredNumeric,
+    initialOptions: restoredOptions,
+    attemptNumber: matchingAttempts.length,
+    latestOutcome: latestSameChallengeAttempt?.evaluation.outcome ?? null,
+    primaryActionLabel: 'Submit',
+  };
+}
+
+export { extractStarterCodeAndCleanPrompt, splitStructuredCriteria };

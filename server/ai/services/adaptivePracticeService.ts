@@ -17,6 +17,11 @@ import {
   isPracticeExerciseNovelForTransfer,
 } from '../../adaptive/practiceSelector';
 import {
+  extractAndNormalizeChallengeTask,
+  repairStarterCode,
+  validateStarterCodeSyntax,
+} from '../../adaptive/challengeContract';
+import {
   GeminiServiceError,
   getGeminiClient,
   safeJsonParse,
@@ -61,6 +66,17 @@ const GeneratedExerciseSchema = z.object({
   starterCode: z.string().max(4000).optional(),
   codeLanguage: z
     .enum(['javascript', 'typescript', 'python', 'go', 'csharp'])
+    .optional(),
+  targetSignature: z.string().trim().max(300).optional(),
+  expectedExamples: z
+    .array(
+      z.object({
+        input: z.string().trim().min(1).max(300),
+        output: z.string().trim().min(1).max(400),
+        description: z.string().trim().max(240).optional(),
+      })
+    )
+    .max(4)
     .optional(),
   sandboxTestCode: z.string().max(4000).optional(),
   expectedAnswer: z.string().trim().min(3).max(2000),
@@ -432,6 +448,19 @@ const EXERCISE_RESPONSE_SCHEMA = {
       type: Type.STRING,
       enum: ['javascript', 'typescript', 'python', 'go', 'csharp'],
     },
+    targetSignature: { type: Type.STRING },
+    expectedExamples: {
+      type: Type.ARRAY,
+      items: {
+        type: Type.OBJECT,
+        properties: {
+          input: { type: Type.STRING },
+          output: { type: Type.STRING },
+          description: { type: Type.STRING },
+        },
+        required: ['input', 'output'],
+      },
+    },
     sandboxTestCode: { type: Type.STRING },
     expectedAnswer: { type: Type.STRING },
     rubricCriteria: {
@@ -613,11 +642,34 @@ export async function generateAdaptivePracticeExercise(params: {
           : inferPreferredCodeLanguage(params.context.baseContext.subject)
         : undefined;
 
+    const normalized = extractAndNormalizeChallengeTask({
+      prompt: parsed.prompt,
+      starterCode: parsed.starterCode,
+      acceptanceCriteria: parsed.instructions,
+      targetSignature: parsed.targetSignature,
+      expectedExamples: parsed.expectedExamples,
+      language: codeLanguage,
+      executionMode:
+        codeLanguage && ['javascript', 'typescript', 'python'].includes(codeLanguage)
+          ? 'sandbox'
+          : 'rubric_fallback',
+    });
+
+    if (codeLanguage && normalized.starterCode) {
+      const repaired = repairStarterCode(normalized.starterCode, codeLanguage);
+      const syntaxCheck = validateStarterCodeSyntax(repaired, codeLanguage);
+      if (!syntaxCheck.valid) {
+        lastValidationError = `Generated ${codeLanguage} starterCode failed syntax check: ${syntaxCheck.errors.join('; ')}`;
+        continue;
+      }
+      normalized.starterCode = repaired;
+    }
+
     const fingerprint = computeExerciseFingerprint({
       format: params.decision.format,
       mode: params.decision.mode,
       title: parsed.title,
-      prompt: parsed.prompt,
+      prompt: normalized.prompt,
     });
 
     return {
@@ -626,9 +678,9 @@ export async function generateAdaptivePracticeExercise(params: {
       difficulty: params.decision.difficulty,
       format: params.decision.format,
       title: parsed.title,
-      prompt: parsed.prompt,
+      prompt: normalized.prompt,
       ...(parsed.scenarioContext ? { scenarioContext: parsed.scenarioContext } : {}),
-      instructions: parsed.instructions,
+      instructions: normalized.instructions,
       estimatedMinutes: parsed.estimatedMinutes,
       targetCompetencyId: params.decision.targetCompetencyId,
       targetCompetencyCode: params.decision.targetCompetencyCode,
@@ -663,7 +715,22 @@ export async function generateAdaptivePracticeExercise(params: {
       ...(codeLanguage
         ? {
             codeLanguage,
-            starterCode: parsed.starterCode ?? '',
+            starterCode: normalized.starterCode ?? '',
+            ...(normalized.targetSignature
+              ? { targetSignature: normalized.targetSignature }
+              : {}),
+            ...(normalized.expectedExamples
+              ? { expectedExamples: normalized.expectedExamples }
+              : {}),
+            ...(normalized.testCases.length > 0
+              ? { testCases: normalized.testCases }
+              : {}),
+            ...(normalized.todoLocations.length > 0
+              ? { todoLocations: normalized.todoLocations }
+              : {}),
+            ...(normalized.runtimeRequirements
+              ? { runtimeRequirements: normalized.runtimeRequirements }
+              : {}),
             ...(parsed.sandboxTestCode
               ? { sandboxTestCode: parsed.sandboxTestCode }
               : {}),

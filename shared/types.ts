@@ -160,6 +160,25 @@ export interface CodeExample {
   engineeringContext: string;
 }
 
+export interface ChallengeExpectedExample {
+  input: string;
+  output: string;
+  description?: string;
+}
+
+export interface ChallengeTestCasePublic {
+  id: string;
+  label: string;
+  input?: string;
+  expectedOutput?: string;
+}
+
+export interface ChallengeRuntimeRequirements {
+  language: LabLanguage;
+  packages?: string[];
+  executionMode: 'sandbox' | 'rubric_fallback';
+}
+
 export interface Exercise {
   id: string;
   lessonId: string;
@@ -171,7 +190,12 @@ export interface Exercise {
   acceptanceCriteria: string[];
   hints: string[];
   verificationMode: 'deterministic_js' | 'ai_rubric' | 'sandbox_execution';
-  /** Structured interactive challenge metadata (optional for legacy lessons) */
+  /** Structured interactive challenge contract (optional for legacy lessons) */
+  targetSignature?: string;
+  expectedExamples?: ChallengeExpectedExample[];
+  testCases?: ChallengeTestCasePublic[];
+  todoLocations?: string[];
+  runtimeRequirements?: ChallengeRuntimeRequirements;
   responseFormat?: PracticeExerciseFormat;
   evaluationStrategy?:
     | 'deterministic_objective'
@@ -1639,6 +1663,11 @@ export interface PracticeExerciseFull {
   numericUnit?: string;
   starterCode?: string;
   codeLanguage?: LabLanguage;
+  targetSignature?: string;
+  expectedExamples?: ChallengeExpectedExample[];
+  testCases?: ChallengeTestCasePublic[];
+  todoLocations?: string[];
+  runtimeRequirements?: ChallengeRuntimeRequirements;
   hints: PracticeExerciseHint[];
   // Server-only evaluation secrets — NEVER expose to client before submission or worked solution
   correctOptionIds?: string[];
@@ -1675,6 +1704,11 @@ export interface PracticeExercisePublic {
   numericUnit?: string;
   starterCode?: string;
   codeLanguage?: LabLanguage;
+  targetSignature?: string;
+  expectedExamples?: ChallengeExpectedExample[];
+  testCases?: ChallengeTestCasePublic[];
+  todoLocations?: string[];
+  runtimeRequirements?: ChallengeRuntimeRequirements;
   totalHintsAvailable: number;
   revealedHints: PracticeExerciseHint[];
   workedSolutionRevealed: boolean;
@@ -2117,6 +2151,11 @@ export interface AssessmentItemPublic {
   numericUnit?: string;
   starterCode?: string;
   codeLanguage?: LabLanguage;
+  targetSignature?: string;
+  expectedExamples?: ChallengeExpectedExample[];
+  testCases?: ChallengeTestCasePublic[];
+  todoLocations?: string[];
+  runtimeRequirements?: ChallengeRuntimeRequirements;
   totalHintsAvailable: number;
   revealedHints: PracticeExerciseHint[];
   generatedAt: string;

@@ -1,5 +1,9 @@
 import React, { useMemo, useRef, useState } from 'react';
-import type { LabLanguage } from '../../../shared/types';
+import type {
+  ChallengeExpectedExample,
+  ChallengeTestCasePublic,
+  LabLanguage,
+} from '../../../shared/types';
 
 export interface CodeTerminalOutput {
   status: string;
@@ -10,6 +14,14 @@ export interface CodeTerminalOutput {
   unavailableReason?: string;
 }
 
+export interface CodeSubmissionBanner {
+  attemptNumber: number;
+  outcomeLabel: string;
+  outcomeTone: 'success' | 'warning' | 'info' | 'error';
+  onEditAndRetry: () => void;
+  retrying?: boolean;
+}
+
 interface CodeIdeEditorProps {
   id?: string;
   fileName: string;
@@ -18,6 +30,7 @@ interface CodeIdeEditorProps {
   onChange: (next: string) => void;
   onRunShortcut?: () => void;
   readOnly?: boolean;
+  submissionBanner?: CodeSubmissionBanner | null;
   /** Optional workbench terminal integration (Dometrain / VS Code style bottom panel) */
   terminalOutput?: CodeTerminalOutput | null;
   runningCode?: boolean;
@@ -34,6 +47,8 @@ interface CodeIdeEditorProps {
   submitLabel?: string;
   extraToolbarActions?: React.ReactNode;
   testCriteria?: string[];
+  testCases?: ChallengeTestCasePublic[];
+  expectedExamples?: ChallengeExpectedExample[];
   resultTabContent?: React.ReactNode;
   resultTabBadge?: { label: string; tone: 'pass' | 'partial' | 'fail' } | null;
   resultVersion?: number;
@@ -530,6 +545,7 @@ export const CodeIdeEditor: React.FC<CodeIdeEditorProps> = ({
   onChange,
   onRunShortcut,
   readOnly = false,
+  submissionBanner = null,
   terminalOutput = null,
   runningCode = false,
   onRunCode,
@@ -544,6 +560,8 @@ export const CodeIdeEditor: React.FC<CodeIdeEditorProps> = ({
   submitLabel = 'Submit',
   extraToolbarActions,
   testCriteria = [],
+  testCases = [],
+  expectedExamples = [],
   resultTabContent,
   resultTabBadge = null,
   resultVersion = 0,
@@ -555,16 +573,19 @@ export const CodeIdeEditor: React.FC<CodeIdeEditorProps> = ({
   const [suggestions, setSuggestions] = useState<CompletionItem[]>([]);
   const [selectedIdx, setSelectedIdx] = useState(0);
   const [wordStartOffset, setWordStartOffset] = useState(0);
+  const effectiveChecksCount =
+    testCases.length > 0 ? testCases.length : testCriteria.length;
   const [panelTab, setPanelTab] = useState<
     'cases' | 'todos' | 'problems' | 'terminal' | 'result'
   >(() =>
-    testCriteria.length > 0
+    effectiveChecksCount > 0
       ? 'cases'
       : /\bTODO\b/i.test(value)
         ? 'todos'
         : 'problems'
   );
   const [consoleCollapsed, setConsoleCollapsed] = useState(false);
+  const [bannerPulse, setBannerPulse] = useState(false);
 
   // Auto-switch bottom workbench panel to Terminal whenever a new run finishes
   React.useEffect(() => {
@@ -838,7 +859,7 @@ export const CodeIdeEditor: React.FC<CodeIdeEditorProps> = ({
       terminalOutput ||
       diagnostics.length > 0 ||
       todoItems.length > 0 ||
-      testCriteria.length > 0 ||
+      effectiveChecksCount > 0 ||
       resultTabContent
   );
   const errorCount = diagnostics.filter((d) => d.severity === 'error').length;
@@ -932,6 +953,44 @@ export const CodeIdeEditor: React.FC<CodeIdeEditorProps> = ({
         </div>
       </div>
 
+      {/* Explicit Submitted Lock Banner */}
+      {readOnly && submissionBanner && (
+        <div
+          data-testid="ide-submission-banner"
+          className={`px-3.5 py-2 border-b flex flex-wrap items-center justify-between gap-2 text-xs transition-colors ${
+            bannerPulse
+              ? 'ring-2 ring-inset ring-blue-400/70 '
+              : ''
+          }${
+            submissionBanner.outcomeTone === 'success'
+              ? 'border-emerald-500/30 bg-emerald-500/[0.08] text-emerald-100'
+              : submissionBanner.outcomeTone === 'warning'
+                ? 'border-amber-500/30 bg-amber-500/[0.08] text-amber-100'
+                : submissionBanner.outcomeTone === 'info'
+                  ? 'border-blue-500/30 bg-blue-500/[0.08] text-blue-100'
+                  : 'border-red-500/30 bg-red-500/[0.08] text-red-100'
+          }`}
+        >
+          <div className="flex items-center gap-2 min-w-0">
+            <span className="font-semibold">
+              Attempt #{submissionBanner.attemptNumber} submitted ({submissionBanner.outcomeLabel})
+            </span>
+            <span className="text-slate-300 hidden sm:inline">
+              — Editor is read-only to preserve your submission history.
+            </span>
+          </div>
+          <button
+            type="button"
+            data-testid="ide-edit-retry-btn"
+            disabled={submissionBanner.retrying}
+            onClick={submissionBanner.onEditAndRetry}
+            className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-md bg-blue-600 hover:bg-blue-500 disabled:opacity-50 text-white text-[11px] font-semibold transition-colors shrink-0"
+          >
+            <span>{submissionBanner.retrying ? 'Unlocking...' : 'Edit & Retry'}</span>
+          </button>
+        </div>
+      )}
+
       {/* Main Code Canvas */}
       <div
         className={`relative flex ${
@@ -990,6 +1049,17 @@ export const CodeIdeEditor: React.FC<CodeIdeEditorProps> = ({
             id={id}
             value={value}
             readOnly={readOnly}
+            title={
+              readOnly && submissionBanner
+                ? 'Click Edit & Retry above to unlock the editor'
+                : undefined
+            }
+            onMouseDown={() => {
+              if (readOnly && submissionBanner) {
+                setBannerPulse(true);
+                window.setTimeout(() => setBannerPulse(false), 900);
+              }
+            }}
             onChange={(e) => {
               const nextVal = e.target.value;
               const nextPos = e.target.selectionStart ?? nextVal.length;
@@ -1089,7 +1159,7 @@ export const CodeIdeEditor: React.FC<CodeIdeEditorProps> = ({
         >
           <div className="h-9 px-3 border-b border-white/8 bg-[#0B0E15] flex items-center justify-between gap-2 shrink-0">
             <div className="flex items-center gap-1 overflow-x-auto" role="tablist">
-              {testCriteria.length > 0 && (
+              {effectiveChecksCount > 0 && (
                 <button
                   type="button"
                   role="tab"
@@ -1104,7 +1174,7 @@ export const CodeIdeEditor: React.FC<CodeIdeEditorProps> = ({
                       : 'border-transparent text-slate-400 hover:text-slate-200'
                   }`}
                 >
-                  Checks ({testCriteria.length})
+                  Checks ({effectiveChecksCount})
                 </button>
               )}
               {resultTabContent && (
@@ -1233,17 +1303,57 @@ export const CodeIdeEditor: React.FC<CodeIdeEditorProps> = ({
           >
             {panelTab === 'cases' ? (
               <div className="space-y-1.5">
-                {testCriteria.map((criterion, idx) => (
-                  <div
-                    key={idx}
-                    className="flex items-center gap-3 px-3 py-2 rounded-lg border border-white/8 bg-[#101624] text-slate-200"
-                  >
-                    <span className="w-5 h-5 rounded bg-white/[0.06] border border-white/10 flex items-center justify-center text-[10px] font-mono text-slate-400 shrink-0">
-                      {idx + 1}
-                    </span>
-                    <span className="text-xs leading-snug">{criterion}</span>
-                  </div>
-                ))}
+                {testCases.length > 0
+                  ? testCases.map((tc, idx) => (
+                      <div
+                        key={tc.id}
+                        className="flex flex-wrap items-center justify-between gap-2 px-3 py-2 rounded-lg border border-white/8 bg-[#101624] text-slate-200"
+                      >
+                        <div className="flex items-center gap-2.5 min-w-0">
+                          <span className="w-5 h-5 rounded bg-white/[0.06] border border-white/10 flex items-center justify-center text-[10px] font-mono text-slate-400 shrink-0">
+                            {idx + 1}
+                          </span>
+                          <span className="text-xs leading-snug">{tc.label}</span>
+                        </div>
+                        {(tc.input || tc.expectedOutput) && (
+                          <div className="flex flex-wrap items-center gap-1.5 font-mono text-[11px]">
+                            {tc.input && (
+                              <span className="px-1.5 py-0.5 rounded bg-white/[0.05] text-slate-300">
+                                IN <span className="text-cyan-300">{tc.input}</span>
+                              </span>
+                            )}
+                            {tc.expectedOutput && (
+                              <span className="px-1.5 py-0.5 rounded bg-emerald-500/10 text-emerald-200">
+                                OUT <span>{tc.expectedOutput}</span>
+                              </span>
+                            )}
+                          </div>
+                        )}
+                      </div>
+                    ))
+                  : testCriteria.map((criterion, idx) => (
+                      <div
+                        key={idx}
+                        className="flex items-center gap-3 px-3 py-2 rounded-lg border border-white/8 bg-[#101624] text-slate-200"
+                      >
+                        <span className="w-5 h-5 rounded bg-white/[0.06] border border-white/10 flex items-center justify-center text-[10px] font-mono text-slate-400 shrink-0">
+                          {idx + 1}
+                        </span>
+                        <span className="text-xs leading-snug">{criterion}</span>
+                      </div>
+                    ))}
+                {testCases.length === 0 &&
+                  expectedExamples.map((ex, idx) => (
+                    <div
+                      key={`ex-${idx}`}
+                      className="flex flex-wrap items-center justify-between gap-2 px-3 py-2 rounded-lg border border-cyan-500/20 bg-cyan-500/[0.04] font-mono text-[11px]"
+                    >
+                      <span className="text-slate-300">
+                        IN <span className="text-cyan-300">{ex.input}</span>
+                      </span>
+                      <span className="text-emerald-200">OUT {ex.output}</span>
+                    </div>
+                  ))}
               </div>
             ) : panelTab === 'result' && resultTabContent ? (
               <div>{resultTabContent}</div>

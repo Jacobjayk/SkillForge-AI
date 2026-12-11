@@ -23,6 +23,7 @@ import type {
   PracticeSubmissionPayload,
 } from '../../../shared/types';
 import {
+  extractStarterCodeAndCleanPrompt,
   formatPracticeAssistanceLabel,
   formatPracticeFormatLabel,
   formatPracticeOutcomeLabel,
@@ -30,9 +31,11 @@ import {
   getPracticeActionState,
   isCodePracticeFormat,
   isObjectivePracticeFormat,
+  resolveChallengeEditorState,
+  splitStructuredCriteria,
 } from '../../utils/adaptivePracticeUi';
 import { apiClient } from '../../services/apiClient';
-import { CodeIdeEditor } from '../labs/CodeIdeEditor';
+import { CodeIdeEditor, type CodeSubmissionBanner } from '../labs/CodeIdeEditor';
 import { renderInline } from '../common/RichText';
 import type { PracticeBusyAction } from './AdaptivePracticePanel';
 
@@ -55,10 +58,6 @@ interface LessonChallengeSectionProps {
   onOpenMistakeTutor: () => void;
   /** Full-bleed Dometrain Studio mode: pure full-height IDE + bottom Test Cases/Results/Console */
   studioMode?: boolean;
-}
-
-function stripInlineStarterCode(prompt: string): string {
-  return prompt.replace(/\s*(?:\*\*)?Starter Code:?\*?\*?[\s\S]*$/i, '').trim();
 }
 
 function getDraftStorageKey(lessonId: string, exerciseId: string): string {
@@ -139,9 +138,14 @@ export function LessonChallengeSection({
   const busy = busyAction !== null;
   const draftKey = exercise ? getDraftStorageKey(lessonId, exercise.id) : null;
 
-  // Restore saved draft when switching lessons/challenges, or pre-fill from
-  // the previous attempt when retrying the same challenge so learners can
-  // refine what they wrote instead of starting from scratch.
+  const editorState = resolveChallengeEditorState({
+    session,
+    savedDraft: draftKey ? loadDraft(draftKey) : null,
+    busy,
+  });
+
+  // Hydrate or restore draft/submitted answer across initial entry, submission,
+  // Edit & Retry, browser refresh, and navigating away/returning.
   useEffect(() => {
     setSelectedHistoryId(null);
     if (!exercise || !draftKey) {
@@ -151,53 +155,23 @@ export function LessonChallengeSection({
       setCodeDraft('');
       return;
     }
-    const saved = loadDraft(draftKey);
-    if (saved) {
-      setSelectedOptionIds(saved.options ?? []);
-      setNumericDraft(saved.numeric ?? '');
-      setTextDraft(
-        saved.text && saved.text.trim().length > 0
-          ? saved.text
-          : exercise.starterCode ?? ''
-      );
-      setCodeDraft(
-        saved.code && saved.code.trim().length > 0
-          ? saved.code
-          : exercise.starterCode ?? ''
-      );
-      return;
-    }
-
-    const baseId = exercise.id.replace(/-retry-\d+$/, '');
-    const isRetryOfSameChallenge = /-retry-\d+$/.test(exercise.id);
-    const prevSameChallengeAttempt =
-      isRetryOfSameChallenge && session
-        ? [...session.attempts]
-            .reverse()
-            .find((a) => a.exerciseId.replace(/-retry-\d+$/, '') === baseId)
-        : undefined;
-
-    if (prevSameChallengeAttempt) {
-      setSelectedOptionIds(
-        prevSameChallengeAttempt.submission.selectedOptionIds ?? []
-      );
-      setNumericDraft(
-        prevSameChallengeAttempt.submission.numericResponse ?? ''
-      );
-      setTextDraft(prevSameChallengeAttempt.submission.textResponse ?? '');
-      setCodeDraft(
-        prevSameChallengeAttempt.submission.codeResponse ??
-          exercise.starterCode ??
-          ''
-      );
-      return;
-    }
-
-    setSelectedOptionIds([]);
-    setNumericDraft('');
-    setTextDraft(exercise.starterCode ?? '');
-    setCodeDraft(exercise.starterCode ?? '');
-  }, [draftKey, exercise?.id, exercise?.starterCode]);
+    const nextState = resolveChallengeEditorState({
+      session,
+      savedDraft: loadDraft(draftKey),
+      busy: false,
+    });
+    setSelectedOptionIds(nextState.initialOptions);
+    setNumericDraft(nextState.initialNumeric);
+    setTextDraft(nextState.initialText);
+    setCodeDraft(nextState.initialCode);
+  }, [
+    draftKey,
+    exercise?.id,
+    exercise?.starterCode,
+    session?.currentExerciseSubmitted,
+    session?.version,
+    session?.attempts.length,
+  ]);
 
   // Persist draft automatically while editing
   useEffect(() => {
@@ -498,6 +472,32 @@ export function LessonChallengeSection({
       </div>
     ) : null;
 
+  const submissionBanner: CodeSubmissionBanner | null =
+    editorState.isLockedSubmitted && exercise
+      ? {
+          attemptNumber: editorState.attemptNumber,
+          outcomeLabel: editorState.latestOutcome
+            ? formatPracticeOutcomeLabel(editorState.latestOutcome)
+            : 'Submitted',
+          outcomeTone:
+            editorState.latestOutcome === 'correct'
+              ? 'success'
+              : editorState.latestOutcome === 'partially_correct'
+                ? 'warning'
+                : editorState.latestOutcome === 'ambiguous'
+                  ? 'info'
+                  : 'error',
+          onEditAndRetry: onRetryChallenge,
+          retrying: busyAction === 'next',
+        }
+      : null;
+
+  const cleanCriteria = exercise
+    ? splitStructuredCriteria(
+        exercise.instructions.filter((i) => !/^partial credit:/i.test(i.trim()))
+      )
+    : [];
+
   // Dometrain Full-Height Studio Mode for Code Challenges:
   // Pure edge-to-edge Code IDE + Bottom Test Cases / Test Results / Console / TODOs / Problems
   if (studioMode && session && exercise && isCodeEditorVisible) {
@@ -510,9 +510,6 @@ export function LessonChallengeSection({
     const setActiveValue = isCodePracticeFormat(exercise.format)
       ? setCodeDraft
       : setTextDraft;
-    const cleanCriteria = exercise.instructions.filter(
-      (i) => !/^partial credit:/i.test(i.trim())
-    );
     const resultBadge = viewedAttempt
       ? {
           label: `${Math.round(viewedAttempt.evaluation.scorePercent)}%`,
@@ -590,7 +587,8 @@ export function LessonChallengeSection({
             onRunShortcut={() => {
               if (canSubmit) void handleSubmit();
             }}
-            readOnly={!actions.canSubmit || busy}
+            readOnly={editorState.isReadOnly}
+            submissionBanner={submissionBanner}
             terminalOutput={terminalOutput}
             runningCode={quickRunning}
             onRunCode={() => void handleQuickRunCode()}
@@ -611,8 +609,10 @@ export function LessonChallengeSection({
             }}
             submittingCode={busyAction === 'submit' || busyAction === 'next'}
             submitDisabled={actions.canSubmit ? !canSubmit || busy : busy}
-            submitLabel={actions.canSubmit ? 'Submit' : 'Retry'}
+            submitLabel={editorState.primaryActionLabel}
             testCriteria={cleanCriteria}
+            testCases={exercise.testCases}
+            expectedExamples={exercise.expectedExamples}
             resultTabContent={renderEvaluationFeedback()}
             resultTabBadge={resultBadge}
             resultVersion={session.attempts.length}
@@ -743,14 +743,19 @@ export function LessonChallengeSection({
             </h3>
             <p className="text-sm text-slate-300 leading-relaxed max-w-[68ch]">
               {lessonExercise
-                ? renderInline(stripInlineStarterCode(lessonExercise.prompt))
+                ? renderInline(
+                    extractStarterCodeAndCleanPrompt(
+                      lessonExercise.prompt,
+                      lessonExercise.starterCode
+                    ).cleanPrompt
+                  )
                 : `Complete an interactive challenge on the platform to test your understanding of "${lessonTitle}".`}
             </p>
           </div>
 
           {lessonExercise && lessonExercise.acceptanceCriteria.length > 0 && (
             <ul className="list-disc pl-5 text-xs text-slate-400 space-y-1">
-              {lessonExercise.acceptanceCriteria.map((ac, idx) => (
+              {splitStructuredCriteria(lessonExercise.acceptanceCriteria).map((ac, idx) => (
                 <li key={idx}>{renderInline(ac)}</li>
               ))}
             </ul>
@@ -799,10 +804,15 @@ export function LessonChallengeSection({
             </div>
 
             <p className="text-sm text-slate-200 leading-relaxed max-w-[68ch]">
-              {renderInline(stripInlineStarterCode(exercise.prompt))}
+              {renderInline(
+                extractStarterCodeAndCleanPrompt(
+                  exercise.prompt,
+                  exercise.starterCode
+                ).cleanPrompt
+              )}
             </p>
 
-            {exercise.instructions.length > 0 && (
+            {cleanCriteria.length > 0 && (
               <div className="space-y-1">
                 {isSetupConfirmation && (
                   <div className="text-[11px] font-medium uppercase tracking-wider text-cyan-300">
@@ -810,13 +820,35 @@ export function LessonChallengeSection({
                   </div>
                 )}
                 <ul className="list-disc pl-5 text-xs text-slate-400 space-y-1">
-                  {exercise.instructions.map((inst, idx) => (
+                  {cleanCriteria.map((inst, idx) => (
                     <li key={idx}>{renderInline(inst)}</li>
                   ))}
                 </ul>
               </div>
             )}
           </div>
+
+          {submissionBanner && !isCodePracticeFormat(exercise.format) && !useCodeEditorForText && (
+            <div
+              data-testid="challenge-submission-banner"
+              className="p-3 rounded-lg border border-blue-500/30 bg-blue-500/[0.08] flex flex-wrap items-center justify-between gap-2 text-xs text-slate-200"
+            >
+              <span>
+                <strong>
+                  Attempt #{submissionBanner.attemptNumber} submitted ({submissionBanner.outcomeLabel})
+                </strong>{' '}
+                — Inputs are locked to preserve your attempt history.
+              </span>
+              <button
+                type="button"
+                disabled={busy}
+                onClick={onRetryChallenge}
+                className="px-2.5 py-1 rounded-md bg-blue-600 hover:bg-blue-500 disabled:opacity-50 text-white text-[11px] font-semibold"
+              >
+                Edit &amp; Retry
+              </button>
+            </div>
+          )}
 
           {/* Format-Specific Answer Editor */}
           <div className="space-y-3">
@@ -951,7 +983,11 @@ export function LessonChallengeSection({
                   onRunShortcut={() => {
                     if (canSubmit) void handleSubmit();
                   }}
-                  readOnly={!actions.canSubmit || busy}
+                  readOnly={editorState.isReadOnly}
+                  submissionBanner={submissionBanner}
+                  testCriteria={cleanCriteria}
+                  testCases={exercise.testCases}
+                  expectedExamples={exercise.expectedExamples}
                   terminalOutput={terminalOutput}
                   runningCode={quickRunning}
                   onRunCode={() => void handleQuickRunCode()}
@@ -1008,7 +1044,11 @@ export function LessonChallengeSection({
                     onRunShortcut={() => {
                       if (canSubmit) void handleSubmit();
                     }}
-                    readOnly={!actions.canSubmit || busy}
+                    readOnly={editorState.isReadOnly}
+                    submissionBanner={submissionBanner}
+                    testCriteria={cleanCriteria}
+                    testCases={exercise.testCases}
+                    expectedExamples={exercise.expectedExamples}
                     terminalOutput={terminalOutput}
                     runningCode={quickRunning}
                     onRunCode={() => void handleQuickRunCode()}
@@ -1126,7 +1166,7 @@ export function LessonChallengeSection({
                     ) : (
                       <RefreshCw className="w-3.5 h-3.5" />
                     )}
-                    <span>Retry Challenge</span>
+                    <span>Edit &amp; Retry</span>
                   </button>
 
                   <button

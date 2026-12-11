@@ -19,7 +19,10 @@ import type {
   SubjectAdapter,
 } from '../../shared/types';
 import { defaultSubjectAdapterRegistry } from './subjectAdapters';
-import { synthesizeGuidedStarterCode } from './starterCodeScaffold';
+import {
+  extractAndNormalizeChallengeTask,
+  validateAndPrepareStarterCode,
+} from './challengeContract';
 import {
   createInitialTaskState,
   decideNextTeachingStep,
@@ -1073,6 +1076,28 @@ export function sanitizeExerciseForLearner(
     0,
     Math.max(0, Math.min(exercise.hints.length, state.currentHintIndex))
   );
+  const isCodeChallenge =
+    exercise.format === 'code_writing' || exercise.format === 'debugging';
+  const normalizedTask = extractAndNormalizeChallengeTask({
+    prompt: exercise.prompt,
+    starterCode: exercise.starterCode,
+    acceptanceCriteria: exercise.instructions,
+    targetSignature: exercise.targetSignature,
+    expectedExamples: exercise.expectedExamples,
+    testCases: exercise.testCases,
+    language: isCodeChallenge ? exercise.codeLanguage ?? 'python' : exercise.codeLanguage,
+  });
+
+  const hydratedStarterCode = isCodeChallenge
+    ? validateAndPrepareStarterCode({
+        language: exercise.codeLanguage ?? 'python',
+        starterCode: normalizedTask.starterCode,
+        title: exercise.title,
+        prompt: normalizedTask.prompt,
+        instructions: normalizedTask.instructions,
+        targetSignature: normalizedTask.targetSignature,
+      }).code
+    : undefined;
 
   return {
     id: exercise.id,
@@ -1080,11 +1105,11 @@ export function sanitizeExerciseForLearner(
     difficulty: exercise.difficulty,
     format: exercise.format,
     title: exercise.title,
-    prompt: exercise.prompt,
+    prompt: normalizedTask.prompt,
     ...(exercise.scenarioContext
       ? { scenarioContext: exercise.scenarioContext }
       : {}),
-    instructions: [...exercise.instructions],
+    instructions: normalizedTask.instructions,
     estimatedMinutes: exercise.estimatedMinutes,
     targetCompetencyId: exercise.targetCompetencyId,
     targetCompetencyCode: exercise.targetCompetencyCode,
@@ -1099,19 +1124,26 @@ export function sanitizeExerciseForLearner(
     ...(exercise.noveltyNote ? { noveltyNote: exercise.noveltyNote } : {}),
     ...(exercise.options ? { options: exercise.options.map((o) => ({ ...o })) } : {}),
     ...(exercise.numericUnit ? { numericUnit: exercise.numericUnit } : {}),
-    ...(exercise.starterCode && exercise.starterCode.trim().length > 0
-      ? { starterCode: exercise.starterCode }
-      : exercise.format === 'code_writing' || exercise.format === 'debugging'
-        ? {
-            starterCode: synthesizeGuidedStarterCode({
-              language: exercise.codeLanguage ?? 'python',
-              title: exercise.title,
-              prompt: exercise.prompt,
-              instructions: exercise.instructions,
-            }),
-          }
-        : {}),
+    ...(hydratedStarterCode ? { starterCode: hydratedStarterCode } : {}),
     ...(exercise.codeLanguage ? { codeLanguage: exercise.codeLanguage } : {}),
+    ...(normalizedTask.targetSignature
+      ? { targetSignature: normalizedTask.targetSignature }
+      : {}),
+    ...(normalizedTask.expectedExamples
+      ? { expectedExamples: normalizedTask.expectedExamples }
+      : {}),
+    ...(normalizedTask.testCases.length > 0
+      ? { testCases: normalizedTask.testCases }
+      : {}),
+    ...(normalizedTask.todoLocations.length > 0
+      ? { todoLocations: normalizedTask.todoLocations }
+      : {}),
+    ...(exercise.runtimeRequirements ?? normalizedTask.runtimeRequirements
+      ? {
+          runtimeRequirements:
+            exercise.runtimeRequirements ?? normalizedTask.runtimeRequirements,
+        }
+      : {}),
     totalHintsAvailable: exercise.hints.length,
     revealedHints,
     workedSolutionRevealed: state.workedSolutionRevealed,
@@ -1258,6 +1290,46 @@ export function buildPracticeExerciseFromLessonExercise(params: {
     (inferredFormat === 'code_writing' || inferredFormat === 'debugging');
   const codeLanguage = isCode ? detectedCodeLang ?? 'python' : undefined;
 
+  const normalizedContract = extractAndNormalizeChallengeTask({
+    prompt: exercise.prompt,
+    starterCode: exercise.starterCode,
+    acceptanceCriteria: exercise.acceptanceCriteria,
+    targetSignature: exercise.targetSignature,
+    expectedExamples: exercise.expectedExamples,
+    testCases: exercise.testCases,
+    language: codeLanguage,
+    executionMode:
+      codeLanguage && ['javascript', 'typescript', 'python'].includes(codeLanguage)
+        ? 'sandbox'
+        : 'rubric_fallback',
+  });
+
+  const preparedStarter =
+    isCode && codeLanguage
+      ? validateAndPrepareStarterCode({
+          language: codeLanguage,
+          starterCode: normalizedContract.starterCode,
+          title: exercise.title,
+          prompt: normalizedContract.prompt,
+          instructions: normalizedContract.instructions,
+          subject: base.subject,
+          lessonTitle: lesson.title,
+          targetSignature: normalizedContract.targetSignature,
+        })
+      : null;
+
+  const finalStarterCode = preparedStarter?.code;
+  const finalTargetSignature =
+    normalizedContract.targetSignature ||
+    (finalStarterCode && codeLanguage
+      ? extractAndNormalizeChallengeTask({
+          prompt: normalizedContract.prompt,
+          starterCode: finalStarterCode,
+          acceptanceCriteria: normalizedContract.instructions,
+          language: codeLanguage,
+        }).targetSignature
+      : undefined);
+
   const hints: import('../../shared/types').PracticeExerciseHint[] = (
     exercise.hints.length > 0
       ? exercise.hints
@@ -1281,9 +1353,11 @@ export function buildPracticeExerciseFromLessonExercise(params: {
       };
     });
 
+  const splitCriteriaForRubric = normalizedContract.instructions;
+
   const rubricCriteria: import('../../shared/types').PracticeRubricCriterion[] = (
-    exercise.acceptanceCriteria.length > 0
-      ? exercise.acceptanceCriteria
+    splitCriteriaForRubric.length > 0
+      ? splitCriteriaForRubric
       : ['Demonstrates accurate, verifiable understanding of the lesson objective.']
   )
     .slice(0, 6)
@@ -1295,8 +1369,8 @@ export function buildPracticeExerciseFromLessonExercise(params: {
     }));
 
   const criteriaSummary =
-    exercise.acceptanceCriteria.length > 0
-      ? exercise.acceptanceCriteria.join('; ')
+    splitCriteriaForRubric.length > 0
+      ? splitCriteriaForRubric.join('; ')
       : `Accurate completion of ${exercise.title}`;
 
   const effectiveOptions = isSetupConfirm
@@ -1315,14 +1389,14 @@ export function buildPracticeExerciseFromLessonExercise(params: {
     format: inferredFormat,
     title: isSetupConfirm ? `Setup Check: ${lesson.title}` : exercise.title,
     prompt: isSetupConfirm
-      ? exercise.prompt.trim().length > 0
-        ? `${exercise.prompt.trim()} Complete the steps in the Lesson Guide on your machine, verify the expected output, and confirm below.`
+      ? normalizedContract.prompt.length > 0
+        ? `${normalizedContract.prompt} Complete the steps in the Lesson Guide on your machine, verify the expected output, and confirm below.`
         : `Complete the setup steps in the Lesson Guide for "${lesson.title}", verify the expected output, and confirm your status below.`
-      : exercise.prompt,
+      : normalizedContract.prompt,
     scenarioContext: `Lesson challenge for "${lesson.title}".`,
     instructions: [
-      ...(exercise.acceptanceCriteria.length > 0
-        ? exercise.acceptanceCriteria
+      ...(splitCriteriaForRubric.length > 0
+        ? splitCriteriaForRubric
         : ['Address all requirements clearly and concisely.']),
       ...(exercise.partialCreditRules
         ? [`Partial credit: ${exercise.partialCreditRules}`]
@@ -1348,25 +1422,27 @@ export function buildPracticeExerciseFromLessonExercise(params: {
           ...(exercise.numericUnit ? { numericUnit: exercise.numericUnit } : {}),
         }
       : {}),
-    ...(!isSetupConfirm &&
-    !isCliCmd &&
-    exercise.starterCode &&
-    exercise.starterCode.trim().length > 0 &&
-    !exercise.starterCode.includes('async def __main__')
-      ? { starterCode: exercise.starterCode }
-      : isCode && codeLanguage
-        ? {
-            starterCode: synthesizeGuidedStarterCode({
-              language: codeLanguage,
-              title: exercise.title,
-              prompt: exercise.prompt,
-              instructions: exercise.acceptanceCriteria,
-              subject: base.subject,
-              lessonTitle: lesson.title,
-            }),
-          }
-        : {}),
+    ...(!isSetupConfirm && !isCliCmd && finalStarterCode
+      ? { starterCode: finalStarterCode }
+      : {}),
     ...(codeLanguage ? { codeLanguage } : {}),
+    ...(!isSetupConfirm && finalTargetSignature
+      ? { targetSignature: finalTargetSignature }
+      : {}),
+    ...(normalizedContract.expectedExamples
+      ? { expectedExamples: normalizedContract.expectedExamples }
+      : {}),
+    ...(normalizedContract.testCases.length > 0
+      ? { testCases: normalizedContract.testCases }
+      : {}),
+    ...(preparedStarter && preparedStarter.todoLocations.length > 0
+      ? { todoLocations: preparedStarter.todoLocations }
+      : normalizedContract.todoLocations.length > 0
+        ? { todoLocations: normalizedContract.todoLocations }
+        : {}),
+    ...(normalizedContract.runtimeRequirements
+      ? { runtimeRequirements: normalizedContract.runtimeRequirements }
+      : {}),
     ...(exercise.sandboxTestCode
       ? { sandboxTestCode: exercise.sandboxTestCode }
       : {}),

@@ -1,4 +1,5 @@
 import type { LabLanguage } from '../../shared/types';
+import { splitStructuredCriteria } from '../../shared/challengeUtils';
 
 export interface GuidedStarterCodeInput {
   language: LabLanguage;
@@ -7,7 +8,14 @@ export interface GuidedStarterCodeInput {
   instructions?: string[];
   subject?: string;
   lessonTitle?: string;
+  targetSignature?: string;
 }
+
+const RESERVED_OR_DUNDER = (name: string) =>
+  /^__.*__$/.test(name) ||
+  /^(str|int|float|bool|list|dict|tuple|set|true|false|null|none|main|init|self|cls|async|await|json|http|yaml|env|app|api|url|utc|iso|status|create|build|define|write|implement|endpoint|handler|route|return|that)$/i.test(
+    name
+  );
 
 function extractBacktickOrQuotedSymbol(
   text: string,
@@ -33,24 +41,54 @@ function extractClassName(text: string): string | null {
   return namedMatch?.[1] ?? null;
 }
 
+function extractRouteSpec(text: string): { method: string; path: string } | null {
+  const explicit = text.match(
+    /\b(GET|POST|PUT|DELETE|PATCH)\s+['"`]?(\/[A-Za-z0-9_{}\-\/]*)['"`]?/i
+  );
+  if (explicit) {
+    return {
+      method: explicit[1].toLowerCase(),
+      path: explicit[2] || '/',
+    };
+  }
+  const pathOnly = text.match(/['"`](\/[A-Za-z0-9_{}\-\/]*)['"`]/);
+  if (pathOnly) {
+    return {
+      method: /\bpost\b/i.test(text) ? 'post' : 'get',
+      path: pathOnly[1] || '/',
+    };
+  }
+  return null;
+}
+
+function deriveRouteFunctionName(path: string, method: string): string {
+  const segments = path
+    .split('/')
+    .map((s) => s.replace(/[{}]/g, '').trim())
+    .filter(Boolean);
+  if (segments.length === 0) return method === 'get' ? 'read_root' : `${method}_root`;
+  const last = segments[segments.length - 1]
+    .replace(/[^a-zA-Z0-9]+/g, '_')
+    .toLowerCase();
+  if (last && !RESERVED_OR_DUNDER(last)) return last;
+  return `${method}_${last || 'endpoint'}`;
+}
+
 function extractFunctionName(text: string): string | null {
-  const isReservedOrDunder = (name: string) =>
-    /^__.*__$/.test(name) ||
-    /^(str|int|float|bool|list|dict|true|false|null|none|main|init|self|async|await|json|http|yaml|env)$/i.test(
-      name
-    );
+  const fnMatch = text.match(
+    /\b(?:[Ff]unction|[Mm]ethod|def|[Hh]andler|[Ee]ndpoint)\s+(?:named|called)?\s*['"`]?([a-z_][a-zA-Z0-9_]{2,})['"`]?/
+  );
+  if (fnMatch?.[1] && !RESERVED_OR_DUNDER(fnMatch[1])) {
+    return fnMatch[1];
+  }
   const quoted = text.match(/['"`]([A-Za-z_][A-Za-z0-9_]*)['"`]/g) ?? [];
   for (const raw of quoted) {
     const clean = raw.slice(1, -1);
-    if (/^[a-z_][a-zA-Z0-9_]{2,}$/.test(clean) && !isReservedOrDunder(clean)) {
+    if (/^[a-z_][a-zA-Z0-9_]{2,}$/.test(clean) && !RESERVED_OR_DUNDER(clean)) {
       return clean;
     }
   }
-  const fnMatch = text.match(
-    /\b(?:function|method|def|handler|endpoint)\s+(?:named|called)?\s*['"`]?([a-z_][a-zA-Z0-9_]{2,})['"`]?/i
-  );
-  const candidate = fnMatch?.[1] ?? null;
-  return candidate && !isReservedOrDunder(candidate) ? candidate : null;
+  return null;
 }
 
 function toSnakeCase(raw: string): string {
@@ -80,12 +118,16 @@ function toCamelCase(raw: string): string {
   );
 }
 
+/**
+ * Splits any multiline/inline bullet criteria into clean single-line TODO steps
+ * without inventing generic edge-case filler steps.
+ */
 function normalizeTodoSteps(
   instructions: string[] | undefined,
   fallbackPrompt: string
 ): string[] {
-  const cleaned = (instructions ?? [])
-    .map((s) => s.replace(/^Partial credit:\s*/i, '').trim())
+  const split = splitStructuredCriteria(instructions ?? [])
+    .map((s) => s.replace(/^Partial credit:\s*/i, '').replace(/\s+/g, ' ').trim())
     .filter(
       (s) =>
         s.length >= 6 &&
@@ -94,47 +136,72 @@ function normalizeTodoSteps(
           s
         )
     )
-    .slice(0, 4);
+    .slice(0, 5);
 
-  if (cleaned.length >= 2) return cleaned;
-  if (cleaned.length === 1) {
-    return [
-      cleaned[0],
-      'Handle invalid inputs / edge cases cleanly and verify with the self-check below',
-    ];
-  }
+  if (split.length >= 1) return split;
+
+  const singleLinePrompt = fallbackPrompt.replace(/\s+/g, ' ').trim();
   const shortPrompt =
-    fallbackPrompt.length > 90
-      ? `${fallbackPrompt.slice(0, 87).trim()}...`
-      : fallbackPrompt.trim();
-  return [
-    shortPrompt || 'Implement the required logic for this lesson challenge',
-    'Validate edge cases and verify expected output using the self-check runner',
-  ];
+    singleLinePrompt.length > 95
+      ? `${singleLinePrompt.slice(0, 92).trim()}...`
+      : singleLinePrompt;
+  return [shortPrompt || 'Implement the required logic for this lesson challenge'];
+}
+
+function formatCommentTodos(
+  steps: string[],
+  indent: string,
+  commentPrefix: '#' | '//'
+): string {
+  return steps
+    .map((step, i) => {
+      const cleanLine = step.replace(/[\r\n]+/g, ' ').replace(/\s+/g, ' ').trim();
+      return `${indent}${commentPrefix} TODO (Step ${i + 1}/${steps.length}): ${cleanLine}`;
+    })
+    .join('\n');
 }
 
 function buildPythonScaffold(input: GuidedStarterCodeInput): string {
   const combined = `${input.lessonTitle ?? ''} ${input.title} ${input.prompt}`;
   const taskOnlyLower = combined.toLowerCase();
+  const criteriaLower = (input.instructions ?? []).join(' ').toLowerCase();
+  const fullContextLower = `${taskOnlyLower} ${criteriaLower}`;
   const steps = normalizeTodoSteps(input.instructions, input.prompt);
+  const todoBlock = formatCommentTodos(steps, '    ', '#');
 
   const isPydantic = /\b(pydantic|basemodel|validationerror|field\()\b/.test(taskOnlyLower);
-  const isFastApi = /\b(fastapi|apirouter|@app\.|httpexception|depends)\b/.test(taskOnlyLower);
-  const isAsync = /\b(asyncio|async def|await|coroutine|gather)\b/.test(taskOnlyLower);
+  const isFastApi = /\b(fastapi|apirouter|@app\.|route|endpoint|uvicorn)\b/.test(
+    taskOnlyLower
+  );
+  const isAsync =
+    /\b(asyncio|async def|async\b|await|coroutine|gather)\b/.test(fullContextLower);
 
-  if (isPydantic) {
+  if (isPydantic && !isFastApi) {
     const modelName = extractClassName(combined) ?? 'PayloadModel';
-    const todoBlock = steps
-      .map((step, i) => `    # TODO (Step ${i + 1}/${steps.length}): ${step}`)
-      .join('\n');
+    const needsField = /\bfield\b|\bbounds?\b|\bdefault\b|\bconstraint|\bge=|\ble=/.test(
+      fullContextLower
+    );
+    const needsList = /\blist\b/.test(fullContextLower);
+    const needsOptional = /\boptional\b/.test(fullContextLower);
+    const typingImports = [
+      ...(needsList ? ['List'] : []),
+      ...(needsOptional ? ['Optional'] : []),
+    ];
+    const pydanticImports = [
+      'BaseModel',
+      ...(needsField ? ['Field'] : []),
+      'ValidationError',
+    ];
 
     return [
       `"""${input.title}`,
       '',
       'Complete the TODO steps below, then click Run to execute the self-check.',
       '"""',
-      'from typing import List, Optional',
-      'from pydantic import BaseModel, Field, ValidationError',
+      ...(typingImports.length > 0
+        ? [`from typing import ${typingImports.join(', ')}`]
+        : []),
+      `from pydantic import ${pydanticImports.join(', ')}`,
       '',
       '',
       `class ${modelName}(BaseModel):`,
@@ -142,39 +209,64 @@ function buildPythonScaffold(input: GuidedStarterCodeInput): string {
       '    pass',
       '',
       '',
-      '# --- Quick Self-Check (click Run to test your code) ---',
       'if __name__ == "__main__":',
-      '    # TODO: Update sample_payload to match your model fields and run to verify',
       '    sample_payload = {}',
       '    try:',
       `        model = ${modelName}(**sample_payload)`,
       '        print("Valid model:", model.model_dump())',
       '    except ValidationError as exc:',
-      '        print("ValidationError raised as expected or missing fields:\\n", exc)',
+      '        print("ValidationError:", exc)',
     ].join('\n');
   }
 
   if (isFastApi) {
-    const fnName = extractFunctionName(combined) ?? toSnakeCase(input.title);
-    const todoBlock = steps
-      .map((step, i) => `    # TODO (Step ${i + 1}/${steps.length}): ${step}`)
-      .join('\n');
+    const routeSpec = extractRouteSpec(combined) ?? {
+      method: 'get',
+      path: /\bhealth\b/i.test(combined) ? '/health' : '/items',
+    };
+    const explicitFn = extractFunctionName(combined);
+    const fnName = explicitFn ?? deriveRouteFunctionName(routeSpec.path, routeSpec.method);
+
+    // Import ONLY what this specific lesson task requires
+    const fastapiImports = ['FastAPI'];
+    if (/\bhttpexception\b|\b404\b|\b400\b|\bstatus_code\b/.test(fullContextLower)) {
+      fastapiImports.push('HTTPException');
+    }
+    if (/\bdepends\b|\bdependency\b/.test(fullContextLower)) {
+      fastapiImports.push('Depends');
+    }
+    const needsDatetime = /\b(timestamp|datetime|utc|iso\s*8601|isoformat)\b/.test(
+      fullContextLower
+    );
+    const needsBaseModel = /\b(basemodel|pydantic|request body|request schema)\b/.test(
+      fullContextLower
+    );
+
+    const imports: string[] = [];
+    if (needsDatetime) {
+      imports.push('from datetime import datetime, timezone');
+    }
+    imports.push(`from fastapi import ${fastapiImports.join(', ')}`);
+    if (needsBaseModel) {
+      imports.push('from pydantic import BaseModel');
+    }
+
+    const defKeyword = isAsync ? 'async def' : 'def';
 
     return [
       `"""${input.title}`,
       '',
-      'Complete the TODO steps below, then click Run to execute the self-check.',
+      'Complete the TODO steps below, then click Run to inspect your route.',
       '"""',
-      'from fastapi import FastAPI, HTTPException',
-      'from pydantic import BaseModel, Field',
+      ...imports,
       '',
       'app = FastAPI()',
       '',
       '',
-      '@app.get("/health")',
-      `async def ${fnName}():`,
+      `@app.${routeSpec.method}("${routeSpec.path}")`,
+      `${defKeyword} ${fnName}():`,
       todoBlock,
-      '    raise NotImplementedError("Complete the TODO steps above")',
+      '    pass',
       '',
       '',
       'if __name__ == "__main__":',
@@ -183,27 +275,27 @@ function buildPythonScaffold(input: GuidedStarterCodeInput): string {
   }
 
   const fnName = extractFunctionName(combined) ?? toSnakeCase(input.title);
-  const todoBlock = steps
-    .map((step, i) => `    # TODO (Step ${i + 1}/${steps.length}): ${step}`)
-    .join('\n');
+  const needsSys = /\bsys\b|\bpython(?:\s+interpreter)?\s+version\b/.test(taskOnlyLower);
+  const zeroArgFn = /\bpython_version\b|\bget_version\b/.test(fnName);
+  const paramList = zeroArgFn ? '' : 'data';
 
   if (isAsync) {
     return [
       `"""${input.title}`,
       '',
-      'Complete the TODO steps below, then click Run to execute the self-check.',
+      'Complete the TODO steps below, then click Run to verify your output.',
       '"""',
       'import asyncio',
-      'from typing import Any',
+      ...(needsSys ? ['import sys'] : []),
       '',
       '',
-      `async def ${fnName}(data: Any) -> Any:`,
+      `async def ${fnName}(${paramList}):`,
       todoBlock,
-      '    raise NotImplementedError("Complete the TODO steps above")',
+      '    pass',
       '',
       '',
-      'async def main() -> None:',
-      `    result = await ${fnName}({})`,
+      'async def main():',
+      `    result = await ${fnName}(${zeroArgFn ? '' : '{}'})`,
       '    print("Result:", result)',
       '',
       '',
@@ -215,19 +307,16 @@ function buildPythonScaffold(input: GuidedStarterCodeInput): string {
   return [
     `"""${input.title}`,
     '',
-    'Complete the TODO steps below, then click Run to execute the self-check.',
+    'Complete the TODO steps below, then click Run to verify your output.',
     '"""',
-    'from typing import Any',
-    '',
-    '',
-    `def ${fnName}(data: Any) -> Any:`,
+    ...(needsSys ? ['import sys', '', ''] : ['']),
+    `def ${fnName}(${paramList}):`,
     todoBlock,
-    '    raise NotImplementedError("Complete the TODO steps above")',
+    '    pass',
     '',
     '',
-    '# --- Quick Self-Check (click Run to test your code) ---',
     'if __name__ == "__main__":',
-    `    print(${fnName}({}))`,
+    `    print(${fnName}(${zeroArgFn ? '' : '{}'}))`,
   ].join('\n');
 }
 
@@ -237,10 +326,7 @@ function buildJsOrTsScaffold(input: GuidedStarterCodeInput): string {
   const steps = normalizeTodoSteps(input.instructions, input.prompt);
   const className = extractClassName(combined);
   const fnName = extractFunctionName(combined) ?? toCamelCase(input.title);
-
-  const todoBlock = steps
-    .map((step, i) => `  // TODO (Step ${i + 1}/${steps.length}): ${step}`)
-    .join('\n');
+  const todoBlock = formatCommentTodos(steps, '  ', '//');
 
   if (isTs) {
     const ifaceName = className ?? 'ChallengeInput';
@@ -255,10 +341,9 @@ function buildJsOrTsScaffold(input: GuidedStarterCodeInput): string {
       '',
       `export function ${fnName}(input: ${ifaceName}): unknown {`,
       todoBlock,
-      '  throw new Error("Complete the TODO steps above");',
+      '  return null;',
       '}',
       '',
-      '// --- Quick Self-Check (click Run to test your code) ---',
       `console.log(${fnName}({}));`,
     ].join('\n');
   }
@@ -269,10 +354,9 @@ function buildJsOrTsScaffold(input: GuidedStarterCodeInput): string {
     '',
     `function ${fnName}(input) {`,
     todoBlock,
-    '  throw new Error("Complete the TODO steps above");',
+    '  return null;',
     '}',
     '',
-    '// --- Quick Self-Check (click Run to test your code) ---',
     `console.log(${fnName}({}));`,
     '',
     `module.exports = { ${fnName} };`,
@@ -281,9 +365,7 @@ function buildJsOrTsScaffold(input: GuidedStarterCodeInput): string {
 
 function buildGoScaffold(input: GuidedStarterCodeInput): string {
   const steps = normalizeTodoSteps(input.instructions, input.prompt);
-  const todoBlock = steps
-    .map((step, i) => `\t// TODO (Step ${i + 1}/${steps.length}): ${step}`)
-    .join('\n');
+  const todoBlock = formatCommentTodos(steps, '\t', '//');
 
   return [
     'package main',
@@ -293,7 +375,7 @@ function buildGoScaffold(input: GuidedStarterCodeInput): string {
     `// ${input.title}`,
     'func solve() error {',
     todoBlock,
-    '\treturn fmt.Errorf("not implemented")',
+    '\treturn nil',
     '}',
     '',
     'func main() {',
@@ -308,9 +390,7 @@ function buildCSharpScaffold(input: GuidedStarterCodeInput): string {
   const combined = `${input.title} ${input.prompt}`;
   const className = extractClassName(combined) ?? 'ChallengeSolution';
   const steps = normalizeTodoSteps(input.instructions, input.prompt);
-  const todoBlock = steps
-    .map((step, i) => `        // TODO (Step ${i + 1}/${steps.length}): ${step}`)
-    .join('\n');
+  const todoBlock = formatCommentTodos(steps, '        ', '//');
 
   return [
     'using System;',
@@ -329,9 +409,9 @@ function buildCSharpScaffold(input: GuidedStarterCodeInput): string {
 }
 
 /**
- * Synthesizes Dometrain-style guided starter code with pre-written imports,
- * structure/signatures, numbered TODO comments, and a runnable self-check block
- * whenever a coding challenge lacks author-supplied starterCode.
+ * Synthesizes lesson-specific guided starter code with only necessary imports,
+ * matching route/function signatures, single-line commented TODO steps,
+ * and a runnable self-check block when author-supplied starterCode is missing.
  */
 export function synthesizeGuidedStarterCode(
   input: GuidedStarterCodeInput

@@ -7,11 +7,13 @@ import {
   BookmarkCheck,
   Brain,
   CheckCircle2,
+  ChevronDown,
   Circle,
   Code2,
   Columns2,
   ExternalLink,
   FileCheck2,
+  Lightbulb,
   List,
   Loader2,
   Lock,
@@ -35,8 +37,11 @@ import type {
 import { ApiRequestError, apiClient } from '../../services/apiClient';
 import { buildAdaptiveExplanationRequest } from '../../utils/adaptiveExplanationUi';
 import {
+  extractStarterCodeAndCleanPrompt,
+  getPracticeActionState,
   makePracticeClientRequestId,
   pickPreferredPracticeSession,
+  splitStructuredCriteria,
 } from '../../utils/adaptivePracticeUi';
 import { getClassroomPresentation } from '../../utils/lessonLayout';
 import { type ClassroomOrchestratorIntent } from '../../utils/orchestratorUi';
@@ -149,6 +154,8 @@ export function ClassroomView({
   const [practiceError, setPracticeError] = useState<string | null>(null);
   const [practiceConflictError, setPracticeConflictError] = useState(false);
   const [practiceReloadTick, setPracticeReloadTick] = useState(0);
+  const [moreContextOpen, setMoreContextOpen] = useState(false);
+  const [hintsOpen, setHintsOpen] = useState(false);
   const [progressionGates, setProgressionGates] = useState<ProgressionGate[]>(
     []
   );
@@ -162,6 +169,7 @@ export function ClassroomView({
   const lastIntentKeyRef = useRef<number | null>(null);
   const autoExpandedLessonIdsRef = useRef<Set<string>>(new Set());
   const enrichInFlightRef = useRef<string | null>(null);
+  const practiceLoadSeqRef = useRef(0);
 
   // Automatically expand outline-only (JIT) lessons once on first Classroom visit
   useEffect(() => {
@@ -323,12 +331,15 @@ export function ClassroomView({
   }, [activePath?.id, activeMod?.id, activeLesson?.id, adaptiveCompId, practiceReloadTick]);
 
   useEffect(() => {
+    setMoreContextOpen(false);
+    setHintsOpen(false);
     if (!activePath?.id || !activeMod?.id || !activeLesson?.id) {
       setPracticeSession(null);
       return;
     }
 
     let cancelled = false;
+    const loadSeq = ++practiceLoadSeqRef.current;
     setPracticeLoadingList(true);
     apiClient
       .listPracticeSessions({
@@ -337,7 +348,7 @@ export function ClassroomView({
         lessonId: activeLesson.id,
       })
       .then(async ({ sessions }) => {
-        if (cancelled) return;
+        if (cancelled || loadSeq !== practiceLoadSeqRef.current) return;
         const preferred = pickPreferredPracticeSession(
           sessions,
           adaptiveCompId ?? activeMod.competencyIds[0]
@@ -346,8 +357,8 @@ export function ClassroomView({
           setPracticeSession(preferred);
           return;
         }
-        // Dometrain-style UX: auto-open the lesson's interactive challenge immediately
-        // so starter code & TODOs are ready to edit without an extra click.
+        // Auto-open the lesson's interactive challenge immediately so starter
+        // code & TODOs are ready to edit without an extra click.
         if (activeLesson.exercises.length > 0) {
           try {
             const started = await apiClient.startPracticeSession({
@@ -358,23 +369,27 @@ export function ClassroomView({
               source: 'lesson_challenge',
               clientRequestId: makePracticeClientRequestId('autostart'),
             });
-            if (!cancelled) {
+            if (!cancelled && loadSeq === practiceLoadSeqRef.current) {
               setPracticeSession(started.session);
             }
           } catch {
-            if (!cancelled) setPracticeSession(null);
+            if (!cancelled && loadSeq === practiceLoadSeqRef.current) {
+              setPracticeSession(null);
+            }
           }
         } else {
           setPracticeSession(null);
         }
       })
       .catch(() => {
-        if (!cancelled) {
+        if (!cancelled && loadSeq === practiceLoadSeqRef.current) {
           setPracticeSession(null);
         }
       })
       .finally(() => {
-        if (!cancelled) setPracticeLoadingList(false);
+        if (!cancelled && loadSeq === practiceLoadSeqRef.current) {
+          setPracticeLoadingList(false);
+        }
       });
 
     return () => {
@@ -820,6 +835,7 @@ export function ClassroomView({
   };
 
   const upsertPracticeSessionState = (updated: PracticeSessionPublic) => {
+    practiceLoadSeqRef.current += 1;
     setPracticeSession(updated);
   };
 
@@ -1309,20 +1325,50 @@ export function ClassroomView({
   );
 
   const renderDometrainInstructions = () => {
-    const activeChallengeTitle =
-      practiceSession?.currentExercise?.title ??
-      activeLesson.exercises[0]?.title;
-    const rawChallengePrompt =
-      practiceSession?.currentExercise?.prompt ??
-      activeLesson.exercises[0]?.prompt;
+    const lessonExercise0 = activeLesson.exercises[0];
+    const activeExercise = practiceSession?.currentExercise ?? null;
+    const activeChallengeTitle = activeExercise?.title ?? lessonExercise0?.title;
+    const rawChallengePrompt = activeExercise?.prompt ?? lessonExercise0?.prompt ?? '';
     const activeChallengePrompt = rawChallengePrompt
-      ? rawChallengePrompt.replace(/\s*(?:\*\*)?Starter Code:?\*?\*?[\s\S]*$/i, '').trim()
+      ? extractStarterCodeAndCleanPrompt(
+          rawChallengePrompt,
+          activeExercise?.starterCode ?? lessonExercise0?.starterCode
+        ).cleanPrompt
       : undefined;
-    const activeChallengeCriteria = (
-      practiceSession?.currentExercise?.instructions ??
-      activeLesson.exercises[0]?.acceptanceCriteria ??
-      []
-    ).filter((item) => !/^partial credit:/i.test(item.trim()));
+    const activeChallengeCriteria = splitStructuredCriteria(
+      (activeExercise?.instructions ?? lessonExercise0?.acceptanceCriteria ?? []).filter(
+        (item) => !/^partial credit:/i.test(item.trim())
+      )
+    );
+    const activeTargetSignature =
+      activeExercise?.targetSignature ?? lessonExercise0?.targetSignature;
+    const activeExpectedExamples =
+      activeExercise?.expectedExamples ?? lessonExercise0?.expectedExamples ?? [];
+    const isSetupCheck = Boolean(
+      activeExercise?.options?.some((o) => o.id === 'setup_completed')
+    );
+    const practiceActions = getPracticeActionState(practiceSession);
+    const revealedHints = activeExercise?.revealedHints ?? [];
+    const totalHintsAvailable =
+      activeExercise?.totalHintsAvailable ?? lessonExercise0?.hints.length ?? 0;
+
+    const leadMotivation = activeLesson.motivation?.trim();
+    const introParagraph =
+      leadMotivation && leadMotivation.length > 0
+        ? leadMotivation
+        : activeLesson.objectives[0]?.statement;
+
+    const hasMoreContext =
+      presentation.hasTradeoffs ||
+      presentation.hasDeepDiveContent ||
+      presentation.hasDiagram;
+
+    const contextLabels: string[] = [
+      ...(presentation.hasTradeoffs ? ['Comparison & Trade-offs'] : []),
+      ...(activeLesson.internalMechanics?.trim() ? ['Step-by-Step'] : []),
+      ...((activeLesson.commonMistakes?.length ?? 0) > 0 ? ['Common Pitfalls'] : []),
+      ...(presentation.hasDiagram ? ['Flow Diagram'] : []),
+    ];
 
     return (
       <div className="space-y-7">
@@ -1339,31 +1385,28 @@ export function ClassroomView({
             </div>
           )}
 
-        {/* Goal / Lead Summary */}
-        {activeLesson.objectives.length > 0 && (
-          <div className="space-y-1.5">
-            <h2 className="font-display text-lg font-bold text-white tracking-tight">
-              {activeLesson.title}
-            </h2>
-            <p className="text-sm text-slate-300 leading-relaxed">
-              {activeLesson.objectives[0].statement}
-            </p>
-          </div>
-        )}
-
-        {/* Plain-English Overview */}
-        <div className="space-y-3">
-          {activeLesson.motivation && (
-            <RichText text={activeLesson.motivation} />
+        {/* 1. Concise Introduction (1-2 sentences + focused concept explanation) */}
+        <div className="space-y-2.5">
+          <h2 className="font-display text-lg font-bold text-white tracking-tight">
+            {activeLesson.title}
+          </h2>
+          {introParagraph && (
+            <div className="text-sm text-slate-300 leading-relaxed">
+              <RichText text={introParagraph} />
+            </div>
           )}
-          <RichText text={activeLesson.conceptualExplanation} />
+          {activeLesson.conceptualExplanation?.trim() && (
+            <div className="pt-1">
+              <RichText text={activeLesson.conceptualExplanation} />
+            </div>
+          )}
         </div>
 
-        {/* Inline Step-by-Step Examples with SkillForge numbered step badges */}
-        {presentation.hasCodeExamples && (
-          <div className="space-y-7 pt-2">
-            {activeLesson.codeExamples.map((ex, idx) => (
-              <div key={ex.id ?? idx} className="space-y-2.5">
+        {/* 2. Progressive Examples (2-4 examples, subject-neutral) */}
+        {presentation.hasCodeExamples ? (
+          <div className="space-y-6 pt-1">
+            {activeLesson.codeExamples.slice(0, 4).map((ex, idx) => (
+              <div key={ex.id ?? idx} className="space-y-2">
                 <div className="flex items-center gap-2.5">
                   <span className="px-1.5 py-0.5 rounded bg-cyan-500/12 border border-cyan-400/25 font-mono text-[10px] font-semibold text-cyan-300 shrink-0">
                     {String(idx + 1).padStart(2, '0')}
@@ -1386,81 +1429,145 @@ export function ClassroomView({
               </div>
             ))}
           </div>
-        )}
-
-        {/* Clean Comparison Table (Dometrain style, e.g. Generic Methods vs Generic Classes) */}
-        {presentation.hasTradeoffs && (
-          <div className="pt-5 border-t border-white/8 space-y-3">
-            <h3 className="font-display text-base font-semibold text-white">
-              Comparison &amp; Trade-offs
-            </h3>
-            <div className="rounded-lg border border-white/10 overflow-hidden bg-[#0A0E17]">
-              <table className="w-full text-left text-xs border-collapse">
-                <thead>
-                  <tr className="bg-white/[0.04] border-b border-white/10 text-slate-300">
-                    <th className="py-2.5 px-3 font-semibold">Approach</th>
-                    <th className="py-2.5 px-3 font-semibold">Strengths</th>
-                    <th className="py-2.5 px-3 font-semibold">Best Used When</th>
-                  </tr>
-                </thead>
-                <tbody className="divide-y divide-white/8 text-slate-300">
-                  {activeLesson.tradeoffsAndAlternatives.map((row, idx) => (
-                    <tr key={idx}>
-                      <td className="py-2.5 px-3 font-medium text-white align-top">
-                        {row.approach}
-                      </td>
-                      <td className="py-2.5 px-3 align-top leading-relaxed">
-                        {row.pros}
-                      </td>
-                      <td className="py-2.5 px-3 align-top leading-relaxed">
-                        {row.whenToUse}
-                      </td>
-                    </tr>
-                  ))}
-                </tbody>
-              </table>
+        ) : (
+          activeLesson.practicalDemonstration?.trim() && (
+            <div className="rounded-xl border border-white/10 bg-[#0C1018] p-4 space-y-2">
+              <div className="text-xs font-semibold uppercase tracking-wider text-cyan-300">
+                Worked Walkthrough
+              </div>
+              <RichText text={activeLesson.practicalDemonstration} />
             </div>
-          </div>
+          )
         )}
 
-        {/* Deep Dive, Flow Diagram & Pitfalls rendered inline as core lesson content */}
-        {renderDeepDiveSections(true)}
-
-        {/* SkillForge Forge Deliverable Callout */}
+        {/* 3. Clear Transition into Your Task + Numbered Steps + Signature + Expected I/O + Collapsible Hints */}
         {activeChallengePrompt && (
-          <div className="rounded-r-xl border border-cyan-400/20 border-l-2 border-l-cyan-400 bg-cyan-500/[0.04] p-4 space-y-2.5">
-            <div className="flex flex-wrap items-center justify-between gap-2">
-              <div className="flex items-center gap-2">
+          <div
+            data-testid="lesson-your-task"
+            className="pt-5 border-t border-white/10 space-y-4"
+          >
+            <div className="space-y-1.5">
+              <div className="flex flex-wrap items-center gap-2">
                 <span className="px-2 py-0.5 rounded-full bg-cyan-500/15 border border-cyan-400/30 text-[10px] font-semibold uppercase tracking-wider text-cyan-300">
-                  {practiceSession?.currentExercise?.options?.some(
-                    (o) => o.id === 'setup_completed'
-                  )
-                    ? 'Setup Check'
-                    : 'Forge Task'}
+                  {isSetupCheck ? 'Setup Check' : 'Your Task'}
                 </span>
                 {activeChallengeTitle && (
-                  <h3 className="font-display text-sm font-semibold text-white">
+                  <h3 className="font-display text-base font-semibold text-white">
                     {activeChallengeTitle}
                   </h3>
                 )}
               </div>
+              <p className="text-sm text-slate-200 leading-relaxed">
+                {renderInline(activeChallengePrompt)}
+              </p>
             </div>
-            <p className="text-sm text-slate-200 leading-relaxed">
-              {renderInline(activeChallengePrompt)}
-            </p>
+
             {activeChallengeCriteria.length > 0 && (
-              <ul className="space-y-1.5 text-xs text-slate-300 list-disc pl-5">
+              <ol className="space-y-2 text-sm text-slate-200 list-none pl-0">
                 {activeChallengeCriteria.map((criterion, idx) => (
-                  <li key={idx} className="leading-relaxed">
-                    {renderInline(criterion)}
+                  <li key={idx} className="flex items-start gap-2.5 leading-relaxed">
+                    <span className="mt-0.5 w-5 h-5 rounded-full bg-white/[0.06] border border-white/12 flex items-center justify-center text-[11px] font-mono text-cyan-300 shrink-0">
+                      {idx + 1}
+                    </span>
+                    <span>{renderInline(criterion)}</span>
                   </li>
                 ))}
-              </ul>
+              </ol>
+            )}
+
+            {!isSetupCheck && activeTargetSignature && (
+              <div className="space-y-1.5" data-testid="lesson-target-signature">
+                <div className="text-xs font-semibold text-slate-300">
+                  Target Signature
+                </div>
+                <pre className="p-3 rounded-lg bg-[#0B0F17] border border-white/10 font-mono text-xs text-cyan-200 overflow-x-auto">
+                  {activeTargetSignature}
+                </pre>
+              </div>
+            )}
+
+            {!isSetupCheck && activeExpectedExamples.length > 0 && (
+              <div className="space-y-1.5" data-testid="lesson-expected-results">
+                <div className="text-xs font-semibold text-slate-300">
+                  Expected Results
+                </div>
+                <div className="p-3 rounded-lg bg-[#0B0F17] border border-white/10 font-mono text-xs space-y-1.5 overflow-x-auto">
+                  {activeExpectedExamples.map((ex, idx) => (
+                    <div key={idx} className="flex flex-wrap items-baseline gap-2">
+                      <span className="text-cyan-300">{ex.input}</span>
+                      <span className="text-slate-500">-&gt;</span>
+                      <span className="text-emerald-300">{ex.output}</span>
+                    </div>
+                  ))}
+                </div>
+              </div>
+            )}
+
+            {totalHintsAvailable > 0 && (
+              <div
+                data-testid="lesson-task-hints"
+                className="rounded-lg border border-white/10 bg-[#0C1018] overflow-hidden"
+              >
+                <button
+                  type="button"
+                  onClick={() => setHintsOpen((v) => !v)}
+                  className="w-full px-3.5 py-2.5 flex items-center justify-between gap-2 text-xs font-medium text-slate-200 hover:bg-white/[0.03] transition-colors"
+                >
+                  <span className="inline-flex items-center gap-2">
+                    <Lightbulb className="w-3.5 h-3.5 text-amber-400" />
+                    <span>Hints</span>
+                    <span className="px-1.5 py-0.5 rounded bg-white/[0.06] text-[10px] font-mono text-slate-300">
+                      {revealedHints.length}/{totalHintsAvailable}
+                    </span>
+                  </span>
+                  <ChevronDown
+                    className={`w-3.5 h-3.5 text-slate-400 transition-transform ${
+                      hintsOpen ? 'rotate-180' : ''
+                    }`}
+                  />
+                </button>
+                {hintsOpen && (
+                  <div className="px-3.5 pb-3 pt-1 border-t border-white/8 space-y-2.5 text-xs">
+                    {revealedHints.length > 0 ? (
+                      revealedHints.map((h) => (
+                        <div
+                          key={h.level}
+                          className="p-2.5 rounded-md border border-amber-500/20 bg-amber-500/[0.06] text-amber-100 leading-relaxed"
+                        >
+                          <span className="font-semibold text-amber-300">
+                            Hint {h.level}:{' '}
+                          </span>
+                          {h.guidance}
+                        </div>
+                      ))
+                    ) : (
+                      <p className="text-slate-400">
+                        Need a nudge? Reveal progressive hints one step at a time. Using a hint is recorded in attempt provenance.
+                      </p>
+                    )}
+                    {practiceActions.canRequestHint && (
+                      <button
+                        type="button"
+                        disabled={practiceBusyAction !== null}
+                        onClick={() => void handleRequestPracticeHint(false)}
+                        className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-md border border-amber-400/30 bg-amber-500/10 hover:bg-amber-500/20 disabled:opacity-50 text-amber-200 font-medium"
+                      >
+                        <Lightbulb className="w-3 h-3" />
+                        <span>
+                          {practiceBusyAction === 'hint'
+                            ? 'Revealing Hint...'
+                            : `Reveal Hint ${revealedHints.length + 1} of ${totalHintsAvailable}`}
+                        </span>
+                      </button>
+                    )}
+                  </div>
+                )}
+              </div>
             )}
           </div>
         )}
 
-        {/* Key Takeaway */}
+        {/* 4. Key Takeaway */}
         <div className="pt-5 border-t border-white/8 space-y-1.5">
           <h3 className="font-display text-sm font-semibold text-white">
             Key Takeaway
@@ -1469,6 +1576,77 @@ export function ClassroomView({
             {activeLesson.summary}
           </p>
         </div>
+
+        {/* 5. Supplementary Educational Content inside Optional More Context Accordion */}
+        {hasMoreContext && (
+          <div
+            data-testid="lesson-more-context"
+            className="rounded-xl border border-white/10 bg-[#0A0E17] overflow-hidden"
+          >
+            <button
+              type="button"
+              aria-expanded={moreContextOpen}
+              onClick={() => setMoreContextOpen((v) => !v)}
+              className="w-full px-4 py-3 flex items-center justify-between gap-3 text-left hover:bg-white/[0.03] transition-colors"
+            >
+              <div className="space-y-0.5 min-w-0">
+                <div className="text-xs font-semibold text-slate-200">
+                  More Context
+                </div>
+                {contextLabels.length > 0 && (
+                  <div className="text-[11px] text-slate-400 truncate">
+                    {contextLabels.join(' · ')}
+                  </div>
+                )}
+              </div>
+              <ChevronDown
+                className={`w-4 h-4 text-slate-400 shrink-0 transition-transform ${
+                  moreContextOpen ? 'rotate-180' : ''
+                }`}
+              />
+            </button>
+
+            {moreContextOpen && (
+              <div className="px-4 pb-5 pt-2 border-t border-white/8 space-y-6">
+                {presentation.hasTradeoffs && (
+                  <div className="space-y-3">
+                    <h3 className="font-display text-sm font-semibold text-white">
+                      Comparison &amp; Trade-offs
+                    </h3>
+                    <div className="rounded-lg border border-white/10 overflow-hidden bg-[#080B12]">
+                      <table className="w-full text-left text-xs border-collapse">
+                        <thead>
+                          <tr className="bg-white/[0.04] border-b border-white/10 text-slate-300">
+                            <th className="py-2.5 px-3 font-semibold">Approach</th>
+                            <th className="py-2.5 px-3 font-semibold">Strengths</th>
+                            <th className="py-2.5 px-3 font-semibold">Best Used When</th>
+                          </tr>
+                        </thead>
+                        <tbody className="divide-y divide-white/8 text-slate-300">
+                          {activeLesson.tradeoffsAndAlternatives.map((row, idx) => (
+                            <tr key={idx}>
+                              <td className="py-2.5 px-3 font-medium text-white align-top">
+                                {row.approach}
+                              </td>
+                              <td className="py-2.5 px-3 align-top leading-relaxed">
+                                {row.pros}
+                              </td>
+                              <td className="py-2.5 px-3 align-top leading-relaxed">
+                                {row.whenToUse}
+                              </td>
+                            </tr>
+                          ))}
+                        </tbody>
+                      </table>
+                    </div>
+                  </div>
+                )}
+
+                {renderDeepDiveSections(true)}
+              </div>
+            )}
+          </div>
+        )}
 
         {activeLesson.resources.length > 0 && (
           <div className="pt-4 border-t border-white/8 space-y-2">

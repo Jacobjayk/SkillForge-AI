@@ -1,6 +1,11 @@
 import { ThinkingLevel, Type } from '@google/genai';
 import { z } from 'zod';
-import type { Lesson, LearningPath, Module } from '../../../shared/types';
+import type { LabLanguage, Lesson, LearningPath, Module } from '../../../shared/types';
+import {
+  extractAndNormalizeChallengeTask,
+  repairStarterCode,
+  validateStarterCodeSyntax,
+} from '../../adaptive/challengeContract';
 import {
   isCliCommandLesson,
   isSetupConfirmationLesson,
@@ -74,11 +79,24 @@ export const EnrichedLessonSchema = z.object({
         prompt: z.string().trim().min(10).max(3000),
         starterCode: z.string().max(4000),
         language: z.string().trim().max(60),
+        targetSignature: z.string().trim().max(300).optional(),
+        expectedExamples: z
+          .array(
+            z.object({
+              input: z.string().trim().min(1).max(300),
+              output: z.string().trim().min(1).max(400),
+              description: z.string().trim().max(240).optional(),
+            })
+          )
+          .max(4)
+          .optional(),
         acceptanceCriteria: z
           .array(z.string().trim().min(4).max(400))
           .min(1)
           .max(8),
         hints: z.array(z.string().trim().min(4).max(400)).min(1).max(6),
+        referenceSolution: z.string().max(4000).optional(),
+        sandboxTestCode: z.string().max(4000).optional(),
       })
     )
     .min(1)
@@ -125,6 +143,13 @@ STRICT ANTI-JARGON & HUMAN-TEACHER RULES (CRITICAL):
 - DECODE EVERY SYMBOL & ABBREVIATION: Format "Key Terms & Syntax Decoded:" strictly as separate markdown bullet lines (\`- **Term**: plain explanation\`), NEVER as curly-brace blobs like \`{Term1:desc1;Term2:desc2}\`.
 - ALIGN 100% WITH THE CHALLENGE: Every single concept, import, parameter, and error type required to complete the lesson's exercise MUST be explicitly taught and demonstrated in the examples BEFORE the learner attempts the challenge.
 - NEVER paste starter code inside \`exercise.prompt\` — put starter code ONLY in \`starterCode\`.
+- LESSON-SPECIFIC & CLEAN STARTER CODE RULES:
+  * Every coding exercise MUST be specific to THIS lesson's title — zero unrelated imports (do NOT import unused HTTPException/BaseModel/Field), classes, or generic placeholder TODOs.
+  * Every TODO inside \`starterCode\` MUST be a valid single-line language comment (\`# TODO (Step 1/N): ...\` for Python or \`// TODO (Step 1/N): ...\` for JS/TS/Go/C#). NEVER place raw multiline prose or \`- \` bullet lines outside comments!
+  * Starter code MUST parse/compile cleanly with valid indentation and exact function/route/class signatures matching the task.
+  * Use modern \`datetime.now(timezone.utc)\` in Python (never deprecated \`datetime.utcnow()\`).
+  * Emit atomic single-line \`acceptanceCriteria\` array items (one check per array element, never cram multiple \`- \` bullets into one string).
+  * Include explicit \`targetSignature\`, 2 concrete \`expectedExamples\` (\`input\` and \`output\`), and a complete server-private \`referenceSolution\` for coding challenges.
 - VALID JSON OUTPUT: Emit standard JSON strings (never double-escape newlines as literal \`\\\\n\` inside code blocks).
 
 Pedagogical & Domain Standards:
@@ -299,11 +324,26 @@ Pedagogical & Domain Standards:
                     prompt: { type: Type.STRING },
                     starterCode: { type: Type.STRING },
                     language: { type: Type.STRING },
+                    targetSignature: { type: Type.STRING },
+                    expectedExamples: {
+                      type: Type.ARRAY,
+                      items: {
+                        type: Type.OBJECT,
+                        properties: {
+                          input: { type: Type.STRING },
+                          output: { type: Type.STRING },
+                          description: { type: Type.STRING },
+                        },
+                        required: ['input', 'output'],
+                      },
+                    },
                     acceptanceCriteria: {
                       type: Type.ARRAY,
                       items: { type: Type.STRING },
                     },
                     hints: { type: Type.ARRAY, items: { type: Type.STRING } },
+                    referenceSolution: { type: Type.STRING },
+                    sandboxTestCode: { type: Type.STRING },
                   },
                   required: [
                     'title',
@@ -359,6 +399,29 @@ Pedagogical & Domain Standards:
       });
       if (!hasValidEdge) {
         return 'diagram.edges must reference valid node IDs from diagram.nodes.';
+      }
+      if (!nonCodeFormat && !isSetupLesson) {
+        const primary = data.exercises[0];
+        if (primary) {
+          const langRaw = (primary.language || 'python').trim().toLowerCase();
+          const labLang: LabLanguage =
+            langRaw === 'typescript' || langRaw === 'ts'
+              ? 'typescript'
+              : langRaw === 'javascript' || langRaw === 'js'
+                ? 'javascript'
+                : langRaw === 'go'
+                  ? 'go'
+                  : langRaw === 'csharp' || langRaw === 'c#'
+                    ? 'csharp'
+                    : 'python';
+          const repaired = repairStarterCode(primary.starterCode ?? '', labLang);
+          if (repaired.length > 0) {
+            const check = validateStarterCodeSyntax(repaired, labLang);
+            if (!check.valid) {
+              return `exercises[0].starterCode failed ${labLang} syntax check: ${check.errors.join('; ')}`;
+            }
+          }
+        }
       }
       return null;
     },
@@ -416,6 +479,112 @@ Pedagogical & Domain Standards:
     })
     .filter((e) => nodeIds.has(e.from) && nodeIds.has(e.to));
 
+  const normalizeExercise = (
+    exe: (typeof enriched.exercises)[number],
+    idx: number
+  ): import('../../../shared/types').Exercise => {
+    if (isSetupLesson && idx === 0) {
+      const normalizedSetup = extractAndNormalizeChallengeTask({
+        prompt: exe.prompt,
+        acceptanceCriteria: exe.acceptanceCriteria,
+      });
+      return {
+        id: `exe-${stamp}-${idx}`,
+        lessonId: params.lesson.id,
+        title: `Setup Check: ${params.lesson.title}`,
+        type: 'guided' as const,
+        prompt: normalizedSetup.prompt,
+        acceptanceCriteria: normalizedSetup.instructions,
+        hints: exe.hints,
+        options: SETUP_CONFIRMATION_OPTIONS.map((o) => ({ ...o })),
+        correctOptionIds: [SETUP_CONFIRMATION_OPTION_IDS.completed],
+        verificationMode: 'deterministic_js' as const,
+        responseFormat: 'multiple_choice' as const,
+        evaluationStrategy: 'deterministic_objective' as const,
+      };
+    }
+
+    const treatAsCode = !nonCodeFormat && !isSetupLesson;
+    const rawLang = (exe.language || 'python').trim().toLowerCase();
+    const labLang: LabLanguage =
+      rawLang === 'typescript' || rawLang === 'ts'
+        ? 'typescript'
+        : rawLang === 'javascript' || rawLang === 'js'
+          ? 'javascript'
+          : rawLang === 'go'
+            ? 'go'
+            : rawLang === 'csharp' || rawLang === 'c#'
+              ? 'csharp'
+              : 'python';
+
+    const normalized = extractAndNormalizeChallengeTask({
+      prompt: exe.prompt,
+      starterCode: isSetupLesson ? undefined : exe.starterCode,
+      acceptanceCriteria: exe.acceptanceCriteria,
+      targetSignature: exe.targetSignature,
+      expectedExamples: exe.expectedExamples,
+      language: treatAsCode ? labLang : undefined,
+      executionMode:
+        treatAsCode && ['javascript', 'typescript', 'python'].includes(labLang)
+          ? 'sandbox'
+          : 'rubric_fallback',
+    });
+
+    if (treatAsCode && normalized.starterCode) {
+      const syntaxCheck = validateStarterCodeSyntax(normalized.starterCode, labLang);
+      if (!syntaxCheck.valid) {
+        throw new Error(
+          `Generated coding starter code for "${exe.title}" failed syntax validation: ${syntaxCheck.errors.join('; ')}`
+        );
+      }
+    }
+
+    return {
+      id: `exe-${stamp}-${idx}`,
+      lessonId: params.lesson.id,
+      title: exe.title,
+      type: exe.type,
+      prompt: normalized.prompt,
+      ...(treatAsCode && normalized.starterCode
+        ? { starterCode: normalized.starterCode, language: labLang }
+        : !isSetupLesson && exe.language
+          ? { language: exe.language }
+          : {}),
+      ...(treatAsCode && normalized.targetSignature
+        ? { targetSignature: normalized.targetSignature }
+        : {}),
+      ...(normalized.expectedExamples
+        ? { expectedExamples: normalized.expectedExamples }
+        : {}),
+      ...(normalized.testCases.length > 0 ? { testCases: normalized.testCases } : {}),
+      ...(normalized.todoLocations.length > 0
+        ? { todoLocations: normalized.todoLocations }
+        : {}),
+      ...(normalized.runtimeRequirements
+        ? { runtimeRequirements: normalized.runtimeRequirements }
+        : {}),
+      acceptanceCriteria: normalized.instructions,
+      hints: exe.hints,
+      ...(exe.referenceSolution?.trim()
+        ? { referenceSolution: exe.referenceSolution.trim() }
+        : {}),
+      ...(exe.sandboxTestCode?.trim()
+        ? { sandboxTestCode: exe.sandboxTestCode.trim() }
+        : {}),
+      verificationMode: (treatAsCode ? 'sandbox_execution' : 'ai_rubric') as
+        | 'sandbox_execution'
+        | 'ai_rubric',
+      ...(treatAsCode
+        ? {
+            responseFormat: (exe.type === 'debugging'
+              ? 'debugging'
+              : 'code_writing') as 'debugging' | 'code_writing',
+            evaluationStrategy: 'sandbox_execution' as const,
+          }
+        : {}),
+    };
+  };
+
   const stamp = Date.now();
   return {
     ...params.lesson,
@@ -444,87 +613,62 @@ Pedagogical & Domain Standards:
     practicalDemonstration: enriched.practicalDemonstration,
     exercises: (() => {
       const existing0 = params.lesson.exercises[0];
-      const existing0WasPendingOrWritten =
-        existing0 &&
-        (params.lesson.generatedByModel === 'outline_pending_expansion' ||
-          (!nonCodeFormat &&
-            existing0.responseFormat === 'short_written' &&
-            !existing0.starterCode?.trim()));
+      const existing0BrokenOrMissing =
+        !existing0 ||
+        params.lesson.generatedByModel === 'outline_pending_expansion' ||
+        (!nonCodeFormat &&
+          (existing0.responseFormat === 'short_written' ||
+            !existing0.starterCode?.trim() ||
+            existing0.starterCode.includes('async def __main__') ||
+            !validateStarterCodeSyntax(
+              repairStarterCode(existing0.starterCode, 'python'),
+              (existing0.language as LabLanguage) || 'python'
+            ).valid));
 
-      if (existing0 && !existing0WasPendingOrWritten && !isSetupLesson) {
+      if (existing0 && !existing0BrokenOrMissing && !isSetupLesson) {
+        const primaryEnriched = enriched.exercises[0]
+          ? normalizeExercise(enriched.exercises[0], 0)
+          : null;
+        const repairedExisting = extractAndNormalizeChallengeTask({
+          prompt: existing0.prompt,
+          starterCode: existing0.starterCode,
+          acceptanceCriteria: existing0.acceptanceCriteria,
+          targetSignature: existing0.targetSignature ?? primaryEnriched?.targetSignature,
+          expectedExamples: existing0.expectedExamples ?? primaryEnriched?.expectedExamples,
+          testCases: existing0.testCases,
+          language: existing0.language as LabLanguage | undefined,
+        });
         return [
           {
             ...existing0,
-            starterCode:
-              existing0.starterCode?.trim() ||
-              enriched.exercises[0]?.starterCode ||
-              undefined,
-          },
-          ...enriched.exercises.slice(1).map((exe, i) => ({
-            id: `exe-${stamp}-${i + 1}`,
-            lessonId: params.lesson.id,
-            title: exe.title,
-            type: exe.type,
-            prompt: exe.prompt,
-            starterCode: exe.starterCode,
-            language: exe.language,
-            acceptanceCriteria: exe.acceptanceCriteria,
-            hints: exe.hints,
-            verificationMode: (!nonCodeFormat ? 'sandbox_execution' : 'ai_rubric') as
-              | 'sandbox_execution'
-              | 'ai_rubric',
-            ...(!nonCodeFormat
-              ? {
-                  responseFormat: (exe.type === 'debugging'
-                    ? 'debugging'
-                    : 'code_writing') as 'debugging' | 'code_writing',
-                  evaluationStrategy: 'sandbox_execution' as const,
-                }
+            prompt: repairedExisting.prompt,
+            acceptanceCriteria: repairedExisting.instructions,
+            ...(repairedExisting.starterCode
+              ? { starterCode: repairedExisting.starterCode }
+              : primaryEnriched?.starterCode
+                ? { starterCode: primaryEnriched.starterCode }
+                : {}),
+            ...(repairedExisting.targetSignature
+              ? { targetSignature: repairedExisting.targetSignature }
               : {}),
-          })),
+            ...(repairedExisting.expectedExamples
+              ? { expectedExamples: repairedExisting.expectedExamples }
+              : {}),
+            ...(repairedExisting.testCases.length > 0
+              ? { testCases: repairedExisting.testCases }
+              : {}),
+            ...(repairedExisting.todoLocations.length > 0
+              ? { todoLocations: repairedExisting.todoLocations }
+              : {}),
+            ...(repairedExisting.runtimeRequirements
+              ? { runtimeRequirements: repairedExisting.runtimeRequirements }
+              : {}),
+          },
+          ...enriched.exercises.slice(1).map((exe, i) => normalizeExercise(exe, i + 1)),
         ];
       }
 
-      return enriched.exercises.map((exe, i) => {
-        if (isSetupLesson && i === 0) {
-          return {
-            id: `exe-${stamp}-${i}`,
-            lessonId: params.lesson.id,
-            title: `Setup Check: ${params.lesson.title}`,
-            type: 'guided' as const,
-            prompt: exe.prompt,
-            acceptanceCriteria: exe.acceptanceCriteria,
-            hints: exe.hints,
-            options: SETUP_CONFIRMATION_OPTIONS.map((o) => ({ ...o })),
-            correctOptionIds: [SETUP_CONFIRMATION_OPTION_IDS.completed],
-            verificationMode: 'deterministic_js' as const,
-            responseFormat: 'multiple_choice' as const,
-            evaluationStrategy: 'deterministic_objective' as const,
-          };
-        }
-        const treatAsCode = !nonCodeFormat && !isSetupLesson;
-        return {
-          id: `exe-${stamp}-${i}`,
-          lessonId: params.lesson.id,
-          title: exe.title,
-          type: exe.type,
-          prompt: exe.prompt,
-          ...(isSetupLesson ? {} : { starterCode: exe.starterCode, language: exe.language }),
-          acceptanceCriteria: exe.acceptanceCriteria,
-          hints: exe.hints,
-          verificationMode: (treatAsCode ? 'sandbox_execution' : 'ai_rubric') as
-            | 'sandbox_execution'
-            | 'ai_rubric',
-          ...(treatAsCode
-            ? {
-                responseFormat: (exe.type === 'debugging'
-                  ? 'debugging'
-                  : 'code_writing') as 'debugging' | 'code_writing',
-                evaluationStrategy: 'sandbox_execution' as const,
-              }
-            : {}),
-        };
-      });
+      return enriched.exercises.map((exe, i) => normalizeExercise(exe, i));
     })(),
     summary: enriched.summary,
     acceptanceCriteria: enriched.acceptanceCriteria,

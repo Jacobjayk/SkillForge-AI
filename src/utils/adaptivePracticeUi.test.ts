@@ -13,6 +13,7 @@ import {
   isObjectivePracticeFormat,
   makePracticeClientRequestId,
   pickPreferredPracticeSession,
+  resolveChallengeEditorState,
 } from './adaptivePracticeUi';
 
 function makePublicSession(
@@ -177,4 +178,129 @@ test('getPracticeActionState enforces valid submit, hint, worked solution, next,
   assert.ok(meta.includes('Applied Practice'));
   assert.ok(meta.includes('Intermediate'));
   assert.ok(makePracticeClientRequestId('p').startsWith('p-'));
+});
+
+test('resolveChallengeEditorState handles initial entry, submitted lock + draft preservation, Edit & Retry unlock, refresh, and busy locking', () => {
+  const starter = 'def health():\n    pass';
+  const submittedCode = 'def health():\n    return {"status": "ok"}';
+
+  const initialSession = makePublicSession({
+    currentExerciseSubmitted: false,
+    currentExercise: {
+      id: 'lesson-chal-1',
+      mode: 'guided',
+      difficulty: 'Beginner',
+      format: 'code_writing',
+      title: 'Health Route',
+      prompt: 'Implement health',
+      instructions: ['Return ok'],
+      starterCode: starter,
+      codeLanguage: 'python',
+      estimatedMinutes: 8,
+      targetCompetencyId: 'c1',
+      targetCompetencyCode: 'FA-1',
+      targetCompetencyTitle: 'FastAPI',
+      selectionRationale: 'test',
+      totalHintsAvailable: 1,
+      revealedHints: [],
+      workedSolutionRevealed: false,
+      generatedAt: '2026-12-01T00:00:00Z',
+    },
+  });
+
+  // 1. Initial load: editable with starter code
+  const state1 = resolveChallengeEditorState({
+    session: initialSession,
+    savedDraft: null,
+    busy: false,
+  });
+  assert.equal(state1.isLockedSubmitted, false);
+  assert.equal(state1.isReadOnly, false);
+  assert.equal(state1.initialCode, starter);
+  assert.equal(state1.primaryActionLabel, 'Submit');
+
+  // 2. After submission (and refresh where savedDraft was cleared): locked read-only AND displays submitted code
+  const submittedSession = makePublicSession({
+    ...initialSession,
+    currentExerciseSubmitted: true,
+    version: 2,
+    attempts: [
+      {
+        id: 'att-code-1',
+        exerciseId: 'lesson-chal-1',
+        exerciseTitle: 'Health Route',
+        mode: 'guided',
+        difficulty: 'Beginner',
+        format: 'code_writing',
+        targetCompetencyId: 'c1',
+        promptSummary: 'Implement health',
+        patternFingerprint: 'fp',
+        submission: { codeResponse: submittedCode },
+        assistanceLevel: 'independent',
+        hintsUsedCount: 0,
+        workedSolutionViewedBeforeSubmit: false,
+        evaluation: {
+          outcome: 'partially_correct',
+          scorePercent: 70,
+          passed: false,
+          verificationMethod: 'ai_advisory_unexecuted',
+          feedbackSummary: 'Add timestamp',
+          criterionResults: [],
+          reasoningGaps: [],
+          detectedMisconceptions: [],
+          suggestedNextSteps: [],
+          explanation: 'Exp',
+          referenceSolution: 'Ref',
+          evaluatedAt: '2026-12-01T00:01:00Z',
+        },
+        evidenceRecorded: true,
+        evidenceReason: 'Recorded',
+        misconceptionIdsRecorded: [],
+        submittedAt: '2026-12-01T00:01:00Z',
+      },
+    ],
+  });
+
+  const state2 = resolveChallengeEditorState({
+    session: submittedSession,
+    savedDraft: null,
+    busy: false,
+  });
+  assert.equal(state2.isLockedSubmitted, true);
+  assert.equal(state2.isReadOnly, true);
+  assert.equal(state2.initialCode, submittedCode);
+  assert.equal(state2.attemptNumber, 1);
+  assert.equal(state2.latestOutcome, 'partially_correct');
+  assert.equal(state2.primaryActionLabel, 'Edit & Retry');
+
+  // 3. Clicking Edit & Retry -> backend sets id `-retry-2`, currentExerciseSubmitted=false
+  const retryingSession: PracticeSessionPublic = {
+    ...submittedSession,
+    currentExerciseSubmitted: false,
+    version: 3,
+    currentExercise: {
+      ...submittedSession.currentExercise!,
+      id: 'lesson-chal-1-retry-2',
+    },
+  };
+
+  const state3 = resolveChallengeEditorState({
+    session: retryingSession,
+    savedDraft: null,
+    busy: false,
+  });
+  assert.equal(state3.isLockedSubmitted, false);
+  assert.equal(state3.isReadOnly, false);
+  assert.equal(state3.initialCode, submittedCode);
+  assert.equal(state3.primaryActionLabel, 'Submit');
+
+  // 4. Busy in-flight state keeps editor temporarily read-only without showing submitted lock
+  const state4 = resolveChallengeEditorState({
+    session: retryingSession,
+    savedDraft: { code: 'def health():\n    return {"status": "ok", "ts": "now"}' },
+    busy: true,
+  });
+  assert.equal(state4.isLockedSubmitted, false);
+  assert.equal(state4.isReadOnly, true);
+  assert.ok(state4.initialCode.includes('"ts": "now"'));
 });

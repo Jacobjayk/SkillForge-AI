@@ -26,6 +26,13 @@ import {
   SETUP_CONFIRMATION_OPTION_IDS,
   SETUP_CONFIRMATION_OPTIONS,
 } from '../../adaptive/practiceSelector';
+import {
+  extractAndNormalizeChallengeTask,
+  repairStarterCode,
+  validateAndPrepareStarterCode,
+  validateStarterCodeSyntax,
+} from '../../adaptive/challengeContract';
+import type { LabLanguage } from '../../../shared/types';
 
 const INSTRUCTIONAL_FORMATS = [
   'coding_and_debugging',
@@ -850,6 +857,20 @@ function normalizeExpandedModulePayload(raw: unknown): unknown {
             [`Start by reviewing the core contract in ${title}`],
             6
           ),
+          ...(typeof l.exerciseTargetSignature === 'string' && l.exerciseTargetSignature.trim()
+            ? { exerciseTargetSignature: l.exerciseTargetSignature.trim() }
+            : {}),
+          ...(Array.isArray(l.exerciseExpectedExamples)
+            ? { exerciseExpectedExamples: l.exerciseExpectedExamples }
+            : {}),
+          ...(typeof l.exerciseReferenceSolution === 'string' &&
+          l.exerciseReferenceSolution.trim()
+            ? { exerciseReferenceSolution: l.exerciseReferenceSolution.trim() }
+            : {}),
+          ...(typeof l.exerciseSandboxTestCode === 'string' &&
+          l.exerciseSandboxTestCode.trim()
+            ? { exerciseSandboxTestCode: l.exerciseSandboxTestCode.trim() }
+            : {}),
           summary: ensureString(
             l.summary,
             10,
@@ -1071,6 +1092,19 @@ export const ExpandedModuleSchema = z.preprocess(
         exerciseEvaluationStrategy: z.string().trim().max(80).optional(),
         exercisePartialCreditRules: z.string().trim().max(600).optional(),
         exerciseStarterCode: z.string().max(4000).optional(),
+        exerciseTargetSignature: z.string().trim().max(300).optional(),
+        exerciseExpectedExamples: z
+          .array(
+            z.object({
+              input: z.string().trim().min(1).max(300),
+              output: z.string().trim().min(1).max(400),
+              description: z.string().trim().max(240).optional(),
+            })
+          )
+          .max(4)
+          .optional(),
+        exerciseReferenceSolution: z.string().max(4000).optional(),
+        exerciseSandboxTestCode: z.string().max(4000).optional(),
         summary: z.string().trim().min(10).max(2000),
         acceptanceCriteria: z
           .array(z.string().trim().min(4).max(400))
@@ -1225,6 +1259,14 @@ interface RawExpandedModulePayload {
     exerciseEvaluationStrategy?: string;
     exercisePartialCreditRules?: string;
     exerciseStarterCode?: string;
+    exerciseTargetSignature?: string;
+    exerciseExpectedExamples?: {
+      input: string;
+      output: string;
+      description?: string;
+    }[];
+    exerciseReferenceSolution?: string;
+    exerciseSandboxTestCode?: string;
     summary: string;
     acceptanceCriteria: string[];
   }[];
@@ -1688,6 +1730,12 @@ Strict Expansion Requirements:
        }
        - Set exerciseResponseFormat to one of: code_writing, debugging, short_written, extended_written, numerical, multiple_choice, multiple_select, scenario, architecture_decision, configuration_analysis, practical_task.
        - Set exerciseEvaluationStrategy to one of: sandbox_execution (for runnable JS/Python code), deterministic_objective, deterministic_numerical, or ai_rubric.
+       - LESSON-SPECIFIC STARTER CODE (REQUIRED for code_writing or debugging):
+         * Keep code 100% specific to THIS lesson's title — zero unrelated imports (never import unused HTTPException/BaseModel/Field), unused classes, or generic filler TODOs.
+         * Every TODO inside exerciseStarterCode MUST be a single-line comment ("# TODO (Step 1/N): ..." or "// TODO (Step 1/N): ..."). NEVER place raw multiline prose or "- " bullets outside comments!
+         * Emit atomic single-line exerciseAcceptanceCriteria items (one check per array element, never inline "- " bullet chains).
+         * Use modern datetime.now(timezone.utc) in Python (never datetime.utcnow()).
+         * Include exerciseTargetSignature, 2 concrete exerciseExpectedExamples ({input, output}), and a private exerciseReferenceSolution when writing coding tasks.
        - DOMETRAIN-STYLE GUIDED STARTER CODE (REQUIRED whenever exerciseResponseFormat is "code_writing" or "debugging"):
          * Provide realistic pre-written boilerplate in exerciseStarterCode: required imports, class/function/model signatures, type hints, and a runnable self-check block at the bottom (e.g., \`if __name__ == "__main__":\` in Python or sample calls/assertions in JS/TS) so the learner can click Run immediately.
          * Leave the core implementation incomplete with clear numbered TODO comments (e.g. \`# TODO (Step 1/3): ...\` or \`// TODO (Step 1/3): ...\`) explaining WHAT to implement without giving away the answer.
@@ -1837,6 +1885,22 @@ ${mod.lessonOutlines
                     items: { type: Type.STRING },
                   },
                   exerciseHints: { type: Type.ARRAY, items: { type: Type.STRING } },
+                  exerciseStarterCode: { type: Type.STRING },
+                  exerciseTargetSignature: { type: Type.STRING },
+                  exerciseExpectedExamples: {
+                    type: Type.ARRAY,
+                    items: {
+                      type: Type.OBJECT,
+                      properties: {
+                        input: { type: Type.STRING },
+                        output: { type: Type.STRING },
+                        description: { type: Type.STRING },
+                      },
+                      required: ['input', 'output'],
+                    },
+                  },
+                  exerciseReferenceSolution: { type: Type.STRING },
+                  exerciseSandboxTestCode: { type: Type.STRING },
                   summary: { type: Type.STRING },
                   acceptanceCriteria: {
                     type: Type.ARRAY,
@@ -1945,6 +2009,29 @@ ${mod.lessonOutlines
       for (const l of checkedLessons) {
         if (params.nonProgramming && l.format === 'coding_and_debugging') {
           return `Lesson "${l.title}" cannot use coding_and_debugging for non-programming subject "${params.subject}".`;
+        }
+        if (
+          !params.nonProgramming &&
+          l.format === 'coding_and_debugging' &&
+          !isSetupConfirmationLesson(l.title, l.exerciseTitle, l.exercisePrompt) &&
+          l.exerciseStarterCode?.trim()
+        ) {
+          const langRaw = (l.codeExampleLanguage || 'python').trim().toLowerCase();
+          const labLang: LabLanguage =
+            langRaw === 'typescript' || langRaw === 'ts'
+              ? 'typescript'
+              : langRaw === 'javascript' || langRaw === 'js'
+                ? 'javascript'
+                : langRaw === 'go'
+                  ? 'go'
+                  : langRaw === 'csharp' || langRaw === 'c#'
+                    ? 'csharp'
+                    : 'python';
+          const repaired = repairStarterCode(l.exerciseStarterCode, labLang);
+          const check = validateStarterCodeSyntax(repaired, labLang);
+          if (!check.valid) {
+            return `Lesson "${l.title}" exerciseStarterCode failed ${labLang} syntax check: ${check.errors.join('; ')}`;
+          }
         }
         const nodeIds = new Set(l.diagramNodes.map((n) => n.id));
         const labelToId = new Map(
@@ -2658,6 +2745,53 @@ export async function generateStructuredCurriculum(params: {
                       : responseFormat === 'code_writing' || responseFormat === 'debugging'
                         ? ('sandbox_execution' as const)
                         : ('ai_rubric' as const);
+                const isCodeExercise =
+                  !nonProgramming &&
+                  (responseFormat === 'code_writing' || responseFormat === 'debugging');
+                const rawCodeLang = (les.codeExampleLanguage ?? 'python').trim().toLowerCase();
+                const codeLanguage: LabLanguage | undefined = isCodeExercise
+                  ? rawCodeLang === 'typescript' || rawCodeLang === 'ts'
+                    ? 'typescript'
+                    : rawCodeLang === 'javascript' || rawCodeLang === 'js'
+                      ? 'javascript'
+                      : rawCodeLang === 'go'
+                        ? 'go'
+                        : rawCodeLang === 'csharp' || rawCodeLang === 'c#'
+                          ? 'csharp'
+                          : 'python'
+                  : undefined;
+
+                const normalizedChallenge = extractAndNormalizeChallengeTask({
+                  prompt: les.exercisePrompt,
+                  starterCode: les.exerciseStarterCode,
+                  acceptanceCriteria:
+                    les.exerciseAcceptanceCriteria?.length > 0
+                      ? les.exerciseAcceptanceCriteria
+                      : ['Meets stated architectural and operational verification criteria'],
+                  targetSignature: les.exerciseTargetSignature,
+                  expectedExamples: les.exerciseExpectedExamples,
+                  language: codeLanguage,
+                  executionMode:
+                    codeLanguage &&
+                    ['javascript', 'typescript', 'python'].includes(codeLanguage)
+                      ? 'sandbox'
+                      : 'rubric_fallback',
+                });
+
+                const validatedStarter =
+                  isCodeExercise && codeLanguage
+                    ? validateAndPrepareStarterCode({
+                        language: codeLanguage,
+                        starterCode: normalizedChallenge.starterCode,
+                        title: les.exerciseTitle,
+                        prompt: normalizedChallenge.prompt,
+                        instructions: normalizedChallenge.instructions,
+                        subject: outline.subject,
+                        lessonTitle: lesTitle,
+                        targetSignature: normalizedChallenge.targetSignature,
+                      })
+                    : null;
+
                 return {
                   id: `exe-${lesId}-0`,
                   lessonId: lesId,
@@ -2667,21 +2801,45 @@ export async function generateStructuredCurriculum(params: {
                     : responseFormat === 'debugging'
                       ? ('debugging' as const)
                       : ('guided' as const),
-                  prompt: les.exercisePrompt,
-                  ...(les.exerciseStarterCode
-                    ? { starterCode: les.exerciseStarterCode }
+                  prompt: normalizedChallenge.prompt,
+                  ...(validatedStarter?.code
+                    ? { starterCode: validatedStarter.code }
+                    : normalizedChallenge.starterCode && !nonProgramming
+                      ? { starterCode: normalizedChallenge.starterCode }
+                      : {}),
+                  ...(codeLanguage
+                    ? { language: codeLanguage }
+                    : les.codeExampleLanguage && !nonProgramming
+                      ? { language: les.codeExampleLanguage }
+                      : {}),
+                  ...(normalizedChallenge.targetSignature && !nonProgramming
+                    ? { targetSignature: normalizedChallenge.targetSignature }
                     : {}),
-                  ...(les.codeExampleLanguage && !nonProgramming
-                    ? { language: les.codeExampleLanguage }
+                  ...(normalizedChallenge.expectedExamples
+                    ? { expectedExamples: normalizedChallenge.expectedExamples }
                     : {}),
-                  acceptanceCriteria:
-                    les.exerciseAcceptanceCriteria?.length > 0
-                      ? les.exerciseAcceptanceCriteria
-                      : ['Meets stated architectural and operational verification criteria'],
+                  ...(normalizedChallenge.testCases.length > 0
+                    ? { testCases: normalizedChallenge.testCases }
+                    : {}),
+                  ...(validatedStarter && validatedStarter.todoLocations.length > 0
+                    ? { todoLocations: validatedStarter.todoLocations }
+                    : normalizedChallenge.todoLocations.length > 0
+                      ? { todoLocations: normalizedChallenge.todoLocations }
+                      : {}),
+                  ...(normalizedChallenge.runtimeRequirements
+                    ? { runtimeRequirements: normalizedChallenge.runtimeRequirements }
+                    : {}),
+                  acceptanceCriteria: normalizedChallenge.instructions,
                   hints:
                     les.exerciseHints?.length > 0
                       ? les.exerciseHints
                       : ['Break the requirement down into verifiable inputs and failure modes.'],
+                  ...(les.exerciseReferenceSolution?.trim()
+                    ? { referenceSolution: les.exerciseReferenceSolution.trim() }
+                    : {}),
+                  ...(les.exerciseSandboxTestCode?.trim()
+                    ? { sandboxTestCode: les.exerciseSandboxTestCode.trim() }
+                    : {}),
                   verificationMode:
                     evaluationStrategy === 'sandbox_execution'
                       ? ('sandbox_execution' as const)

@@ -83,6 +83,10 @@ import {
   selectAdaptivePractice,
 } from '../adaptive/practiceSelector';
 import {
+  sanitizeLearningPathForClient,
+  sanitizeLessonForClient,
+} from '../adaptive/challengeContract';
+import {
   appendLearnerResponse,
   appendProcessedRequestId,
   appendTutoringHint,
@@ -372,6 +376,7 @@ export interface ApiRouterOptions extends AuthMiddlewareOptions {
   adaptiveAssessmentAiClient?: PracticeGeminiClientLike;
   adaptiveAssessmentSandboxRunner?: PracticeSandboxRunnerFn;
   retentionAiClient?: PracticeGeminiClientLike;
+  lessonEnrichAiClient?: { models: { generateContent: (params: Record<string, unknown>) => Promise<{ text?: string }> } };
   aiProviderFetch?: typeof fetch;
 }
 
@@ -2038,28 +2043,7 @@ apiRouter.get(
     const repo = getRepositoryForRequest(req);
     const snapshot = await repo.getSnapshot();
     // Never leak hidden lesson-challenge answer keys or reference solutions in workspace payload
-    const sanitizedPaths = snapshot.learningPaths.map((lp) => ({
-      ...lp,
-      milestones: lp.milestones.map((ms) => ({
-        ...ms,
-        modules: ms.modules.map((mod) => ({
-          ...mod,
-          lessons: mod.lessons.map((les) => ({
-            ...les,
-            exercises: les.exercises.map((exe) => {
-              const {
-                correctOptionIds: _c,
-                expectedNumericValue: _n,
-                referenceSolution: _r,
-                sandboxTestCode: _t,
-                ...publicExercise
-              } = exe;
-              return publicExercise;
-            }),
-          })),
-        })),
-      })),
-    }));
+    const sanitizedPaths = snapshot.learningPaths.map(sanitizeLearningPathForClient);
     res.json({
       ...snapshot,
       learningPaths: sanitizedPaths,
@@ -2201,7 +2185,10 @@ apiRouter.post(
   asyncHandler(async (req, res) => {
     const repo = getRepositoryForRequest(req);
     const snapshot = await repo.resetToSeed();
-    res.json(snapshot);
+    res.json({
+      ...snapshot,
+      learningPaths: snapshot.learningPaths.map(sanitizeLearningPathForClient),
+    });
   })
 );
 
@@ -2280,7 +2267,7 @@ apiRouter.post(
     );
 
     res.status(201).json({
-      learningPath: generated.learningPath,
+      learningPath: sanitizeLearningPathForClient(generated.learningPath),
       competencies: generated.competencies,
       assessment: generated.starterAssessment,
       assessments: generated.assessments,
@@ -2378,7 +2365,7 @@ apiRouter.post(
         assistantReply: result.assistantReply,
         changeLabel: newVersion.label,
         changeSummary: newVersion.summary,
-        learningPath: saved,
+        learningPath: sanitizeLearningPathForClient(saved),
         version: newVersion,
         changedLessonIds: result.changedLessonIds,
         changedModuleIds: result.changedModuleIds,
@@ -2389,7 +2376,7 @@ apiRouter.post(
     res.json({
       mode: 'answer',
       assistantReply: result.assistantReply,
-      learningPath: existing,
+      learningPath: sanitizeLearningPathForClient(existing),
       changedLessonIds: [],
       changedModuleIds: [],
     });
@@ -2440,7 +2427,7 @@ apiRouter.put(
       return next;
     });
 
-    res.json(updated);
+    res.json(sanitizeLearningPathForClient(updated));
   })
 );
 
@@ -2497,6 +2484,7 @@ apiRouter.post(
       lesson,
       previousLessonTitles,
       openKnowledgeGaps,
+      client: options?.lessonEnrichAiClient,
     });
     await repo.saveGeneratedLesson(pathId, moduleId, lessonId, enriched);
 
@@ -2524,7 +2512,7 @@ apiRouter.post(
       }
     }
 
-    res.json(enriched);
+    res.json(sanitizeLessonForClient(enriched));
   })
 );
 
@@ -5560,10 +5548,13 @@ apiRouter.post(
             nowIso,
           });
 
+    const isRetryCurrent = Boolean(parsed.data.retryCurrent && session.currentExercise);
     const nextSession: PracticeSession = {
       ...session,
-      currentMode: selectionDecision.mode,
-      currentDifficulty: selectionDecision.difficulty,
+      currentMode: isRetryCurrent ? session.currentMode : selectionDecision.mode,
+      currentDifficulty: isRetryCurrent
+        ? session.currentDifficulty
+        : selectionDecision.difficulty,
       currentAssistanceLevel: 'independent',
       currentHintIndex: 0,
       workedSolutionRevealedForCurrent: false,

@@ -1,3 +1,4 @@
+import type { CodeExecutionResult } from '../../shared/executionContract';
 import type {
   AdaptiveAssessmentActionResponse,
   AdaptiveAssessmentSessionPublic,
@@ -58,6 +59,7 @@ import type {
   LabHintLevel,
   LabHintResponse,
   LabLanguage,
+  LabRuntimeCapability,
   LabSubmission,
   LearnerOrchestrationPlan,
   LearnerProfile,
@@ -989,17 +991,23 @@ export const apiClient = {
     return request('/api/labs/exercises');
   },
 
+  getLabRuntimes(): Promise<{
+    runtimes: Record<LabLanguage, boolean>;
+    runtimeCapabilities: Record<LabLanguage, LabRuntimeCapability>;
+    sandboxCapabilities: {
+      productionMultiTenantIsolated: boolean;
+      recommendedProductionBackend: string;
+      unavailableReason?: string;
+    };
+  }> {
+    return request('/api/labs/runtimes');
+  },
+
   quickRunCode(payload: {
     language: LabLanguage;
     code: string;
-  }): Promise<{
-    status: string;
-    passed: boolean;
-    stdout: string;
-    stderr: string;
-    durationMs: number;
-    unavailableReason?: string;
-  }> {
+    executionId?: string;
+  }): Promise<CodeExecutionResult & { unavailableReason?: string }> {
     return request('/api/labs/quick-run', {
       method: 'POST',
       body: JSON.stringify(payload),

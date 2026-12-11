@@ -1,0 +1,243 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import type { LabExecutionResult } from '../types';
+import {
+  createNonExecutedResult,
+  toCodeExecutionResultFromLabResult,
+} from '../executionContract';
+import {
+  detectUnsupportedNodeApis,
+  extractImportedPythonPackages,
+  isFastApiChallenge,
+  routeChallengeExecution,
+} from '../runtimeRouting';
+
+test('createNonExecutedResult never marks unavailable, unsupported, cancelled, or compilation_error as passed or executed', () => {
+  const statuses = [
+    'unavailable_runtime',
+    'unsupported_challenge',
+    'cancelled',
+    'compilation_error',
+  ] as const;
+
+  for (const status of statuses) {
+    const res = createNonExecutedResult({
+      executionId: `exec-${status}`,
+      status,
+      mode: 'browser_formative',
+      runtimeId: 'unavailable',
+      runtimeName: 'Test Runtime',
+      reason: `Blocked for ${status}`,
+    });
+    assert.equal(res.passed, false);
+    assert.equal(res.executed, false);
+    assert.equal(res.status, status);
+    assert.equal(res.unsupportedReason, `Blocked for ${status}`);
+  }
+});
+
+function makeLabResult(
+  overrides: Partial<LabExecutionResult> &
+    Pick<
+      LabExecutionResult,
+      'status' | 'passed' | 'stdout' | 'stderr' | 'testResults' | 'passedTests' | 'totalTests' | 'durationMs'
+    >
+): LabExecutionResult {
+  return {
+    id: 'lab-res-1',
+    submissionId: 'lab-sub-1',
+    language: 'python',
+    timedOut: overrides.status === 'timeout',
+    sandboxIsolation: {
+      separateProcess: true,
+      strippedEnv: true,
+      ephemeralWorkspaceCleaned: true,
+      networkGuardApplied: true,
+      timeoutMs: 5000,
+      maxOutputBytes: 32768,
+    },
+    executedAt: '2026-12-11T00:00:00.000Z',
+    ...overrides,
+  };
+}
+
+test('toCodeExecutionResultFromLabResult maps unavailable_runtime and security_blocked accurately without false pass', () => {
+  const unavail = toCodeExecutionResultFromLabResult({
+    executionId: 'srv-1',
+    mode: 'server_authoritative',
+    result: makeLabResult({
+      status: 'unavailable_runtime',
+      passed: false,
+      stdout: '',
+      stderr: 'No python binary installed',
+      testResults: [],
+      passedTests: 0,
+      totalTests: 0,
+      durationMs: 2,
+    }),
+  });
+  assert.equal(unavail.executed, false);
+  assert.equal(unavail.passed, false);
+  assert.equal(unavail.status, 'unavailable_runtime');
+  assert.equal(unavail.runtimeId, 'unavailable');
+
+  const blocked = toCodeExecutionResultFromLabResult({
+    executionId: 'srv-2',
+    mode: 'server_authoritative',
+    result: makeLabResult({
+      status: 'security_blocked',
+      passed: false,
+      stdout: '',
+      stderr: 'Dangerous pattern blocked',
+      testResults: [],
+      passedTests: 0,
+      totalTests: 0,
+      durationMs: 1,
+      blockedReason: 'Blocked subprocess import',
+    }),
+  });
+  assert.equal(blocked.executed, false);
+  assert.equal(blocked.passed, false);
+  assert.equal(blocked.status, 'unsupported_challenge');
+  assert.equal(blocked.unsupportedReason, 'Blocked subprocess import');
+
+  const passed = toCodeExecutionResultFromLabResult({
+    executionId: 'srv-3',
+    mode: 'server_authoritative',
+    result: makeLabResult({
+      status: 'passed',
+      passed: true,
+      stdout: 'ok',
+      stderr: '',
+      testResults: [{ name: 'case 1', passed: true, durationMs: 5 }],
+      passedTests: 1,
+      totalTests: 1,
+      durationMs: 14,
+    }),
+  });
+  assert.equal(passed.executed, true);
+  assert.equal(passed.passed, true);
+  assert.equal(passed.status, 'passed');
+  assert.equal(passed.passedTests, 1);
+  assert.equal(passed.totalTests, 1);
+});
+
+test('extractImportedPythonPackages ignores stdlib and comments while detecting external modules', () => {
+  const code = `
+import json
+import math
+# import fastapi
+from datetime import datetime
+import pydantic
+import numpy as np
+from torch.nn import Linear
+`;
+  const pkgs = extractImportedPythonPackages(code);
+  assert.deepEqual(pkgs.sort(), ['numpy', 'pydantic', 'torch']);
+});
+
+test('routeChallengeExecution routes pure and allowlisted Python to Pyodide, but marks FastAPI/unallowlisted as unsupported in browser', () => {
+  const purePy = routeChallengeExecution({
+    language: 'python',
+    sourceCode: 'import math\ndef area(r):\n    return round(math.pi * r * r, 2)',
+    browserWorkerAvailable: true,
+    serverRuntimes: { python: false },
+  });
+  assert.equal(purePy.supported, true);
+  assert.equal(purePy.target, 'browser_pyodide');
+  assert.equal(purePy.mode, 'browser_formative');
+
+  const pydanticPy = routeChallengeExecution({
+    language: 'python',
+    sourceCode: 'from pydantic import BaseModel\nclass User(BaseModel):\n    id: int',
+    declaredPackages: ['pydantic'],
+    browserWorkerAvailable: true,
+    serverRuntimes: { python: false },
+  });
+  assert.equal(pydanticPy.supported, true);
+  assert.equal(pydanticPy.target, 'browser_pyodide');
+  assert.deepEqual(pydanticPy.requiredPyodidePackages, ['pydantic']);
+
+  const fastapiSrc = 'from fastapi import FastAPI\napp = FastAPI()\n@app.get("/health")\nasync def health():\n    return {"status": "ok"}';
+  assert.equal(isFastApiChallenge(fastapiSrc), true);
+
+  const fastapiNoServer = routeChallengeExecution({
+    language: 'python',
+    sourceCode: fastapiSrc,
+    browserWorkerAvailable: true,
+    serverRuntimes: { python: false },
+  });
+  assert.equal(fastapiNoServer.supported, false);
+  assert.equal(fastapiNoServer.statusIfUnsupported, 'unsupported_challenge');
+  assert.match(fastapiNoServer.reason ?? '', /FastAPI|ASGI/i);
+
+  const fastapiWithServer = routeChallengeExecution({
+    language: 'python',
+    sourceCode: fastapiSrc,
+    browserWorkerAvailable: true,
+    serverRuntimes: { python: true },
+  });
+  assert.equal(fastapiWithServer.supported, true);
+  assert.equal(fastapiWithServer.target, 'server_sandbox');
+  assert.equal(fastapiWithServer.mode, 'server_authoritative');
+});
+
+test('routeChallengeExecution detects Node-only APIs in JS/TS and never claims Go or C# execute in browser', () => {
+  const browserJs = routeChallengeExecution({
+    language: 'javascript',
+    sourceCode: 'export function add(a, b) { return a + b; }',
+    browserWorkerAvailable: true,
+    serverRuntimes: { javascript: false },
+  });
+  assert.equal(browserJs.supported, true);
+  assert.equal(browserJs.target, 'browser_js_worker');
+  assert.equal(browserJs.mode, 'browser_formative');
+
+  const browserTs = routeChallengeExecution({
+    language: 'typescript',
+    sourceCode: 'export function add(a: number, b: number): number { return a + b; }',
+    browserWorkerAvailable: true,
+    serverRuntimes: { typescript: false },
+  });
+  assert.equal(browserTs.supported, true);
+  assert.equal(browserTs.target, 'browser_ts_worker');
+
+  const nodeApis = detectUnsupportedNodeApis("import fs from 'node:fs';\nconsole.log(process.env);");
+  assert.equal(nodeApis.length > 0, true);
+
+  const nodeBlockedInBrowser = routeChallengeExecution({
+    language: 'javascript',
+    sourceCode: "const fs = require('fs');\nconsole.log(fs.readFileSync('a.txt', 'utf8'));",
+    browserWorkerAvailable: true,
+    serverRuntimes: { javascript: false },
+  });
+  assert.equal(nodeBlockedInBrowser.supported, false);
+  assert.equal(nodeBlockedInBrowser.statusIfUnsupported, 'unsupported_challenge');
+
+  const goNoServer = routeChallengeExecution({
+    language: 'go',
+    sourceCode: 'package main\nfunc main() {}',
+    browserWorkerAvailable: true,
+    serverRuntimes: { go: false },
+  });
+  assert.equal(goNoServer.supported, false);
+  assert.equal(goNoServer.statusIfUnsupported, 'unavailable_runtime');
+
+  const csharpNoServer = routeChallengeExecution({
+    language: 'csharp',
+    sourceCode: 'public class Program { public static void Main() {} }',
+    browserWorkerAvailable: true,
+    serverRuntimes: { csharp: false },
+  });
+  assert.equal(csharpNoServer.supported, false);
+  assert.equal(csharpNoServer.statusIfUnsupported, 'unavailable_runtime');
+
+  const goWithServer = routeChallengeExecution({
+    language: 'go',
+    sourceCode: 'package main\nfunc main() {}',
+    browserWorkerAvailable: true,
+    serverRuntimes: { go: true },
+  });
+  assert.equal(goWithServer.supported, true);
+  assert.equal(goWithServer.target, 'server_sandbox');
+});

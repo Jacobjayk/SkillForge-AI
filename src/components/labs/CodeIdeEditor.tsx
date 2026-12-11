@@ -4,14 +4,41 @@ import type {
   ChallengeVisibleCheck,
   LabLanguage,
 } from '../../../shared/types';
+import type {
+  ExecutionMode,
+  ExecutionProgressPhase,
+  ExecutionRuntimeId,
+  ExecutionTestCaseResult,
+} from '../../../shared/executionContract';
 
 export interface CodeTerminalOutput {
+  executionId?: string;
   status: string;
   passed: boolean;
+  executed?: boolean;
+  mode?: ExecutionMode;
+  runtimeId?: ExecutionRuntimeId;
+  runtimeName?: string;
+  runtimeVersion?: string;
   stdout: string;
   stderr: string;
+  compilationError?: string;
+  runtimeError?: string;
+  testResults?: ExecutionTestCaseResult[];
+  passedTests?: number;
+  failedTests?: number;
+  totalTests?: number;
   durationMs: number;
   unavailableReason?: string;
+  unsupportedReason?: string;
+  limitationNote?: string;
+}
+
+export interface CodeRuntimeBadge {
+  label: string;
+  supported: boolean;
+  mode: ExecutionMode;
+  reason?: string;
 }
 
 export interface CodeSubmissionBanner {
@@ -34,8 +61,12 @@ interface CodeIdeEditorProps {
   /** Optional workbench terminal integration (Dometrain / VS Code style bottom panel) */
   terminalOutput?: CodeTerminalOutput | null;
   runningCode?: boolean;
+  executionPhase?: ExecutionProgressPhase | null;
+  executionPhaseDetail?: string | null;
   onRunCode?: () => void;
+  onCancelRun?: () => void;
   onClearTerminal?: () => void;
+  runtimeBadge?: CodeRuntimeBadge | null;
   starterCode?: string;
   onResetStarter?: () => void;
   editorHeightClass?: string;
@@ -548,8 +579,12 @@ export const CodeIdeEditor: React.FC<CodeIdeEditorProps> = ({
   submissionBanner = null,
   terminalOutput = null,
   runningCode = false,
+  executionPhase = null,
+  executionPhaseDetail = null,
   onRunCode,
+  onCancelRun,
   onClearTerminal,
+  runtimeBadge = null,
   starterCode,
   onResetStarter,
   editorHeightClass = 'h-[300px] lg:h-[340px]',
@@ -885,6 +920,35 @@ export const CodeIdeEditor: React.FC<CodeIdeEditorProps> = ({
           <span className="text-[10px] font-mono uppercase px-1.5 py-0.5 rounded-full bg-cyan-500/12 border border-cyan-400/20 text-cyan-300 shrink-0">
             {language}
           </span>
+          {runtimeBadge && (
+            <span
+              data-testid="ide-runtime-badge"
+              title={
+                runtimeBadge.reason ??
+                (runtimeBadge.mode === 'browser_formative'
+                  ? 'Formative browser execution using public examples only'
+                  : 'Server sandbox execution')
+              }
+              className={`hidden md:inline-flex items-center gap-1 text-[10px] font-mono px-2 py-0.5 rounded-full border whitespace-nowrap ${
+                runtimeBadge.supported
+                  ? runtimeBadge.mode === 'browser_formative'
+                    ? 'bg-emerald-500/10 border-emerald-400/25 text-emerald-300'
+                    : 'bg-indigo-500/10 border-indigo-400/25 text-indigo-300'
+                  : 'bg-amber-500/10 border-amber-400/25 text-amber-300'
+              }`}
+            >
+              <span
+                className={`w-1.5 h-1.5 rounded-full ${
+                  runtimeBadge.supported
+                    ? runtimeBadge.mode === 'browser_formative'
+                      ? 'bg-emerald-400'
+                      : 'bg-indigo-400'
+                    : 'bg-amber-400'
+                }`}
+              />
+              {runtimeBadge.label}
+            </span>
+          )}
           {todoItems.length > 0 && (
             <button
               type="button"
@@ -931,14 +995,32 @@ export const CodeIdeEditor: React.FC<CodeIdeEditorProps> = ({
             </button>
           )}
           {onRunCode && !readOnly && (
-            <button
-              type="button"
-              disabled={runningCode || !value.trim()}
-              onClick={onRunCode}
-              className="inline-flex items-center gap-1 px-2.5 py-1 rounded-md bg-emerald-600 hover:bg-emerald-500 disabled:opacity-45 text-white text-xs font-medium transition-colors whitespace-nowrap"
-            >
-              <span>{runningCode ? 'Running...' : '▶ Run'}</span>
-            </button>
+            <div className="inline-flex items-center gap-1">
+              <button
+                type="button"
+                data-testid="ide-run-button"
+                disabled={runningCode || !value.trim()}
+                onClick={onRunCode}
+                title={
+                  runtimeBadge?.reason ??
+                  'Run public example checks (formative check; submit for authoritative evaluation)'
+                }
+                className="inline-flex items-center gap-1 px-2.5 py-1 rounded-md bg-emerald-600 hover:bg-emerald-500 disabled:opacity-45 text-white text-xs font-medium transition-colors whitespace-nowrap"
+              >
+                <span>{runningCode ? 'Running...' : '▶ Run'}</span>
+              </button>
+              {runningCode && onCancelRun && (
+                <button
+                  type="button"
+                  data-testid="ide-cancel-run-button"
+                  onClick={onCancelRun}
+                  className="inline-flex items-center gap-1 px-2 py-1 rounded-md bg-red-600/80 hover:bg-red-500 text-white text-xs font-medium transition-colors whitespace-nowrap"
+                  title="Cancel active code execution"
+                >
+                  ■ Cancel
+                </button>
+              )}
+            </div>
           )}
           {onSubmitCode && (
             <button
@@ -1227,7 +1309,11 @@ export const CodeIdeEditor: React.FC<CodeIdeEditorProps> = ({
                   {terminalOutput && (
                     <span
                       className={`w-1.5 h-1.5 rounded-full ${
-                        terminalOutput.passed ? 'bg-emerald-400' : 'bg-red-400'
+                        terminalOutput.passed && terminalOutput.executed !== false
+                          ? 'bg-emerald-400'
+                          : terminalOutput.executed === false
+                            ? 'bg-amber-400'
+                            : 'bg-red-400'
                       }`}
                     />
                   )}
@@ -1400,53 +1486,210 @@ export const CodeIdeEditor: React.FC<CodeIdeEditorProps> = ({
                 ))
               )
             ) : runningCode ? (
-              <div className="text-slate-400 text-[11px] font-mono">
-                $ {language === 'python' ? `python ${fileName}` : `node ${fileName}`} — executing in sandbox...
+              <div
+                aria-live="polite"
+                className="flex flex-wrap items-center justify-between gap-2 text-slate-300 text-[11px] font-mono"
+              >
+                <span>
+                  $ {language === 'python' ? `python ${fileName}` : `node ${fileName}`} —{' '}
+                  {executionPhaseDetail ||
+                    (executionPhase === 'loading_runtime'
+                      ? 'loading Python WebAssembly runtime...'
+                      : executionPhase === 'installing_packages'
+                        ? 'installing packages...'
+                        : executionPhase === 'transpiling'
+                          ? 'transpiling TypeScript...'
+                          : 'executing...')}
+                </span>
+                {onCancelRun && (
+                  <button
+                    type="button"
+                    onClick={onCancelRun}
+                    className="px-2 py-0.5 rounded bg-red-600/80 hover:bg-red-500 text-white text-[10px]"
+                  >
+                    Cancel
+                  </button>
+                )}
               </div>
             ) : !terminalOutput ? (
-              <div className="text-slate-500 text-[11px] font-mono">
-                Click <strong className="text-slate-300">▶ Run</strong> to execute {fileName} in the sandbox and inspect stdout / stderr.
-              </div>
-            ) : (
-              <div className="space-y-2 font-mono">
-                <div className="flex items-center gap-2 text-[11px] text-slate-400">
-                  <span>
-                    $ {language === 'python' ? `python ${fileName}` : `node ${fileName}`}
-                  </span>
-                  <span
-                    className={`px-1.5 py-0.5 rounded text-[10px] ${
-                      terminalOutput.passed
-                        ? 'bg-emerald-500/15 text-emerald-300'
-                        : 'bg-red-500/15 text-red-300'
-                    }`}
-                  >
-                    {terminalOutput.passed
-                      ? `exited 0 (${terminalOutput.durationMs}ms)`
-                      : `${terminalOutput.status} (${terminalOutput.durationMs}ms)`}
-                  </span>
+              <div className="text-slate-500 text-[11px] font-mono space-y-1">
+                <div>
+                  Click <strong className="text-slate-300">▶ Run</strong> to run {fileName} against public examples and inspect stdout / stderr.
                 </div>
-                {terminalOutput.unavailableReason && (
-                  <div className="text-amber-300 whitespace-pre-wrap">
-                    {terminalOutput.unavailableReason}
+                {runtimeBadge && (
+                  <div className={runtimeBadge.supported ? 'text-slate-400' : 'text-amber-300'}>
+                    Runtime: {runtimeBadge.label}
+                    {runtimeBadge.reason ? ` — ${runtimeBadge.reason}` : ''}
                   </div>
                 )}
-                {terminalOutput.stdout && (
-                  <pre className="text-slate-200 whitespace-pre-wrap overflow-x-auto">
-                    {terminalOutput.stdout}
-                  </pre>
-                )}
-                {terminalOutput.stderr && (
-                  <pre className="text-red-300 whitespace-pre-wrap overflow-x-auto">
-                    {terminalOutput.stderr}
-                  </pre>
-                )}
-                {!terminalOutput.stdout &&
-                  !terminalOutput.stderr &&
-                  !terminalOutput.unavailableReason && (
-                    <div className="text-emerald-300">
-                      ✓ Executed cleanly with zero syntax or runtime errors.
-                    </div>
-                  )}
+              </div>
+            ) : (
+              <div aria-live="polite" data-testid="ide-console-output" className="space-y-2.5 font-mono">
+                {(() => {
+                  const effectivePassed =
+                    terminalOutput.passed && terminalOutput.executed !== false;
+                  const isNonExecutedNotice = terminalOutput.executed === false;
+                  const noticeText =
+                    terminalOutput.unsupportedReason ??
+                    terminalOutput.unavailableReason ??
+                    terminalOutput.limitationNote;
+                  return (
+                    <>
+                      <div className="flex flex-wrap items-center justify-between gap-2 text-[11px] text-slate-400">
+                        <div className="flex flex-wrap items-center gap-2">
+                          <span>
+                            $ {language === 'python' ? `python ${fileName}` : `node ${fileName}`}
+                          </span>
+                          <span
+                            className={`px-1.5 py-0.5 rounded text-[10px] font-semibold ${
+                              effectivePassed
+                                ? 'bg-emerald-500/15 text-emerald-300'
+                                : isNonExecutedNotice
+                                  ? 'bg-amber-500/15 text-amber-300'
+                                  : 'bg-red-500/15 text-red-300'
+                            }`}
+                          >
+                            {effectivePassed
+                              ? `passed (${terminalOutput.durationMs}ms)`
+                              : isNonExecutedNotice
+                                ? `${terminalOutput.status} — not executed`
+                                : `${terminalOutput.status} (${terminalOutput.durationMs}ms)`}
+                          </span>
+                          {terminalOutput.runtimeName && (
+                            <span className="px-1.5 py-0.5 rounded bg-white/[0.05] text-slate-300 text-[10px]">
+                              {terminalOutput.runtimeName}
+                              {terminalOutput.runtimeVersion
+                                ? ` v${terminalOutput.runtimeVersion}`
+                                : ''}
+                            </span>
+                          )}
+                        </div>
+                        {terminalOutput.mode && (
+                          <span
+                            data-testid="ide-execution-mode-label"
+                            className={`px-1.5 py-0.5 rounded text-[10px] border ${
+                              terminalOutput.mode === 'browser_formative'
+                                ? 'border-cyan-500/25 bg-cyan-500/10 text-cyan-200'
+                                : 'border-indigo-500/25 bg-indigo-500/10 text-indigo-200'
+                            }`}
+                          >
+                            {terminalOutput.mode === 'browser_formative'
+                              ? 'Formative Browser Run · Submit for grading'
+                              : 'Server Sandbox Run'}
+                          </span>
+                        )}
+                      </div>
+
+                      {noticeText && (
+                        <div className="px-2.5 py-2 rounded border border-amber-500/25 bg-amber-500/[0.08] text-amber-200 whitespace-pre-wrap text-[11px]">
+                          {noticeText}
+                        </div>
+                      )}
+
+                      {terminalOutput.compilationError && (
+                        <div
+                          data-testid="ide-compilation-error"
+                          className="px-2.5 py-2 rounded border border-red-500/30 bg-red-500/[0.08] space-y-1"
+                        >
+                          <div className="text-[10px] uppercase tracking-wider text-red-300 font-semibold">
+                            Compilation / Syntax Error
+                          </div>
+                          <pre className="text-red-200 whitespace-pre-wrap overflow-x-auto text-[11px]">
+                            {terminalOutput.compilationError}
+                          </pre>
+                        </div>
+                      )}
+
+                      {terminalOutput.runtimeError && (
+                        <div
+                          data-testid="ide-runtime-error"
+                          className="px-2.5 py-2 rounded border border-red-500/30 bg-red-500/[0.08] space-y-1"
+                        >
+                          <div className="text-[10px] uppercase tracking-wider text-red-300 font-semibold">
+                            Runtime Error / Traceback
+                          </div>
+                          <pre className="text-red-200 whitespace-pre-wrap overflow-x-auto text-[11px]">
+                            {terminalOutput.runtimeError}
+                          </pre>
+                        </div>
+                      )}
+
+                      {terminalOutput.testResults && terminalOutput.testResults.length > 0 && (
+                        <div data-testid="ide-test-results" className="space-y-1.5">
+                          <div className="text-[10px] uppercase tracking-wider text-slate-400">
+                            Public Checks ({terminalOutput.passedTests ?? 0}/
+                            {terminalOutput.totalTests ?? terminalOutput.testResults.length}{' '}
+                            passed)
+                          </div>
+                          <div className="space-y-1">
+                            {terminalOutput.testResults.map((tr) => (
+                              <div
+                                key={tr.id}
+                                className={`px-2.5 py-1.5 rounded border text-[11px] space-y-0.5 ${
+                                  tr.passed
+                                    ? 'border-emerald-500/25 bg-emerald-500/[0.06] text-emerald-200'
+                                    : 'border-red-500/25 bg-red-500/[0.06] text-red-200'
+                                }`}
+                              >
+                                <div className="flex items-center justify-between gap-2">
+                                  <span className="font-semibold">
+                                    {tr.passed ? '✓' : '✕'} {tr.name}
+                                  </span>
+                                  <span className="text-[10px] opacity-75">
+                                    {tr.durationMs}ms
+                                  </span>
+                                </div>
+                                {tr.expected !== undefined && (
+                                  <div className="text-[10px] text-slate-300">
+                                    Expected: {tr.expected}
+                                    {tr.actual !== undefined ? ` · Actual: ${tr.actual}` : ''}
+                                  </div>
+                                )}
+                                {tr.message && (
+                                  <div className="text-[10px] text-slate-300">
+                                    {tr.message}
+                                  </div>
+                                )}
+                              </div>
+                            ))}
+                          </div>
+                        </div>
+                      )}
+
+                      {terminalOutput.stdout && (
+                        <div className="space-y-1">
+                          <div className="text-[10px] uppercase tracking-wider text-slate-400">
+                            stdout
+                          </div>
+                          <pre className="p-2 rounded bg-[#0c1018] border border-white/8 text-slate-200 whitespace-pre-wrap overflow-x-auto text-[11px]">
+                            {terminalOutput.stdout}
+                          </pre>
+                        </div>
+                      )}
+
+                      {terminalOutput.stderr && (
+                        <div className="space-y-1">
+                          <div className="text-[10px] uppercase tracking-wider text-red-300">
+                            stderr
+                          </div>
+                          <pre className="p-2 rounded bg-[#160b0f] border border-red-500/20 text-red-300 whitespace-pre-wrap overflow-x-auto text-[11px]">
+                            {terminalOutput.stderr}
+                          </pre>
+                        </div>
+                      )}
+
+                      {effectivePassed &&
+                        !terminalOutput.stdout &&
+                        !terminalOutput.stderr &&
+                        !(terminalOutput.testResults && terminalOutput.testResults.length > 0) &&
+                        !noticeText && (
+                          <div className="text-emerald-300 text-[11px]">
+                            ✓ Executed cleanly with zero syntax or runtime errors.
+                          </div>
+                        )}
+                    </>
+                  );
+                })()}
               </div>
             )}
           </div>
@@ -1462,6 +1705,11 @@ export const CodeIdeEditor: React.FC<CodeIdeEditorProps> = ({
           <span>
             Ln {cursor.line}, Col {cursor.col}
           </span>
+          {runtimeBadge && (
+            <span className="hidden sm:inline text-slate-400">
+              · {runtimeBadge.label}
+            </span>
+          )}
         </div>
         <div className="text-slate-500">
           Ctrl+Space: IntelliSense · Tab: indent · Ctrl+Enter: submit

@@ -40,6 +40,7 @@ import type {
   TutoringSessionActionResponse,
   TutoringStage,
 } from '../../shared/types';
+import { toCodeExecutionResultFromLabResult } from '../../shared/executionContract';
 import { classifyScheduleStatus } from '../../src/utils/retention';
 import {
   AssessmentBlueprintError,
@@ -410,12 +411,14 @@ const NextPracticeSchema = z.object({
 });
 
 const SubmitPracticeSchema = z.object({
-  submission: z.object({
-    textResponse: z.string().max(8000).optional(),
-    selectedOptionIds: z.array(z.string().trim().min(1).max(16)).max(10).optional(),
-    numericResponse: z.string().max(120).optional(),
-    codeResponse: z.string().max(12000).optional(),
-  }),
+  submission: z
+    .object({
+      textResponse: z.string().max(8000).optional(),
+      selectedOptionIds: z.array(z.string().trim().min(1).max(16)).max(10).optional(),
+      numericResponse: z.string().max(120).optional(),
+      codeResponse: z.string().max(12000).optional(),
+    })
+    .strict(),
   expectedVersion: z.number().int().min(1).optional(),
   clientRequestId: z.string().trim().min(1).max(128).optional(),
 });
@@ -4646,12 +4649,25 @@ apiRouter.get(
   })
 );
 
+apiRouter.get(
+  '/labs/runtimes',
+  asyncHandler(async (_req, res) => {
+    const caps = detectRuntimeCapabilities();
+    res.json({
+      runtimes: detectAvailableRuntimes(),
+      runtimeCapabilities: caps,
+      sandboxCapabilities: detectContainerCapabilities(),
+    });
+  })
+);
+
 apiRouter.post(
   '/labs/quick-run',
   asyncHandler(async (req, res) => {
-    const { language, code } = (req.body ?? {}) as {
+    const { language, code, executionId } = (req.body ?? {}) as {
       language?: LabLanguage;
       code?: string;
+      executionId?: string;
     };
     const allowed: LabLanguage[] = ['python', 'javascript', 'typescript'];
     if (!language || !allowed.includes(language)) {
@@ -4669,6 +4685,11 @@ apiRouter.post(
       return;
     }
 
+    const reqExecId =
+      typeof executionId === 'string' && executionId.trim()
+        ? executionId.trim()
+        : `qrun-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
+
     const smokeHarness =
       language === 'python'
         ? `import solution\n\ndef test_module_loads():\n    assert solution is not None\n`
@@ -4677,19 +4698,21 @@ apiRouter.post(
           : `const mod = require('./solution.js');\nconst tests = [{ name: 'module loads', fn: () => { if (!mod) throw new Error('Module failed to load'); } }];\n`;
 
     const result = await executePracticeCodeInSandbox({
-      submissionId: `qrun-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+      submissionId: reqExecId,
       language,
       learnerCode: code,
       harnessCode: smokeHarness,
       timeoutMs: 4000,
     });
 
+    const unified = toCodeExecutionResultFromLabResult({
+      executionId: reqExecId,
+      mode: 'server_authoritative',
+      result,
+    });
+
     res.json({
-      status: result.status,
-      passed: result.passed,
-      stdout: result.stdout,
-      stderr: result.stderr,
-      durationMs: result.durationMs,
+      ...unified,
       unavailableReason: result.sandboxIsolation?.containerUnavailableReason,
     });
   })

@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import {
   AlertTriangle,
   CheckCircle2,
@@ -17,7 +17,12 @@ import {
   XCircle,
 } from 'lucide-react';
 import type {
+  ExecutionProgressPhase,
+} from '../../../shared/executionContract';
+import { routeChallengeExecution } from '../../../shared/runtimeRouting';
+import type {
   Exercise,
+  LabLanguage,
   PracticeAttemptRecord,
   PracticeSessionPublic,
   PracticeSubmissionPayload,
@@ -34,10 +39,27 @@ import {
   resolveChallengeEditorState,
   splitStructuredCriteria,
 } from '../../utils/adaptivePracticeUi';
+import {
+  getSharedBrowserExecutionManager,
+} from '../../execution/browserRuntimeManager';
+import { executeChallengeInBestRuntime } from '../../execution/challengeExecutionClient';
 import { apiClient } from '../../services/apiClient';
-import { CodeIdeEditor, type CodeSubmissionBanner } from '../labs/CodeIdeEditor';
+import {
+  CodeIdeEditor,
+  type CodeRuntimeBadge,
+  type CodeSubmissionBanner,
+  type CodeTerminalOutput,
+} from '../labs/CodeIdeEditor';
 import { renderInline } from '../common/RichText';
 import type { PracticeBusyAction } from './AdaptivePracticePanel';
+
+function fileNameForLanguage(language: LabLanguage): string {
+  if (language === 'python') return 'solution.py';
+  if (language === 'typescript') return 'solution.ts';
+  if (language === 'go') return 'solution.go';
+  if (language === 'csharp') return 'Solution.cs';
+  return 'solution.js';
+}
 
 interface LessonChallengeSectionProps {
   lessonId: string;
@@ -124,14 +146,31 @@ export function LessonChallengeSection({
   const [historyOpen, setHistoryOpen] = useState(false);
   const [preferCodeEditor, setPreferCodeEditor] = useState<boolean | null>(null);
   const [quickRunning, setQuickRunning] = useState(false);
-  const [terminalOutput, setTerminalOutput] = useState<{
-    status: string;
-    passed: boolean;
-    stdout: string;
-    stderr: string;
-    durationMs: number;
-    unavailableReason?: string;
-  } | null>(null);
+  const [executionPhase, setExecutionPhase] = useState<ExecutionProgressPhase | null>(null);
+  const [executionPhaseDetail, setExecutionPhaseDetail] = useState<string | null>(null);
+  const [serverRuntimes, setServerRuntimes] = useState<
+    Partial<Record<LabLanguage, boolean>> | undefined
+  >(undefined);
+  const [terminalOutput, setTerminalOutput] = useState<CodeTerminalOutput | null>(null);
+  const activeExecutionIdRef = useRef<string | null>(null);
+  const executionSeqRef = useRef<number>(0);
+
+  useEffect(() => {
+    let cancelled = false;
+    apiClient
+      .getLabRuntimes()
+      .then((res) => {
+        if (!cancelled) {
+          setServerRuntimes(res.runtimes);
+        }
+      })
+      .catch(() => {
+        // Ignore transient server runtime capability lookup failures; browser routing still works.
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, []);
 
   const exercise = session?.currentExercise ?? null;
   const actions = getPracticeActionState(session);
@@ -148,6 +187,14 @@ export function LessonChallengeSection({
   // Edit & Retry, browser refresh, and navigating away/returning.
   useEffect(() => {
     setSelectedHistoryId(null);
+    if (activeExecutionIdRef.current) {
+      getSharedBrowserExecutionManager().cancel(activeExecutionIdRef.current);
+      activeExecutionIdRef.current = null;
+    }
+    setQuickRunning(false);
+    setExecutionPhase(null);
+    setExecutionPhaseDetail(null);
+    setTerminalOutput(null);
     if (!exercise || !draftKey) {
       setSelectedOptionIds([]);
       setNumericDraft('');
@@ -222,16 +269,47 @@ export function LessonChallengeSection({
   const useCodeEditorForText =
     preferCodeEditor !== null ? preferCodeEditor : defaultToCodeEditor;
 
-  const inferredEditorLanguage: import('../../../shared/types').LabLanguage = (() => {
+  const inferredEditorLanguage: LabLanguage = (() => {
     const rawLang = (exercise?.codeLanguage ?? lessonExercise?.language ?? '').toLowerCase();
     if (rawLang === 'typescript' || rawLang === 'ts') return 'typescript';
     if (rawLang === 'javascript' || rawLang === 'js') return 'javascript';
+    if (rawLang === 'go' || rawLang === 'golang') return 'go';
+    if (rawLang === 'csharp' || rawLang === 'c#') return 'csharp';
     if (rawLang === 'python' || rawLang === 'py') return 'python';
     const ctx = `${session?.subject ?? ''} ${lessonTitle} ${exercise?.prompt ?? ''}`.toLowerCase();
     if (/\b(typescript|tsx)\b/.test(ctx)) return 'typescript';
     if (/\b(javascript|node|react|express)\b/.test(ctx)) return 'javascript';
     return 'python';
   })();
+
+  const activeEditorLanguage: LabLanguage = exercise
+    ? isCodePracticeFormat(exercise.format)
+      ? exercise.codeLanguage ?? inferredEditorLanguage
+      : inferredEditorLanguage
+    : 'python';
+  const activeEditorCode = exercise
+    ? isCodePracticeFormat(exercise.format)
+      ? codeDraft
+      : textDraft
+    : '';
+  const runtimeDecision = exercise
+    ? routeChallengeExecution({
+        language: activeEditorLanguage,
+        sourceCode: activeEditorCode,
+        declaredPackages: exercise.runtimeRequirements?.packages,
+        targetSignature: exercise.targetSignature,
+        browserWorkerAvailable: typeof Worker !== 'undefined',
+        serverRuntimes,
+      })
+    : null;
+  const runtimeBadge: CodeRuntimeBadge | null = runtimeDecision
+    ? {
+        label: runtimeDecision.runtimeLabel,
+        supported: runtimeDecision.supported,
+        mode: runtimeDecision.mode,
+        reason: runtimeDecision.reason,
+      }
+    : null;
 
   const canSubmit = (() => {
     if (!exercise || !actions.canSubmit || busy) return false;
@@ -272,6 +350,15 @@ export function LessonChallengeSection({
     exercise.format !== 'numerical' &&
     (isCodePracticeFormat(exercise.format) || useCodeEditorForText);
 
+  const handleCancelRun = () => {
+    const currentId = activeExecutionIdRef.current;
+    if (!currentId) return;
+    getSharedBrowserExecutionManager().cancel(currentId);
+    setQuickRunning(false);
+    setExecutionPhase(null);
+    setExecutionPhaseDetail(null);
+  };
+
   const handleQuickRunCode = async () => {
     if (!exercise || quickRunning) return;
     const code = isCodePracticeFormat(exercise.format) ? codeDraft : textDraft;
@@ -279,21 +366,63 @@ export function LessonChallengeSection({
     const lang = isCodePracticeFormat(exercise.format)
       ? exercise.codeLanguage ?? inferredEditorLanguage
       : inferredEditorLanguage;
+
+    if (activeExecutionIdRef.current) {
+      getSharedBrowserExecutionManager().cancel(activeExecutionIdRef.current);
+    }
+    executionSeqRef.current += 1;
+    const executionId = `exec-${lessonId}-${exercise.id}-${executionSeqRef.current}-${Date.now()}`;
+    const scopeKey = `${lessonId}:${exercise.id}`;
+    activeExecutionIdRef.current = executionId;
+
     setQuickRunning(true);
+    setExecutionPhase('loading_runtime');
+    setExecutionPhaseDetail('Preparing execution runtime...');
     try {
-      const out = await apiClient.quickRunCode({ language: lang, code });
+      const out = await executeChallengeInBestRuntime({
+        exercise,
+        sourceCode: code,
+        language: lang,
+        scopeKey,
+        executionId,
+        serverRuntimes,
+        onProgress: (evt) => {
+          if (activeExecutionIdRef.current !== evt.executionId) return;
+          setExecutionPhase(evt.phase);
+          setExecutionPhaseDetail(evt.detail);
+        },
+      });
+      if (
+        out.stale ||
+        activeExecutionIdRef.current !== executionId ||
+        (typeof Worker !== 'undefined' &&
+          !getSharedBrowserExecutionManager().isScopeCurrent(scopeKey, executionId))
+      ) {
+        return;
+      }
       setTerminalOutput(out);
     } catch (err) {
+      if (activeExecutionIdRef.current !== executionId) return;
       setTerminalOutput({
-        status: 'error',
+        executionId,
+        status: 'runtime_error',
         passed: false,
+        executed: false,
+        mode: 'browser_formative',
+        runtimeId: 'unavailable',
+        runtimeName: 'Execution Runtime',
         stdout: '',
-        stderr:
-          err instanceof Error ? err.message : 'Failed to run code in sandbox.',
+        stderr: '',
+        runtimeError:
+          err instanceof Error ? err.message : 'Failed to execute code.',
         durationMs: 0,
       });
     } finally {
-      setQuickRunning(false);
+      if (activeExecutionIdRef.current === executionId) {
+        setQuickRunning(false);
+        setExecutionPhase(null);
+        setExecutionPhaseDetail(null);
+      }
     }
   };
 
@@ -574,13 +703,7 @@ export function LessonChallengeSection({
           <CodeIdeEditor
             id="lesson-challenge-code-editor"
             fullHeight
-            fileName={
-              activeLang === 'python'
-                ? 'solution.py'
-                : activeLang === 'typescript'
-                  ? 'solution.ts'
-                  : 'solution.js'
-            }
+            fileName={fileNameForLanguage(activeLang)}
             language={activeLang}
             value={activeValue}
             onChange={setActiveValue}
@@ -591,8 +714,12 @@ export function LessonChallengeSection({
             submissionBanner={submissionBanner}
             terminalOutput={terminalOutput}
             runningCode={quickRunning}
+            executionPhase={executionPhase}
+            executionPhaseDetail={executionPhaseDetail}
             onRunCode={() => void handleQuickRunCode()}
+            onCancelRun={handleCancelRun}
             onClearTerminal={() => setTerminalOutput(null)}
+            runtimeBadge={runtimeBadge}
             starterCode={exercise.starterCode}
             onResetStarter={() => {
               const starter = exercise.starterCode ?? '';
@@ -970,13 +1097,7 @@ export function LessonChallengeSection({
                 </div>
                 <CodeIdeEditor
                   id="lesson-challenge-code-editor"
-                  fileName={
-                    exercise.codeLanguage === 'python'
-                      ? 'solution.py'
-                      : exercise.codeLanguage === 'typescript'
-                        ? 'solution.ts'
-                        : 'solution.js'
-                  }
+                  fileName={fileNameForLanguage(exercise.codeLanguage ?? 'javascript')}
                   language={exercise.codeLanguage ?? 'javascript'}
                   value={codeDraft}
                   onChange={setCodeDraft}
@@ -990,8 +1111,12 @@ export function LessonChallengeSection({
                   expectedExamples={exercise.publicExamples ?? exercise.expectedExamples}
                   terminalOutput={terminalOutput}
                   runningCode={quickRunning}
+                  executionPhase={executionPhase}
+                  executionPhaseDetail={executionPhaseDetail}
                   onRunCode={() => void handleQuickRunCode()}
+                  onCancelRun={handleCancelRun}
                   onClearTerminal={() => setTerminalOutput(null)}
+                  runtimeBadge={runtimeBadge}
                   starterCode={exercise.starterCode}
                   onResetStarter={() => {
                     const starter = exercise.starterCode ?? '';
@@ -1031,13 +1156,7 @@ export function LessonChallengeSection({
                 {useCodeEditorForText ? (
                   <CodeIdeEditor
                     id="lesson-challenge-text-input"
-                    fileName={
-                      inferredEditorLanguage === 'python'
-                        ? 'solution.py'
-                        : inferredEditorLanguage === 'typescript'
-                          ? 'solution.ts'
-                          : 'solution.js'
-                    }
+                    fileName={fileNameForLanguage(inferredEditorLanguage)}
                     language={inferredEditorLanguage}
                     value={textDraft}
                     onChange={setTextDraft}
@@ -1051,8 +1170,12 @@ export function LessonChallengeSection({
                     expectedExamples={exercise.publicExamples ?? exercise.expectedExamples}
                     terminalOutput={terminalOutput}
                     runningCode={quickRunning}
+                    executionPhase={executionPhase}
+                    executionPhaseDetail={executionPhaseDetail}
                     onRunCode={() => void handleQuickRunCode()}
+                    onCancelRun={handleCancelRun}
                     onClearTerminal={() => setTerminalOutput(null)}
+                    runtimeBadge={runtimeBadge}
                     starterCode={exercise.starterCode}
                     onResetStarter={() => {
                       const starter = exercise.starterCode ?? '';

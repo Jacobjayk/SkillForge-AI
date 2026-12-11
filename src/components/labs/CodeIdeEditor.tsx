@@ -734,8 +734,21 @@ export const CodeIdeEditor: React.FC<CodeIdeEditorProps> = ({
   const [suggestions, setSuggestions] = useState<CompletionItem[]>([]);
   const [selectedIdx, setSelectedIdx] = useState(0);
   const [wordStartOffset, setWordStartOffset] = useState(0);
+  const extraExamples = useMemo(
+    () =>
+      expectedExamples.filter(
+        (ex) =>
+          !visibleChecks.some(
+            (vc) =>
+              (vc.input ?? '').trim() === (ex.input ?? '').trim() &&
+              (vc.expectedOutput ?? '').trim() === (ex.output ?? '').trim()
+          )
+      ),
+    [expectedExamples, visibleChecks]
+  );
   const effectiveChecksCount =
-    visibleChecks.length > 0 ? visibleChecks.length : testCriteria.length;
+    (visibleChecks.length > 0 ? visibleChecks.length : testCriteria.length) +
+    extraExamples.length;
   const [panelTab, setPanelTab] = useState<
     'cases' | 'todos' | 'problems' | 'terminal' | 'result'
   >(() =>
@@ -1120,7 +1133,7 @@ export const CodeIdeEditor: React.FC<CodeIdeEditorProps> = ({
               ↺
             </button>
           )}
-          {onRunCode && !readOnly && (
+          {onRunCode && (
             <div className="inline-flex items-center gap-1">
               <button
                 type="button"
@@ -1382,7 +1395,7 @@ export const CodeIdeEditor: React.FC<CodeIdeEditorProps> = ({
                       : 'border-transparent text-slate-400 hover:text-slate-200'
                   }`}
                 >
-                  Checks ({effectiveChecksCount})
+                  Test Cases ({effectiveChecksCount})
                 </button>
               )}
               {resultTabContent && (
@@ -1400,7 +1413,7 @@ export const CodeIdeEditor: React.FC<CodeIdeEditorProps> = ({
                       : 'border-transparent text-slate-400 hover:text-slate-200'
                   }`}
                 >
-                  <span>Results</span>
+                  <span>Test Results</span>
                   {resultTabBadge && (
                     <span
                       className={`px-1.5 py-0.5 rounded-full text-[10px] ${
@@ -1519,57 +1532,127 @@ export const CodeIdeEditor: React.FC<CodeIdeEditorProps> = ({
           >
             {panelTab === 'cases' ? (
               <div className="space-y-1.5">
-                {visibleChecks.length > 0
-                  ? visibleChecks.map((tc, idx) => (
-                      <div
-                        key={tc.id}
-                        className="flex flex-wrap items-center justify-between gap-2 px-3 py-2 rounded-lg border border-white/8 bg-[#101624] text-slate-200"
-                      >
-                        <div className="flex items-center gap-2.5 min-w-0">
-                          <span className="w-5 h-5 rounded bg-white/6 border border-white/10 flex items-center justify-center text-[10px] font-mono text-slate-400 shrink-0">
-                            {idx + 1}
-                          </span>
-                          <span className="text-xs leading-snug">{tc.label}</span>
-                        </div>
-                        {(tc.input || tc.expectedOutput) && (
-                          <div className="flex flex-wrap items-center gap-1.5 font-mono text-[11px]">
-                            {tc.input && (
-                              <span className="px-1.5 py-0.5 rounded bg-white/5 text-slate-300">
-                                IN <span className="text-cyan-300">{tc.input}</span>
+                {(() => {
+                  const liveResults = terminalOutput?.testResults ?? [];
+                  const matchTestCase = (id?: string, label?: string, input?: string) => {
+                    const normLabel = label?.trim().toLowerCase();
+                    const normInput = input?.trim().toLowerCase();
+                    return (
+                      liveResults.find((tr) => id && tr.id === id) ??
+                      liveResults.find(
+                        (tr) =>
+                          (normLabel && tr.name.trim().toLowerCase() === normLabel) ||
+                          (normInput && tr.name.trim().toLowerCase() === normInput)
+                      )
+                    );
+                  };
+
+                  return (
+                    <>
+                      {visibleChecks.length > 0
+                        ? visibleChecks.map((tc, idx) => {
+                            const match = matchTestCase(tc.id, tc.label, tc.input);
+                            return (
+                              <div
+                                key={tc.id}
+                                className={`flex flex-wrap items-center justify-between gap-2 px-3 py-2 rounded-lg border text-slate-200 ${
+                                  match
+                                    ? match.passed
+                                      ? 'border-emerald-500/30 bg-emerald-500/8'
+                                      : 'border-red-500/30 bg-red-500/8'
+                                    : 'border-white/8 bg-[#101624]'
+                                }`}
+                              >
+                                <div className="flex items-center gap-2.5 min-w-0">
+                                  <span
+                                    className={`w-5 h-5 rounded border flex items-center justify-center text-[10px] font-mono shrink-0 ${
+                                      match
+                                        ? match.passed
+                                          ? 'bg-emerald-500/20 border-emerald-400/40 text-emerald-300'
+                                          : 'bg-red-500/20 border-red-400/40 text-red-300'
+                                        : 'bg-white/6 border-white/10 text-slate-400'
+                                    }`}
+                                  >
+                                    {match ? (match.passed ? '✓' : '✕') : idx + 1}
+                                  </span>
+                                  <span className="text-xs leading-snug">{tc.label}</span>
+                                </div>
+                                {(tc.input || tc.expectedOutput || match?.actual !== undefined) && (
+                                  <div className="flex flex-wrap items-center gap-1.5 font-mono text-[11px]">
+                                    {tc.input && (
+                                      <span className="px-1.5 py-0.5 rounded bg-white/5 text-slate-300">
+                                        IN <span className="text-cyan-300">{tc.input}</span>
+                                      </span>
+                                    )}
+                                    {tc.expectedOutput && (
+                                      <span className="px-1.5 py-0.5 rounded bg-emerald-500/10 text-emerald-200">
+                                        OUT <span>{tc.expectedOutput}</span>
+                                      </span>
+                                    )}
+                                    {match && !match.passed && match.actual !== undefined && (
+                                      <span className="px-1.5 py-0.5 rounded bg-red-500/15 text-red-200">
+                                        GOT <span>{match.actual}</span>
+                                      </span>
+                                    )}
+                                  </div>
+                                )}
+                              </div>
+                            );
+                          })
+                        : testCriteria.map((criterion, idx) => (
+                            <div
+                              key={idx}
+                              className="flex items-center gap-3 px-3 py-2 rounded-lg border border-white/8 bg-[#101624] text-slate-200"
+                            >
+                              <span className="w-5 h-5 rounded bg-white/6 border border-white/10 flex items-center justify-center text-[10px] font-mono text-slate-400 shrink-0">
+                                {idx + 1}
                               </span>
-                            )}
-                            {tc.expectedOutput && (
-                              <span className="px-1.5 py-0.5 rounded bg-emerald-500/10 text-emerald-200">
-                                OUT <span>{tc.expectedOutput}</span>
+                              <span className="text-xs leading-snug">{criterion}</span>
+                            </div>
+                          ))}
+                      {extraExamples.map((ex, idx) => {
+                        const match = matchTestCase(
+                          `ex-${idx + 1}`,
+                          ex.description,
+                          ex.input
+                        );
+                        return (
+                          <div
+                            key={`ex-${idx}`}
+                            className={`flex flex-wrap items-center justify-between gap-2 px-3 py-2 rounded-lg border font-mono text-[11px] ${
+                              match
+                                ? match.passed
+                                  ? 'border-emerald-500/30 bg-emerald-500/8'
+                                  : 'border-red-500/30 bg-red-500/8'
+                                : 'border-cyan-500/20 bg-cyan-500/4'
+                            }`}
+                          >
+                            <div className="flex items-center gap-2 min-w-0">
+                              {match && (
+                                <span
+                                  className={`font-semibold ${
+                                    match.passed ? 'text-emerald-300' : 'text-red-300'
+                                  }`}
+                                >
+                                  {match.passed ? '✓' : '✕'}
+                                </span>
+                              )}
+                              <span className="text-slate-300">
+                                IN <span className="text-cyan-300">{ex.input}</span>
                               </span>
-                            )}
+                            </div>
+                            <div className="flex flex-wrap items-center gap-1.5">
+                              <span className="text-emerald-200">OUT {ex.output}</span>
+                              {match && !match.passed && match.actual !== undefined && (
+                                <span className="text-red-200">GOT {match.actual}</span>
+                              )}
+                            </div>
                           </div>
-                        )}
-                      </div>
-                    ))
-                  : testCriteria.map((criterion, idx) => (
-                      <div
-                        key={idx}
-                        className="flex items-center gap-3 px-3 py-2 rounded-lg border border-white/8 bg-[#101624] text-slate-200"
-                      >
-                        <span className="w-5 h-5 rounded bg-white/6 border border-white/10 flex items-center justify-center text-[10px] font-mono text-slate-400 shrink-0">
-                          {idx + 1}
-                        </span>
-                        <span className="text-xs leading-snug">{criterion}</span>
-                      </div>
-                    ))}
-                {visibleChecks.length === 0 &&
-                  expectedExamples.map((ex, idx) => (
-                    <div
-                      key={`ex-${idx}`}
-                      className="flex flex-wrap items-center justify-between gap-2 px-3 py-2 rounded-lg border border-cyan-500/20 bg-cyan-500/4 font-mono text-[11px]"
-                    >
-                      <span className="text-slate-300">
-                        IN <span className="text-cyan-300">{ex.input}</span>
-                      </span>
-                      <span className="text-emerald-200">OUT {ex.output}</span>
-                    </div>
-                  ))}
+                        );
+                      })}
+                    </>
+                  );
+                })()}
               </div>
             ) : panelTab === 'result' && resultTabContent ? (
               <div>{resultTabContent}</div>

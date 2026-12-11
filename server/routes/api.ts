@@ -83,6 +83,7 @@ import {
   selectAdaptivePractice,
 } from '../adaptive/practiceSelector';
 import {
+  sanitizeAssessmentForClient,
   sanitizeLearningPathForClient,
   sanitizeLessonForClient,
 } from '../adaptive/challengeContract';
@@ -2042,11 +2043,13 @@ apiRouter.get(
   asyncHandler(async (req, res) => {
     const repo = getRepositoryForRequest(req);
     const snapshot = await repo.getSnapshot();
-    // Never leak hidden lesson-challenge answer keys or reference solutions in workspace payload
+    // Never leak hidden lesson-challenge or assessment answer keys / reference solutions in workspace payload
     const sanitizedPaths = snapshot.learningPaths.map(sanitizeLearningPathForClient);
+    const sanitizedAssessments = snapshot.assessments.map(sanitizeAssessmentForClient);
     res.json({
       ...snapshot,
       learningPaths: sanitizedPaths,
+      assessments: sanitizedAssessments,
       capabilities: {
         isReviewer: Boolean(req.learner?.isReviewer),
         isAdmin: Boolean(req.learner?.isAdmin),
@@ -2188,6 +2191,7 @@ apiRouter.post(
     res.json({
       ...snapshot,
       learningPaths: snapshot.learningPaths.map(sanitizeLearningPathForClient),
+      assessments: snapshot.assessments.map(sanitizeAssessmentForClient),
     });
   })
 );
@@ -2269,8 +2273,10 @@ apiRouter.post(
     res.status(201).json({
       learningPath: sanitizeLearningPathForClient(generated.learningPath),
       competencies: generated.competencies,
-      assessment: generated.starterAssessment,
-      assessments: generated.assessments,
+      assessment: generated.starterAssessment
+        ? sanitizeAssessmentForClient(generated.starterAssessment)
+        : undefined,
+      assessments: generated.assessments.map(sanitizeAssessmentForClient),
       expectedCoverage: generated.learningPath.expectedCoverage,
     });
   })
@@ -3773,7 +3779,7 @@ apiRouter.post(
       competencies: snapshot.competencies.filter((c) => c.learningPathId === pathId),
     });
     await repo.saveAssessment(assessment);
-    res.status(201).json(assessment);
+    res.status(201).json(sanitizeAssessmentForClient(assessment));
   })
 );
 

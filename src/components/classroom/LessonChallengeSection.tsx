@@ -611,8 +611,8 @@ export function LessonChallengeSection({
             submitDisabled={actions.canSubmit ? !canSubmit || busy : busy}
             submitLabel={editorState.primaryActionLabel}
             testCriteria={cleanCriteria}
-            testCases={exercise.testCases}
-            expectedExamples={exercise.expectedExamples}
+            visibleChecks={exercise.visibleChecks}
+            expectedExamples={exercise.publicExamples ?? exercise.expectedExamples}
             resultTabContent={renderEvaluationFeedback()}
             resultTabBadge={resultBadge}
             resultVersion={session.attempts.length}
@@ -986,8 +986,8 @@ export function LessonChallengeSection({
                   readOnly={editorState.isReadOnly}
                   submissionBanner={submissionBanner}
                   testCriteria={cleanCriteria}
-                  testCases={exercise.testCases}
-                  expectedExamples={exercise.expectedExamples}
+                  visibleChecks={exercise.visibleChecks}
+                  expectedExamples={exercise.publicExamples ?? exercise.expectedExamples}
                   terminalOutput={terminalOutput}
                   runningCode={quickRunning}
                   onRunCode={() => void handleQuickRunCode()}
@@ -1047,8 +1047,8 @@ export function LessonChallengeSection({
                     readOnly={editorState.isReadOnly}
                     submissionBanner={submissionBanner}
                     testCriteria={cleanCriteria}
-                    testCases={exercise.testCases}
-                    expectedExamples={exercise.expectedExamples}
+                    visibleChecks={exercise.visibleChecks}
+                    expectedExamples={exercise.publicExamples ?? exercise.expectedExamples}
                     terminalOutput={terminalOutput}
                     runningCode={quickRunning}
                     onRunCode={() => void handleQuickRunCode()}

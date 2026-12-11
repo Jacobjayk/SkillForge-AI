@@ -69,32 +69,59 @@ module.exports = { createTokenBucket };`,
   assert.equal(countMatchingTmpDirs('sub-js-fail').length, 0);
 });
 
-test('sandboxRunner executes TypeScript and Python solutions in isolated subprocesses', async () => {
+test('sandboxRunner executes TypeScript and verifies Python runtime availability honestly', async (t) => {
+  const { detectRuntimeCapabilities } = await import('./exercises');
+  const caps = detectRuntimeCapabilities();
   const tsEx = findExerciseById('lab-ts-circuit-breaker');
   const pyEx = findExerciseById('lab-py-lru-cache');
   assert.ok(tsEx, 'lab-ts-circuit-breaker exercise should exist');
   assert.ok(pyEx, 'lab-py-lru-cache exercise should exist');
 
-  const tsRes = await executeLabInSandbox({
-    submissionId: 'sub-ts-pass',
-    exerciseId: tsEx.id,
-    language: 'typescript',
-    files: tsEx.referenceFiles ?? tsEx.starterFiles,
+  await t.test('TypeScript solution executes in isolated subprocess', async () => {
+    const tsRes = await executeLabInSandbox({
+      submissionId: 'sub-ts-pass',
+      exerciseId: tsEx.id,
+      language: 'typescript',
+      files: tsEx.referenceFiles ?? tsEx.starterFiles,
+    });
+    assert.equal(tsRes.status, 'passed');
+    assert.equal(tsRes.passedTests, 4);
+    assert.equal(countMatchingTmpDirs('sub-ts-pass').length, 0);
   });
-  assert.equal(tsRes.status, 'passed');
-  assert.equal(tsRes.passedTests, 4);
 
-  const pyRes = await executeLabInSandbox({
-    submissionId: 'sub-py-pass',
-    exerciseId: pyEx.id,
-    language: 'python',
-    files: pyEx.referenceFiles ?? pyEx.starterFiles,
+  await t.test('Missing Python runtime reports unavailable_runtime distinctly from failed execution', async () => {
+    if (caps.python.supported) {
+      return;
+    }
+    const pyRes = await executeLabInSandbox({
+      submissionId: 'sub-py-unavailable',
+      exerciseId: pyEx.id,
+      language: 'python',
+      files: pyEx.referenceFiles ?? pyEx.starterFiles,
+    });
+    assert.equal(pyRes.status, 'unavailable_runtime');
+    assert.equal(pyRes.passed, false);
+    assert.notEqual(pyRes.status, 'failed');
+    assert.notEqual(pyRes.status, 'runtime_error');
+    assert.ok(pyRes.blockedReason && pyRes.blockedReason.toLowerCase().includes('unavailable'));
+    assert.equal(countMatchingTmpDirs('sub-py-unavailable').length, 0);
   });
-  assert.equal(pyRes.status, 'passed');
-  assert.equal(pyRes.passedTests, 4);
 
-  assert.equal(countMatchingTmpDirs('sub-ts-pass').length, 0);
-  assert.equal(countMatchingTmpDirs('sub-py-pass').length, 0);
+  await t.test('Live Python execution passes when Python 3 is available', async (sub) => {
+    if (!caps.python.supported) {
+      sub.skip('Python 3 interpreter (python3) unavailable on PATH; live Python execution not verified');
+      return;
+    }
+    const pyRes = await executeLabInSandbox({
+      submissionId: 'sub-py-pass',
+      exerciseId: pyEx.id,
+      language: 'python',
+      files: pyEx.referenceFiles ?? pyEx.starterFiles,
+    });
+    assert.equal(pyRes.status, 'passed');
+    assert.equal(pyRes.passedTests, 4);
+    assert.equal(countMatchingTmpDirs('sub-py-pass').length, 0);
+  });
 });
 
 test('sandboxRunner blocks dangerous imports, env access, path traversal, and aborts infinite loops on timeout', async () => {
@@ -210,8 +237,30 @@ test('detectRuntimeCapabilities explicitly probes all 5 runtimes and sandboxRunn
   assert.equal(caps.javascript.supported, true);
   assert.ok(caps.javascript.version?.startsWith('v'));
   assert.equal(caps.typescript.supported, true);
-  assert.equal(caps.python.supported, true);
-  assert.ok(caps.python.version?.includes('Python'));
+  if (caps.python.supported) {
+    assert.ok(caps.python.version?.includes('Python'));
+  } else {
+    assert.equal(caps.python.isolationLevel, 'unavailable');
+    assert.ok(caps.python.missingDependency?.includes('python3'));
+  }
+
+  // Deterministic mock probe coverage for both Python-present and Python-absent hosts
+  const mockWithPython = detectRuntimeCapabilities((cmd) => {
+    if (cmd === 'python3') return { ok: true, output: 'Python 3.11.9' };
+    if (cmd === process.execPath) return { ok: true, output: 'v22.0.0' };
+    return { ok: false, output: null };
+  });
+  assert.equal(mockWithPython.python.supported, true);
+  assert.equal(mockWithPython.python.version, 'Python 3.11.9');
+  assert.equal(mockWithPython.python.isolationLevel, 'dev_subprocess');
+
+  const mockWithoutPython = detectRuntimeCapabilities((cmd) => {
+    if (cmd === process.execPath) return { ok: true, output: 'v22.0.0' };
+    return { ok: false, output: null };
+  });
+  assert.equal(mockWithoutPython.python.supported, false);
+  assert.equal(mockWithoutPython.python.isolationLevel, 'unavailable');
+  assert.ok(mockWithoutPython.python.missingDependency?.includes('python3'));
 
   // Missing binaries are explicitly documented without simulation
   if (!caps.go.supported) {

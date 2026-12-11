@@ -720,10 +720,13 @@ export async function generateAdaptivePracticeExercise(params: {
               ? { targetSignature: normalized.targetSignature }
               : {}),
             ...(normalized.expectedExamples
-              ? { expectedExamples: normalized.expectedExamples }
+              ? {
+                  expectedExamples: normalized.expectedExamples,
+                  publicExamples: normalized.expectedExamples,
+                }
               : {}),
-            ...(normalized.testCases.length > 0
-              ? { testCases: normalized.testCases }
+            ...(normalized.visibleChecks.length > 0
+              ? { visibleChecks: normalized.visibleChecks }
               : {}),
             ...(normalized.todoLocations.length > 0
               ? { todoLocations: normalized.todoLocations }

@@ -1,6 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 import type {
   Competency,
@@ -617,10 +618,10 @@ test('Phase 4.0 anti-single-recall mastery safeguard: single successful ordinary
   assert.notEqual(transition.newStatus, 'mastered');
 
   // Also test repository-level recordRetentionReview and recordRevisionItemAttempt cannot award mastery from 1 recall
-  const tmpFile = path.join(
-    '/tmp',
-    `skillforge-retention-safeguard-${Date.now()}-${Math.random().toString(36).slice(2)}.json`
+  const tmpDir = fs.mkdtempSync(
+    path.join(os.tmpdir(), 'skillforge-retention-safeguard-')
   );
+  const tmpFile = path.join(tmpDir, 'workspace.json');
   try {
     const repo = new FileLearningRepository(tmpFile, { id: 'user-safeguard' });
     const snap = await repo.getSnapshot();
@@ -735,8 +736,11 @@ test('Phase 4.0 anti-single-recall mastery safeguard: single successful ordinary
     assert.equal(revOutcome.evidence?.sourceType, 'exercise');
     assert.notEqual(revOutcome.competency?.status, 'mastered');
   } finally {
-    if (fs.existsSync(tmpFile)) {
-      fs.unlinkSync(tmpFile);
-    }
+    fs.rmSync(tmpDir, {
+      recursive: true,
+      force: true,
+      maxRetries: 4,
+      retryDelay: 50,
+    });
   }
 });

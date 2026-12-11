@@ -306,9 +306,67 @@ test('Challenge retry lifecycle preserves attempt history, restores unlocked sta
   });
 });
 
-test('Hidden reference solutions and sandbox test harnesses NEVER leak across any learner-facing API endpoint', async () => {
+const FORBIDDEN_PRE_SUBMIT_KEYS = new Set([
+  'referenceSolution',
+  'sandboxTestCode',
+  'privateTestCases',
+  'testCases',
+  'correctOptionIds',
+  'expectedNumericValue',
+  'numericTolerance',
+  'expectedAnswer',
+  'rubricCriteria',
+  'partialCreditGuidance',
+  'partialCreditRules',
+  'evaluationStrategy',
+  'harnessCode',
+  'referenceFiles',
+  'patternFingerprint',
+  'rubric',
+  'expectedCriteria',
+]);
+
+function collectForbiddenHits(
+  value: unknown,
+  forbiddenKeys: Set<string>,
+  forbiddenMarkers: string[],
+  currentPath = 'root'
+): string[] {
+  const hits: string[] = [];
+  if (typeof value === 'string') {
+    for (const marker of forbiddenMarkers) {
+      if (value.includes(marker)) {
+        hits.push(`${currentPath} contains marker "${marker}"`);
+      }
+    }
+    return hits;
+  }
+  if (!value || typeof value !== 'object') return hits;
+  if (Array.isArray(value)) {
+    value.forEach((item, idx) => {
+      hits.push(
+        ...collectForbiddenHits(item, forbiddenKeys, forbiddenMarkers, `${currentPath}[${idx}]`)
+      );
+    });
+    return hits;
+  }
+  for (const [k, v] of Object.entries(value as Record<string, unknown>)) {
+    const childPath = `${currentPath}.${k}`;
+    if (forbiddenKeys.has(k)) {
+      hits.push(`forbidden key "${childPath}"`);
+    }
+    hits.push(...collectForbiddenHits(v, forbiddenKeys, forbiddenMarkers, childPath));
+  }
+  return hits;
+}
+
+test('Recursive serialization audit: NO forbidden answer/rubric/test fields or markers leak across any learner-facing API endpoint', async () => {
   await withTestServer(async (baseUrl) => {
     const ws = await reqJson<WorkspaceSnapshot>(baseUrl, '/workspace');
+    assert.deepEqual(
+      collectForbiddenHits(ws.body, FORBIDDEN_PRE_SUBMIT_KEYS, [SECRET_REF_SOL, SECRET_TEST_CODE], 'GET /workspace'),
+      []
+    );
     const lp = ws.body.learningPaths[0];
     const mod = lp.milestones[0].modules[0];
     const les = mod.lessons[0];
@@ -323,20 +381,21 @@ test('Hidden reference solutions and sandbox test harnesses NEVER leak across an
       }),
     });
     assert.equal(enriched.status, 200);
-    assert.equal(
-      JSON.stringify(enriched.body).includes(SECRET_REF_SOL),
-      false,
-      'POST /lessons/enrich must strip referenceSolution'
-    );
-    assert.equal(
-      JSON.stringify(enriched.body).includes(SECRET_TEST_CODE),
-      false,
-      'POST /lessons/enrich must strip sandboxTestCode'
+    assert.deepEqual(
+      collectForbiddenHits(
+        enriched.body,
+        FORBIDDEN_PRE_SUBMIT_KEYS,
+        [SECRET_REF_SOL, SECRET_TEST_CODE],
+        'POST /lessons/enrich'
+      ),
+      []
     );
     assert.equal(
       enriched.body.exercises[0]?.targetSignature,
       '@app.get("/health")\nasync def health()'
     );
+    assert.ok((enriched.body.exercises[0]?.visibleChecks?.length ?? 0) > 0);
+    assert.ok((enriched.body.exercises[0]?.publicExamples?.length ?? 0) > 0);
 
     // PUT /paths/:pathId must also strip secrets in response
     const putPath = await reqJson<LearningPath>(baseUrl, `/paths/${lp.id}`, {
@@ -344,13 +403,35 @@ test('Hidden reference solutions and sandbox test harnesses NEVER leak across an
       body: JSON.stringify({ title: lp.title }),
     });
     assert.equal(putPath.status, 200);
-    assert.equal(JSON.stringify(putPath.body).includes(SECRET_REF_SOL), false);
-    assert.equal(JSON.stringify(putPath.body).includes(SECRET_TEST_CODE), false);
+    assert.deepEqual(
+      collectForbiddenHits(
+        putPath.body,
+        FORBIDDEN_PRE_SUBMIT_KEYS,
+        [SECRET_REF_SOL, SECRET_TEST_CODE],
+        'PUT /paths/:pathId'
+      ),
+      []
+    );
 
-    // GET /workspace after enrichment must not expose secrets
+    // GET /workspace & POST /workspace/reset must never expose forbidden fields
     const ws2 = await reqJson<WorkspaceSnapshot>(baseUrl, '/workspace');
-    assert.equal(JSON.stringify(ws2.body.learningPaths).includes(SECRET_REF_SOL), false);
-    assert.equal(JSON.stringify(ws2.body.learningPaths).includes(SECRET_TEST_CODE), false);
+    assert.deepEqual(
+      collectForbiddenHits(
+        { learningPaths: ws2.body.learningPaths, assessments: ws2.body.assessments },
+        FORBIDDEN_PRE_SUBMIT_KEYS,
+        [SECRET_REF_SOL, SECRET_TEST_CODE],
+        'GET /workspace (post-enrich)'
+      ),
+      []
+    );
+
+    // GET /labs/exercises must not expose harnessCode / referenceFiles
+    const labsRes = await reqJson<{ exercises: unknown[] }>(baseUrl, '/labs/exercises');
+    assert.equal(labsRes.status, 200);
+    assert.deepEqual(
+      collectForbiddenHits(labsRes.body.exercises, FORBIDDEN_PRE_SUBMIT_KEYS, [], 'GET /labs/exercises'),
+      []
+    );
 
     // POST /practice/sessions + GET /practice/sessions/:id + POST /hint must strip secrets pre-submission
     const started = await reqJson<PracticeSessionActionResponse>(
@@ -369,15 +450,29 @@ test('Hidden reference solutions and sandbox test harnesses NEVER leak across an
       }
     );
     assert.equal(started.status, 201);
-    assert.equal(JSON.stringify(started.body).includes(SECRET_REF_SOL), false);
-    assert.equal(JSON.stringify(started.body).includes(SECRET_TEST_CODE), false);
+    assert.deepEqual(
+      collectForbiddenHits(
+        started.body.session,
+        FORBIDDEN_PRE_SUBMIT_KEYS,
+        [SECRET_REF_SOL, SECRET_TEST_CODE],
+        'POST /practice/sessions'
+      ),
+      []
+    );
 
     const fetched = await reqJson<{ session: PracticeSessionPublic }>(
       baseUrl,
       `/practice/sessions/${started.body.session.id}`
     );
-    assert.equal(JSON.stringify(fetched.body).includes(SECRET_REF_SOL), false);
-    assert.equal(JSON.stringify(fetched.body).includes(SECRET_TEST_CODE), false);
+    assert.deepEqual(
+      collectForbiddenHits(
+        fetched.body.session,
+        FORBIDDEN_PRE_SUBMIT_KEYS,
+        [SECRET_REF_SOL, SECRET_TEST_CODE],
+        'GET /practice/sessions/:id'
+      ),
+      []
+    );
 
     const hinted = await reqJson<PracticeSessionActionResponse>(
       baseUrl,
@@ -392,7 +487,71 @@ test('Hidden reference solutions and sandbox test harnesses NEVER leak across an
       }
     );
     assert.equal(hinted.status, 200);
-    assert.equal(JSON.stringify(hinted.body).includes(SECRET_REF_SOL), false);
-    assert.equal(JSON.stringify(hinted.body).includes(SECRET_TEST_CODE), false);
+    assert.deepEqual(
+      collectForbiddenHits(
+        hinted.body.session,
+        FORBIDDEN_PRE_SUBMIT_KEYS,
+        [SECRET_REF_SOL, SECRET_TEST_CODE],
+        'POST /practice/sessions/:id/hint'
+      ),
+      []
+    );
+
+    // Even AFTER submission, private test harnesses, rubrics, expectedAnswer, correctOptionIds, and patternFingerprint must stay hidden
+    const postSubmitForbidden = new Set([
+      'sandboxTestCode',
+      'privateTestCases',
+      'testCases',
+      'correctOptionIds',
+      'expectedNumericValue',
+      'numericTolerance',
+      'expectedAnswer',
+      'rubricCriteria',
+      'partialCreditGuidance',
+      'partialCreditRules',
+      'evaluationStrategy',
+    ]);
+    const submitted = await reqJson<PracticeSessionActionResponse>(
+      baseUrl,
+      `/practice/sessions/${started.body.session.id}/submit`,
+      {
+        method: 'POST',
+        body: JSON.stringify({
+          submission: { codeResponse: '@app.get("/health")\nasync def health():\n    return {"status": "ok"}' },
+          expectedVersion: hinted.body.session.version,
+          clientRequestId: 'sec-sub-1',
+        }),
+      }
+    );
+    assert.equal(submitted.status, 200);
+    assert.deepEqual(
+      collectForbiddenHits(
+        submitted.body.session,
+        postSubmitForbidden,
+        [SECRET_TEST_CODE],
+        'POST /practice/sessions/:id/submit'
+      ),
+      []
+    );
+    assert.equal(
+      'patternFingerprint' in
+        (submitted.body.session.currentExercise as unknown as Record<string, unknown>),
+      false
+    );
+
+    // POST /workspace/reset must also sanitize paths and assessments
+    const resetRes = await reqJson<WorkspaceSnapshot>(baseUrl, '/workspace/reset', {
+      method: 'POST',
+    });
+    assert.equal(resetRes.status, 200);
+    assert.deepEqual(
+      collectForbiddenHits(
+        { learningPaths: resetRes.body.learningPaths, assessments: resetRes.body.assessments },
+        FORBIDDEN_PRE_SUBMIT_KEYS,
+        [SECRET_REF_SOL, SECRET_TEST_CODE],
+        'POST /workspace/reset'
+      ),
+      []
+    );
   });
 });

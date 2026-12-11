@@ -2816,10 +2816,13 @@ export async function generateStructuredCurriculum(params: {
                     ? { targetSignature: normalizedChallenge.targetSignature }
                     : {}),
                   ...(normalizedChallenge.expectedExamples
-                    ? { expectedExamples: normalizedChallenge.expectedExamples }
+                    ? {
+                        expectedExamples: normalizedChallenge.expectedExamples,
+                        publicExamples: normalizedChallenge.expectedExamples,
+                      }
                     : {}),
-                  ...(normalizedChallenge.testCases.length > 0
-                    ? { testCases: normalizedChallenge.testCases }
+                  ...(normalizedChallenge.visibleChecks.length > 0
+                    ? { visibleChecks: normalizedChallenge.visibleChecks }
                     : {}),
                   ...(validatedStarter && validatedStarter.todoLocations.length > 0
                     ? { todoLocations: validatedStarter.todoLocations }

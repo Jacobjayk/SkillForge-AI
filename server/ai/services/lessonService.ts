@@ -554,9 +554,14 @@ Pedagogical & Domain Standards:
         ? { targetSignature: normalized.targetSignature }
         : {}),
       ...(normalized.expectedExamples
-        ? { expectedExamples: normalized.expectedExamples }
+        ? {
+            expectedExamples: normalized.expectedExamples,
+            publicExamples: normalized.expectedExamples,
+          }
         : {}),
-      ...(normalized.testCases.length > 0 ? { testCases: normalized.testCases } : {}),
+      ...(normalized.visibleChecks.length > 0
+        ? { visibleChecks: normalized.visibleChecks }
+        : {}),
       ...(normalized.todoLocations.length > 0
         ? { todoLocations: normalized.todoLocations }
         : {}),
@@ -635,7 +640,7 @@ Pedagogical & Domain Standards:
           acceptanceCriteria: existing0.acceptanceCriteria,
           targetSignature: existing0.targetSignature ?? primaryEnriched?.targetSignature,
           expectedExamples: existing0.expectedExamples ?? primaryEnriched?.expectedExamples,
-          testCases: existing0.testCases,
+          visibleChecks: existing0.visibleChecks,
           language: existing0.language as LabLanguage | undefined,
         });
         return [
@@ -652,10 +657,13 @@ Pedagogical & Domain Standards:
               ? { targetSignature: repairedExisting.targetSignature }
               : {}),
             ...(repairedExisting.expectedExamples
-              ? { expectedExamples: repairedExisting.expectedExamples }
+              ? {
+                  expectedExamples: repairedExisting.expectedExamples,
+                  publicExamples: repairedExisting.expectedExamples,
+                }
               : {}),
-            ...(repairedExisting.testCases.length > 0
-              ? { testCases: repairedExisting.testCases }
+            ...(repairedExisting.visibleChecks.length > 0
+              ? { visibleChecks: repairedExisting.visibleChecks }
               : {}),
             ...(repairedExisting.todoLocations.length > 0
               ? { todoLocations: repairedExisting.todoLocations }

@@ -166,11 +166,20 @@ export interface ChallengeExpectedExample {
   description?: string;
 }
 
-export interface ChallengeTestCasePublic {
+export interface ChallengeVisibleCheck {
   id: string;
   label: string;
   input?: string;
   expectedOutput?: string;
+}
+
+export interface ChallengePrivateTestCase {
+  id: string;
+  name: string;
+  assertionCode?: string;
+  input?: string;
+  expectedOutput?: string;
+  hidden?: boolean;
 }
 
 export interface ChallengeRuntimeRequirements {
@@ -179,7 +188,12 @@ export interface ChallengeRuntimeRequirements {
   executionMode: 'sandbox' | 'rubric_fallback';
 }
 
-export interface Exercise {
+/**
+ * Strictly learner-safe public projection of a Lesson Exercise.
+ * NEVER includes server-only answer keys, evaluation rubrics, reference solutions,
+ * or private test assertions.
+ */
+export interface PublicLessonExercise {
   id: string;
   lessonId: string;
   title: string;
@@ -190,25 +204,29 @@ export interface Exercise {
   acceptanceCriteria: string[];
   hints: string[];
   verificationMode: 'deterministic_js' | 'ai_rubric' | 'sandbox_execution';
-  /** Structured interactive challenge contract (optional for legacy lessons) */
+  responseFormat?: PracticeExerciseFormat;
+  options?: PracticeExerciseOption[];
+  numericUnit?: string;
   targetSignature?: string;
   expectedExamples?: ChallengeExpectedExample[];
-  testCases?: ChallengeTestCasePublic[];
+  publicExamples?: ChallengeExpectedExample[];
+  visibleChecks?: ChallengeVisibleCheck[];
   todoLocations?: string[];
   runtimeRequirements?: ChallengeRuntimeRequirements;
-  responseFormat?: PracticeExerciseFormat;
+}
+
+export interface Exercise extends PublicLessonExercise {
   evaluationStrategy?:
     | 'deterministic_objective'
     | 'deterministic_numerical'
     | 'sandbox_execution'
     | 'ai_rubric';
-  options?: PracticeExerciseOption[];
-  /** Hidden server-side answer keys — stripped before client delivery */
+  /** Server-only evaluation material — stripped by toPublicLessonExercise before client delivery */
   correctOptionIds?: string[];
   expectedNumericValue?: number;
   numericTolerance?: number;
-  numericUnit?: string;
   partialCreditRules?: string;
+  privateTestCases?: ChallengePrivateTestCase[];
   sandboxTestCode?: string;
   referenceSolution?: string;
 }
@@ -1665,11 +1683,13 @@ export interface PracticeExerciseFull {
   codeLanguage?: LabLanguage;
   targetSignature?: string;
   expectedExamples?: ChallengeExpectedExample[];
-  testCases?: ChallengeTestCasePublic[];
+  publicExamples?: ChallengeExpectedExample[];
+  visibleChecks?: ChallengeVisibleCheck[];
   todoLocations?: string[];
   runtimeRequirements?: ChallengeRuntimeRequirements;
   hints: PracticeExerciseHint[];
   // Server-only evaluation secrets — NEVER expose to client before submission or worked solution
+  privateTestCases?: ChallengePrivateTestCase[];
   correctOptionIds?: string[];
   expectedNumericValue?: number;
   numericTolerance?: number;
@@ -1706,7 +1726,8 @@ export interface PracticeExercisePublic {
   codeLanguage?: LabLanguage;
   targetSignature?: string;
   expectedExamples?: ChallengeExpectedExample[];
-  testCases?: ChallengeTestCasePublic[];
+  publicExamples?: ChallengeExpectedExample[];
+  visibleChecks?: ChallengeVisibleCheck[];
   todoLocations?: string[];
   runtimeRequirements?: ChallengeRuntimeRequirements;
   totalHintsAvailable: number;
@@ -2153,7 +2174,8 @@ export interface AssessmentItemPublic {
   codeLanguage?: LabLanguage;
   targetSignature?: string;
   expectedExamples?: ChallengeExpectedExample[];
-  testCases?: ChallengeTestCasePublic[];
+  publicExamples?: ChallengeExpectedExample[];
+  visibleChecks?: ChallengeVisibleCheck[];
   todoLocations?: string[];
   runtimeRequirements?: ChallengeRuntimeRequirements;
   totalHintsAvailable: number;

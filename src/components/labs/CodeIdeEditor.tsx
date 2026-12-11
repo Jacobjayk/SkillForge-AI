@@ -1,7 +1,7 @@
 import React, { useMemo, useRef, useState } from 'react';
 import type {
   ChallengeExpectedExample,
-  ChallengeTestCasePublic,
+  ChallengeVisibleCheck,
   LabLanguage,
 } from '../../../shared/types';
 
@@ -47,7 +47,7 @@ interface CodeIdeEditorProps {
   submitLabel?: string;
   extraToolbarActions?: React.ReactNode;
   testCriteria?: string[];
-  testCases?: ChallengeTestCasePublic[];
+  visibleChecks?: ChallengeVisibleCheck[];
   expectedExamples?: ChallengeExpectedExample[];
   resultTabContent?: React.ReactNode;
   resultTabBadge?: { label: string; tone: 'pass' | 'partial' | 'fail' } | null;
@@ -560,7 +560,7 @@ export const CodeIdeEditor: React.FC<CodeIdeEditorProps> = ({
   submitLabel = 'Submit',
   extraToolbarActions,
   testCriteria = [],
-  testCases = [],
+  visibleChecks = [],
   expectedExamples = [],
   resultTabContent,
   resultTabBadge = null,
@@ -574,7 +574,7 @@ export const CodeIdeEditor: React.FC<CodeIdeEditorProps> = ({
   const [selectedIdx, setSelectedIdx] = useState(0);
   const [wordStartOffset, setWordStartOffset] = useState(0);
   const effectiveChecksCount =
-    testCases.length > 0 ? testCases.length : testCriteria.length;
+    visibleChecks.length > 0 ? visibleChecks.length : testCriteria.length;
   const [panelTab, setPanelTab] = useState<
     'cases' | 'todos' | 'problems' | 'terminal' | 'result'
   >(() =>
@@ -1303,8 +1303,8 @@ export const CodeIdeEditor: React.FC<CodeIdeEditorProps> = ({
           >
             {panelTab === 'cases' ? (
               <div className="space-y-1.5">
-                {testCases.length > 0
-                  ? testCases.map((tc, idx) => (
+                {visibleChecks.length > 0
+                  ? visibleChecks.map((tc, idx) => (
                       <div
                         key={tc.id}
                         className="flex flex-wrap items-center justify-between gap-2 px-3 py-2 rounded-lg border border-white/8 bg-[#101624] text-slate-200"
@@ -1342,7 +1342,7 @@ export const CodeIdeEditor: React.FC<CodeIdeEditorProps> = ({
                         <span className="text-xs leading-snug">{criterion}</span>
                       </div>
                     ))}
-                {testCases.length === 0 &&
+                {visibleChecks.length === 0 &&
                   expectedExamples.map((ex, idx) => (
                     <div
                       key={`ex-${idx}`}

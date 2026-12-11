@@ -87,7 +87,7 @@ test('extractAndNormalizeChallengeTask extracts fenced multiline starter code wh
   );
   assert.ok(normalized.starterCode?.includes('# TODO: Return {"status": "ok"}'));
   assert.equal(normalized.todoLocations.length, 1);
-  assert.equal(normalized.testCases[0]?.input, 'GET /health');
+  assert.equal(normalized.visibleChecks[0]?.input, 'GET /health');
   assert.deepEqual(normalized.runtimeRequirements, {
     language: 'python',
     packages: ['fastapi'],
@@ -294,4 +294,148 @@ test('legacy Lesson without targetSignature/expectedExamples/starterCode builds 
   const serialized = JSON.stringify(pub);
   assert.ok(!serialized.includes('SECRET_LEGACY_REF_SOLUTION'));
   assert.ok(!serialized.includes('SECRET_LEGACY_TEST_CODE'));
+});
+
+test('validateStarterCodeSyntax distinguishes parser syntax checks (esbuild / optional CPython AST) from structural checks with explicit limitations', () => {
+  const tsCheck = validateStarterCodeSyntax(
+    'export function ping(): string { return "pong"; }',
+    'typescript'
+  );
+  assert.equal(tsCheck.valid, true);
+  assert.equal(tsCheck.validationKind, 'syntax');
+  assert.equal(tsCheck.validatorTool, 'esbuild');
+
+  // Python when AST interpreter unavailable reports structural kind + limitation honestly
+  const pyStructural = validateStarterCodeSyntax(
+    'def ping():\n    return "pong"',
+    'python',
+    { pythonAstCheck: () => ({ available: false }) }
+  );
+  assert.equal(pyStructural.valid, true);
+  assert.equal(pyStructural.validationKind, 'structural');
+  assert.ok(pyStructural.limitation?.includes('structural'));
+
+  // Python when CPython AST parser is available upgrades to real syntax validation
+  const pyAst = validateStarterCodeSyntax(
+    'def ping():\n    return "pong"',
+    'python',
+    { pythonAstCheck: () => ({ available: true, valid: true }) }
+  );
+  assert.equal(pyAst.valid, true);
+  assert.equal(pyAst.validationKind, 'syntax');
+  assert.equal(pyAst.validatorTool, 'python-ast');
+
+  // Go and C# report structural limitation honestly
+  const goCheck = validateStarterCodeSyntax(
+    'package main\nfunc main() {\n}',
+    'go'
+  );
+  assert.equal(goCheck.valid, true);
+  assert.equal(goCheck.validationKind, 'structural');
+  assert.ok(goCheck.limitation?.includes('Go'));
+
+  const csCheck = validateStarterCodeSyntax(
+    'public class App {\n  public void Run() {\n  }\n}',
+    'csharp'
+  );
+  assert.equal(csCheck.valid, true);
+  assert.equal(csCheck.validationKind, 'structural');
+  assert.ok(csCheck.limitation?.includes('.NET'));
+});
+
+test('validateStarterCodeSyntax catches malformed strings, comments, indentation, delimiters, declarations, and multiline TODOs', () => {
+  const pythonAstOff = { pythonAstCheck: () => ({ available: false }) };
+
+  // Unclosed string & docstring
+  assert.equal(
+    validateStarterCodeSyntax('def f():\n    return "unclosed', 'python', pythonAstOff).valid,
+    false
+  );
+  assert.equal(
+    validateStarterCodeSyntax('"""unclosed docstring\ndef f():\n    pass', 'python', pythonAstOff).valid,
+    false
+  );
+
+  // Mixed tabs/spaces & invalid indentation / unindent
+  assert.equal(
+    validateStarterCodeSyntax('def f():\n \tpass', 'python', pythonAstOff).valid,
+    false
+  );
+  assert.equal(
+    validateStarterCodeSyntax('x = 1\n    y = 2', 'python', pythonAstOff).valid,
+    false
+  );
+  assert.equal(
+    validateStarterCodeSyntax('def f():\n    if True:\n        x = 1\n  y = 2', 'python', pythonAstOff).valid,
+    false
+  );
+
+  // Missing delimiter & invalid parameter list
+  assert.equal(
+    validateStarterCodeSyntax('def f(a b):\n    pass', 'python', pythonAstOff).valid,
+    false
+  );
+  assert.equal(
+    validateStarterCodeSyntax('def f(a):\n    return (a + 1', 'python', pythonAstOff).valid,
+    false
+  );
+
+  // Invalid declarations
+  assert.equal(
+    validateStarterCodeSyntax('def 123invalid():\n    pass', 'python', pythonAstOff).valid,
+    false
+  );
+  assert.equal(
+    validateStarterCodeSyntax('async def :\n    pass', 'python', pythonAstOff).valid,
+    false
+  );
+
+  // Multiline TODO continuation without # comment prefix
+  assert.equal(
+    validateStarterCodeSyntax(
+      'def health():\n    # TODO (Step 1/1): Return JSON\n    and include UTC timestamp here\n    pass',
+      'python',
+      pythonAstOff
+    ).valid,
+    false
+  );
+
+  // JS/TS unclosed block comment & invalid declaration
+  assert.equal(
+    validateStarterCodeSyntax('/* unclosed comment\nexport function ok() {}', 'typescript').valid,
+    false
+  );
+  assert.equal(
+    validateStarterCodeSyntax('export function 9bad() {}', 'javascript').valid,
+    false
+  );
+
+  // Go/C# unclosed comment, invalid decl, multiline TODO without //
+  assert.equal(
+    validateStarterCodeSyntax('package main\n/* unclosed\nfunc main() {}', 'go').valid,
+    false
+  );
+  assert.equal(
+    validateStarterCodeSyntax('package main\nfunc () {}', 'go').valid,
+    false
+  );
+  assert.equal(
+    validateStarterCodeSyntax(
+      'public class Demo {\n  // TODO: implement check\n  and validate user token\n}',
+      'csharp'
+    ).valid,
+    false
+  );
+});
+
+test('validateAndPrepareStarterCode does not return invalid code when allowFallbackScaffold is false', () => {
+  const broken = validateAndPrepareStarterCode({
+    language: 'python',
+    starterCode: 'def 9broken(:\n    pass',
+    title: 'Broken',
+    prompt: 'Fix it',
+    allowFallbackScaffold: false,
+  });
+  assert.equal(broken.ok, false);
+  assert.ok(broken.errors.length > 0);
 });

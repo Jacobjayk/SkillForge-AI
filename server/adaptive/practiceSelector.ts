@@ -1084,11 +1084,12 @@ export function sanitizeExerciseForLearner(
     acceptanceCriteria: exercise.instructions,
     targetSignature: exercise.targetSignature,
     expectedExamples: exercise.expectedExamples,
-    testCases: exercise.testCases,
+    publicExamples: exercise.publicExamples,
+    visibleChecks: exercise.visibleChecks,
     language: isCodeChallenge ? exercise.codeLanguage ?? 'python' : exercise.codeLanguage,
   });
 
-  const hydratedStarterCode = isCodeChallenge
+  const starterPrep = isCodeChallenge
     ? validateAndPrepareStarterCode({
         language: exercise.codeLanguage ?? 'python',
         starterCode: normalizedTask.starterCode,
@@ -1096,8 +1097,12 @@ export function sanitizeExerciseForLearner(
         prompt: normalizedTask.prompt,
         instructions: normalizedTask.instructions,
         targetSignature: normalizedTask.targetSignature,
-      }).code
-    : undefined;
+      })
+    : null;
+  const hydratedStarterCode =
+    starterPrep && starterPrep.ok && starterPrep.code.trim().length > 0
+      ? starterPrep.code
+      : undefined;
 
   return {
     id: exercise.id,
@@ -1130,10 +1135,13 @@ export function sanitizeExerciseForLearner(
       ? { targetSignature: normalizedTask.targetSignature }
       : {}),
     ...(normalizedTask.expectedExamples
-      ? { expectedExamples: normalizedTask.expectedExamples }
+      ? {
+          expectedExamples: normalizedTask.expectedExamples,
+          publicExamples: normalizedTask.expectedExamples,
+        }
       : {}),
-    ...(normalizedTask.testCases.length > 0
-      ? { testCases: normalizedTask.testCases }
+    ...(normalizedTask.visibleChecks.length > 0
+      ? { visibleChecks: normalizedTask.visibleChecks }
       : {}),
     ...(normalizedTask.todoLocations.length > 0
       ? { todoLocations: normalizedTask.todoLocations }
@@ -1296,7 +1304,8 @@ export function buildPracticeExerciseFromLessonExercise(params: {
     acceptanceCriteria: exercise.acceptanceCriteria,
     targetSignature: exercise.targetSignature,
     expectedExamples: exercise.expectedExamples,
-    testCases: exercise.testCases,
+    publicExamples: exercise.publicExamples,
+    visibleChecks: exercise.visibleChecks,
     language: codeLanguage,
     executionMode:
       codeLanguage && ['javascript', 'typescript', 'python'].includes(codeLanguage)
@@ -1318,7 +1327,10 @@ export function buildPracticeExerciseFromLessonExercise(params: {
         })
       : null;
 
-  const finalStarterCode = preparedStarter?.code;
+  const finalStarterCode =
+    preparedStarter && preparedStarter.ok && preparedStarter.code.trim().length > 0
+      ? preparedStarter.code
+      : undefined;
   const finalTargetSignature =
     normalizedContract.targetSignature ||
     (finalStarterCode && codeLanguage
@@ -1430,10 +1442,16 @@ export function buildPracticeExerciseFromLessonExercise(params: {
       ? { targetSignature: finalTargetSignature }
       : {}),
     ...(normalizedContract.expectedExamples
-      ? { expectedExamples: normalizedContract.expectedExamples }
+      ? {
+          expectedExamples: normalizedContract.expectedExamples,
+          publicExamples: normalizedContract.expectedExamples,
+        }
       : {}),
-    ...(normalizedContract.testCases.length > 0
-      ? { testCases: normalizedContract.testCases }
+    ...(normalizedContract.visibleChecks.length > 0
+      ? { visibleChecks: normalizedContract.visibleChecks }
+      : {}),
+    ...(exercise.privateTestCases
+      ? { privateTestCases: exercise.privateTestCases }
       : {}),
     ...(preparedStarter && preparedStarter.todoLocations.length > 0
       ? { todoLocations: preparedStarter.todoLocations }

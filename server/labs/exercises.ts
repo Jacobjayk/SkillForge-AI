@@ -5,6 +5,11 @@ import type {
   LabRuntimeCapability,
 } from '../../shared/types';
 
+export type CommandProbeFn = (
+  cmd: string,
+  args: string[]
+) => { ok: boolean; output: string | null };
+
 function probeCommand(
   cmd: string,
   args: string[]
@@ -25,13 +30,12 @@ function probeCommand(
   }
 }
 
-export function detectRuntimeCapabilities(): Record<
-  LabLanguage,
-  LabRuntimeCapability
-> {
-  const nodeVersionProbe = probeCommand(process.execPath, ['--version']);
+export function detectRuntimeCapabilities(
+  probeFn: CommandProbeFn = probeCommand
+): Record<LabLanguage, LabRuntimeCapability> {
+  const nodeVersionProbe = probeFn(process.execPath, ['--version']);
   const nodePermissionProbe = nodeVersionProbe.ok
-    ? probeCommand(process.execPath, [
+    ? probeFn(process.execPath, [
         '--permission',
         `--allow-fs-read=${process.cwd()}`,
         '-e',
@@ -40,16 +44,16 @@ export function detectRuntimeCapabilities(): Record<
     : { ok: false, output: null };
 
   const tsProbe = nodeVersionProbe.ok
-    ? probeCommand(process.execPath, [
+    ? probeFn(process.execPath, [
         '--experimental-strip-types',
         '-e',
         'const check: number = 1; if (check !== 1) process.exit(1);',
       ])
     : { ok: false, output: null };
 
-  const pyProbe = probeCommand('python3', ['--version']);
-  const goProbe = probeCommand('go', ['version']);
-  const dotnetProbe = probeCommand('dotnet', ['--version']);
+  const pyProbe = probeFn('python3', ['--version']);
+  const goProbe = probeFn('go', ['version']);
+  const dotnetProbe = probeFn('dotnet', ['--version']);
 
   return {
     javascript: {
@@ -654,12 +658,24 @@ func RunPool(ctx context.Context, workerCount int, jobs <-chan int, fn func(int)
 
 export function getPublicLabExercises(): LabExercise[] {
   const runtimes = detectAvailableRuntimes();
-  return BUILTIN_LAB_EXERCISES.map(
-    ({ harnessCode: _h, referenceFiles: _r, ...ex }) => ({
-      ...ex,
-      runtimeSupported: runtimes[ex.language],
-    })
-  );
+  return BUILTIN_LAB_EXERCISES.map((ex) => ({
+    id: ex.id,
+    title: ex.title,
+    subject: ex.subject,
+    language: ex.language,
+    ...(ex.competencyCode !== undefined ? { competencyCode: ex.competencyCode } : {}),
+    ...(ex.competencyId !== undefined ? { competencyId: ex.competencyId } : {}),
+    ...(ex.learningPathId !== undefined ? { learningPathId: ex.learningPathId } : {}),
+    ...(ex.moduleId !== undefined ? { moduleId: ex.moduleId } : {}),
+    description: ex.description,
+    instructions: [...ex.instructions],
+    starterFiles: ex.starterFiles.map((f) => ({ ...f })),
+    testSuiteSummary: ex.testSuiteSummary,
+    runtimeSupported: runtimes[ex.language],
+    ...(ex.unavailableReason !== undefined
+      ? { unavailableReason: ex.unavailableReason }
+      : {}),
+  }));
 }
 
 export function findExerciseById(id: string): LabExerciseInternal | undefined {

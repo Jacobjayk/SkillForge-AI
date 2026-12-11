@@ -1,12 +1,15 @@
+import { spawnSync } from 'node:child_process';
 import { transformSync } from 'esbuild';
 import type {
+  Assessment,
   ChallengeExpectedExample,
   ChallengeRuntimeRequirements,
-  ChallengeTestCasePublic,
+  ChallengeVisibleCheck,
   Exercise,
   LabLanguage,
   LearningPath,
   Lesson,
+  PublicLessonExercise,
 } from '../../shared/types';
 import {
   extractStarterCodeAndCleanPrompt,
@@ -16,10 +19,21 @@ import {
 } from '../../shared/challengeUtils';
 import { synthesizeGuidedStarterCode } from './starterCodeScaffold';
 
+export type StarterCodeValidationKind = 'syntax' | 'structural' | 'execution';
+
 export interface StarterCodeValidationResult {
   valid: boolean;
   errors: string[];
+  validationKind: StarterCodeValidationKind;
+  validatorTool?: string;
+  limitation?: string;
 }
+
+export type PythonAstCheckFn = (code: string) => {
+  available: boolean;
+  valid?: boolean;
+  error?: string;
+};
 
 export interface NormalizedChallengeTask {
   prompt: string;
@@ -27,7 +41,8 @@ export interface NormalizedChallengeTask {
   instructions: string[];
   targetSignature?: string;
   expectedExamples?: ChallengeExpectedExample[];
-  testCases: ChallengeTestCasePublic[];
+  publicExamples?: ChallengeExpectedExample[];
+  visibleChecks: ChallengeVisibleCheck[];
   todoLocations: string[];
   runtimeRequirements?: ChallengeRuntimeRequirements;
 }
@@ -92,7 +107,107 @@ export function repairStarterCode(
   return repaired;
 }
 
-function validatePythonSyntax(code: string): string[] {
+let cachedPythonCmd: string | null | undefined;
+
+function detectPythonCommand(): string | null {
+  if (cachedPythonCmd !== undefined) return cachedPythonCmd;
+  for (const cmd of ['python3', 'python']) {
+    try {
+      const res = spawnSync(cmd, ['--version'], {
+        encoding: 'utf8',
+        timeout: 2000,
+        windowsHide: true,
+      });
+      if (res.status === 0 && !res.error) {
+        cachedPythonCmd = cmd;
+        return cmd;
+      }
+    } catch {
+      // ignore missing interpreter
+    }
+  }
+  cachedPythonCmd = null;
+  return null;
+}
+
+export const defaultPythonAstCheck: PythonAstCheckFn = (code: string) => {
+  const cmd = detectPythonCommand();
+  if (!cmd) return { available: false };
+  try {
+    const res = spawnSync(
+      cmd,
+      [
+        '-c',
+        'import ast, sys; ast.parse(sys.stdin.read())',
+      ],
+      {
+        input: code,
+        encoding: 'utf8',
+        timeout: 2500,
+        windowsHide: true,
+      }
+    );
+    if (res.error) return { available: false };
+    if (res.status === 0) return { available: true, valid: true };
+    const stderr = (res.stderr || res.stdout || '').trim();
+    const lines = stderr.split('\n').filter(Boolean);
+    return {
+      available: true,
+      valid: false,
+      error: lines.slice(-2).join(' ') || 'Python SyntaxError',
+    };
+  } catch {
+    return { available: false };
+  }
+};
+
+function hasMixedIndentChars(indentStr: string): boolean {
+  return indentStr.includes('\t') && indentStr.includes(' ');
+}
+
+function validatePythonParamList(rawParams: string): string | null {
+  const cleaned = rawParams.replace(/#[^\n]*/g, '').trim();
+  if (!cleaned) return null;
+  // Split top-level commas only
+  const parts: string[] = [];
+  let depth = 0;
+  let quote: '"' | "'" | null = null;
+  let start = 0;
+  for (let i = 0; i < cleaned.length; i++) {
+    const ch = cleaned[i];
+    if (quote) {
+      if (ch === quote && cleaned[i - 1] !== '\\') quote = null;
+      continue;
+    }
+    if (ch === '"' || ch === "'") {
+      quote = ch;
+      continue;
+    }
+    if (ch === '(' || ch === '[' || ch === '{') depth++;
+    else if (ch === ')' || ch === ']' || ch === '}') depth = Math.max(0, depth - 1);
+    else if (ch === ',' && depth === 0) {
+      parts.push(cleaned.slice(start, i));
+      start = i + 1;
+    }
+  }
+  parts.push(cleaned.slice(start));
+
+  for (let idx = 0; idx < parts.length; idx++) {
+    const seg = parts[idx].trim();
+    const isTrailingComma = idx === parts.length - 1 && seg === '';
+    if (isTrailingComma) continue;
+    if (!seg) return 'empty parameter slot or extra comma in parameter list.';
+    if (seg === '*' || seg === '/') continue;
+    const beforeDefault = seg.split('=')[0].trim();
+    const paramNamePart = beforeDefault.split(':')[0].trim().replace(/^\*{1,2}/, '');
+    if (!/^[A-Za-z_][A-Za-z0-9_]*$/.test(paramNamePart)) {
+      return `invalid parameter declaration "${seg.slice(0, 40)}" (missing comma or identifier).`;
+    }
+  }
+  return null;
+}
+
+function validatePythonStructure(code: string): string[] {
   const errors: string[] = [];
 
   if (/\b(?:async\s+)?def\s+__main__\s*\(/.test(code)) {
@@ -105,13 +220,17 @@ function validatePythonSyntax(code: string): string[] {
   const matchingClose: Record<string, string> = { '(': ')', '[': ']', '{': '}' };
   const closeToOpen: Record<string, string> = { ')': '(', ']': '[', '}': '{' };
 
-  const isCodeLineArray: boolean[] = [];
+  const indentStack: number[] = [0];
+  let expectIndentNext = false;
+  let indentStyle: 'spaces' | 'tabs' | null = null;
+  let prevWasTodoComment = false;
+  let prevLineContinuation = false;
 
   for (let idx = 0; idx < lines.length; idx++) {
     const lineNum = idx + 1;
     const line = lines[idx];
     const startedInString = stringDelim !== null;
-    let hadCodeTokens = false;
+    const prevBracketDepth = bracketStack.length;
 
     for (let i = 0; i < line.length; i++) {
       const ch = line[i];
@@ -140,19 +259,13 @@ function validatePythonSyntax(code: string): string[] {
 
       if (line.slice(i, i + 3) === '"""' || line.slice(i, i + 3) === "'''") {
         stringDelim = line.slice(i, i + 3) as '"""' | "'''";
-        hadCodeTokens = true;
         i += 2;
         continue;
       }
 
       if (ch === '"' || ch === "'") {
         stringDelim = ch;
-        hadCodeTokens = true;
         continue;
-      }
-
-      if (!/\s/.test(ch)) {
-        hadCodeTokens = true;
       }
 
       if (ch === '(' || ch === '[' || ch === '{') {
@@ -173,68 +286,144 @@ function validatePythonSyntax(code: string): string[] {
       stringDelim = null;
     }
 
-    isCodeLineArray.push(!startedInString && hadCodeTokens);
+    if (startedInString) {
+      prevWasTodoComment = false;
+      prevLineContinuation = false;
+      continue;
+    }
 
-    if (!startedInString) {
-      const trimmed = line.trim();
-      if (!trimmed || trimmed.startsWith('#')) continue;
+    const trimmed = line.trim();
+    if (!trimmed) {
+      prevWasTodoComment = false;
+      continue;
+    }
 
-      if (/^[-*•]\s+/.test(trimmed)) {
-        errors.push(`Line ${lineNum}: uncommented bullet prose "${trimmed.slice(0, 60)}".`);
-        continue;
-      }
-      if (/^TODO\b/i.test(trimmed)) {
-        errors.push(`Line ${lineNum}: uncommented TODO text must start with "#".`);
-        continue;
-      }
+    if (trimmed.startsWith('#')) {
+      prevWasTodoComment = /\bTODO\b/i.test(trimmed);
+      prevLineContinuation = false;
+      continue;
+    }
 
-      // Catch raw multi-word English prose accidentally dropped outside comments/strings
-      const startsWithKeyword =
-        /^(?:from|import|def|async|class|return|yield|raise|assert|if|elif|else|for|while|with|try|except|finally|pass|break|continue|del|global|nonlocal|match|case|print|@|["'])/.test(
+    // Reject multiline TODO prose that dropped the leading comment hash
+    if (
+      prevWasTodoComment &&
+      (/^[A-Za-z0-9"'`(].*/.test(trimmed) &&
+        !/^(?:from|import|def|async|class|return|yield|raise|assert|if|elif|else|for|while|with|try|except|finally|pass|break|continue|match|case|@|[A-Za-z_]\w*\s*(?:=|\(|\[|:|\.))/.test(
           trimmed
-        );
-      if (
-        !startsWithKeyword &&
-        !/[=+\-*/%<>!&|^~(){}\[\]:.;]/.test(trimmed) &&
-        /^[A-Za-z]+\s+[A-Za-z]+\s+[A-Za-z]+/.test(trimmed)
-      ) {
-        errors.push(`Line ${lineNum}: raw prose outside comments/strings ("${trimmed.slice(0, 60)}").`);
-      }
+        ))
+    ) {
+      errors.push(
+        `Line ${lineNum}: multiline TODO continuation must begin with "#": "${trimmed.slice(0, 60)}".`
+      );
+      prevWasTodoComment = true;
+      continue;
+    }
+    prevWasTodoComment = false;
 
-      // Check block header colons and indented body when outside brackets
-      const isCompoundHeader =
-        /^(?:async\s+def|def|class|if|elif|else|for|async\s+for|while|try|except|finally|with|async\s+with)\b/.test(
-          trimmed
-        );
-      if (isCompoundHeader && bracketStack.length === 0) {
-        const codePart = trimmed.replace(/#.*$/, '').trimEnd();
-        const hasInlineSuite = /:(\s+\S.*)$/.test(codePart);
-        if (!hasInlineSuite && !codePart.endsWith(':')) {
-          const hasUnclosedParen = (codePart.match(/\(/g)?.length ?? 0) > (codePart.match(/\)/g)?.length ?? 0);
-          if (!hasUnclosedParen) {
-            errors.push(`Line ${lineNum}: compound statement header missing trailing ":".`);
-          }
-        } else if (codePart.endsWith(':')) {
-          // Ensure an indented statement or inline suite exists
-          const headerIndent = line.search(/\S/);
-          let foundBody = false;
-          for (let k = idx + 1; k < lines.length; k++) {
-            const nextTrim = lines[k].trim();
-            if (!nextTrim || nextTrim.startsWith('#')) continue;
-            const nextIndent = lines[k].search(/\S/);
-            if (nextIndent > headerIndent) {
-              foundBody = true;
-            }
-            break;
-          }
-          if (!foundBody) {
-            errors.push(`Line ${lineNum}: expected an indented block after "${codePart}".`);
+    if (/^[-*•]\s+/.test(trimmed)) {
+      errors.push(`Line ${lineNum}: uncommented bullet prose "${trimmed.slice(0, 60)}".`);
+      continue;
+    }
+    if (/^TODO\b/i.test(trimmed)) {
+      errors.push(`Line ${lineNum}: uncommented TODO text must start with "#".`);
+      continue;
+    }
+
+    // Track indentation invariants on top-level/statement lines outside open brackets
+    const leadingMatch = line.match(/^([ \t]*)/);
+    const leadingWs = leadingMatch?.[1] ?? '';
+    if (hasMixedIndentChars(leadingWs)) {
+      errors.push(`Line ${lineNum}: mixed tabs and spaces in indentation.`);
+    } else if (leadingWs.length > 0) {
+      const curStyle = leadingWs.includes('\t') ? 'tabs' : 'spaces';
+      if (indentStyle && indentStyle !== curStyle) {
+        errors.push(`Line ${lineNum}: inconsistent ${curStyle} indentation (file uses ${indentStyle}).`);
+      } else if (!indentStyle) {
+        indentStyle = curStyle;
+      }
+    }
+
+    if (prevBracketDepth === 0 && !prevLineContinuation) {
+      const indentWidth = leadingWs.length;
+      const topIndent = indentStack[indentStack.length - 1];
+      if (expectIndentNext) {
+        if (indentWidth <= topIndent) {
+          errors.push(`Line ${lineNum}: expected an indented block.`);
+        } else {
+          indentStack.push(indentWidth);
+        }
+        expectIndentNext = false;
+      } else if (indentWidth > topIndent) {
+        errors.push(`Line ${lineNum}: unexpected indentation.`);
+      } else if (indentWidth < topIndent) {
+        while (indentStack.length > 1 && indentStack[indentStack.length - 1] > indentWidth) {
+          indentStack.pop();
+        }
+        if (indentStack[indentStack.length - 1] !== indentWidth) {
+          errors.push(`Line ${lineNum}: unindent does not match any outer indentation level.`);
+        }
+      }
+    }
+
+    prevLineContinuation = /\\\s*$/.test(line) && !trimmed.startsWith('#');
+
+    // Invalid function / class declarations
+    if (/^(?:async\s+)?def\b/.test(trimmed)) {
+      const fnHeaderMatch = trimmed.match(/^(?:async\s+)?def\s+([A-Za-z_][A-Za-z0-9_]*)\s*\((.*)$/);
+      if (!fnHeaderMatch) {
+        errors.push(`Line ${lineNum}: invalid Python function declaration "${trimmed.slice(0, 60)}".`);
+      } else if (bracketStack.length === 0) {
+        const closeIdx = fnHeaderMatch[2].lastIndexOf(')');
+        if (closeIdx !== -1) {
+          const rawParams = fnHeaderMatch[2].slice(0, closeIdx);
+          const paramErr = validatePythonParamList(rawParams);
+          if (paramErr) {
+            errors.push(`Line ${lineNum}: ${paramErr}`);
           }
         }
+      }
+    } else if (/^class\b/.test(trimmed)) {
+      if (!/^class\s+[A-Za-z_][A-Za-z0-9_]*(?:\([^)]*\))?\s*:/.test(trimmed)) {
+        errors.push(`Line ${lineNum}: invalid Python class declaration "${trimmed.slice(0, 60)}".`);
+      }
+    }
+
+    // Catch raw multi-word English prose accidentally dropped outside comments/strings
+    const startsWithKeyword =
+      /^(?:from|import|def|async|class|return|yield|raise|assert|if|elif|else|for|while|with|try|except|finally|pass|break|continue|del|global|nonlocal|match|case|print|@|["'])/.test(
+        trimmed
+      );
+    if (
+      !startsWithKeyword &&
+      !/[=+\-*/%<>!&|^~(){}\[\]:.;]/.test(trimmed) &&
+      /^[A-Za-z]+\s+[A-Za-z]+\s+[A-Za-z]+/.test(trimmed)
+    ) {
+      errors.push(`Line ${lineNum}: raw prose outside comments/strings ("${trimmed.slice(0, 60)}").`);
+    }
+
+    // Check block header colons and indented body when outside brackets
+    const isCompoundHeader =
+      /^(?:async\s+def|def|class|if|elif|else|for|async\s+for|while|try|except|finally|with|async\s+with)\b/.test(
+        trimmed
+      );
+    if (isCompoundHeader && bracketStack.length === 0) {
+      const codePart = trimmed.replace(/#.*$/, '').trimEnd();
+      const hasInlineSuite = /:(\s+\S.*)$/.test(codePart);
+      if (!hasInlineSuite && !codePart.endsWith(':')) {
+        const hasUnclosedParen =
+          (codePart.match(/\(/g)?.length ?? 0) > (codePart.match(/\)/g)?.length ?? 0);
+        if (!hasUnclosedParen) {
+          errors.push(`Line ${lineNum}: compound statement header missing trailing ":".`);
+        }
+      } else if (codePart.endsWith(':')) {
+        expectIndentNext = true;
       }
     }
   }
 
+  if (expectIndentNext) {
+    errors.push('Unexpected end of file: expected an indented block after ":".');
+  }
   if (stringDelim !== null) {
     errors.push(`Unterminated triple-quoted string (${stringDelim}).`);
   }
@@ -248,43 +437,94 @@ function validatePythonSyntax(code: string): string[] {
 }
 
 function validateJsOrTsSyntax(code: string, language: 'javascript' | 'typescript'): string[] {
+  const errors: string[] = [];
+  const lines = code.split('\n');
+  let prevWasTodoComment = false;
+  for (let idx = 0; idx < lines.length; idx++) {
+    const trimmed = lines[idx].trim();
+    if (!trimmed) {
+      prevWasTodoComment = false;
+      continue;
+    }
+    if (trimmed.startsWith('//')) {
+      prevWasTodoComment = /\bTODO\b/i.test(trimmed);
+      continue;
+    }
+    if (prevWasTodoComment && /^[-*•]\s+/.test(trimmed)) {
+      errors.push(`Line ${idx + 1}: multiline TODO continuation must begin with "//".`);
+    }
+    prevWasTodoComment = false;
+  }
+
   try {
     transformSync(code, {
       loader: language === 'typescript' ? 'ts' : 'js',
       target: 'es2022',
     });
-    return [];
   } catch (err) {
     const parseErr = err as { errors?: Array<{ text?: string; location?: { line?: number } }> };
     if (Array.isArray(parseErr.errors) && parseErr.errors.length > 0) {
-      return parseErr.errors.map((e) =>
-        e.location?.line ? `Line ${e.location.line}: ${e.text ?? 'Syntax error'}` : e.text ?? 'Syntax error'
-      );
+      for (const e of parseErr.errors) {
+        errors.push(
+          e.location?.line
+            ? `Line ${e.location.line}: ${e.text ?? 'Syntax error'}`
+            : e.text ?? 'Syntax error'
+        );
+      }
+    } else {
+      errors.push(err instanceof Error ? err.message : 'Invalid JavaScript/TypeScript syntax');
     }
-    return [err instanceof Error ? err.message : 'Invalid JavaScript/TypeScript syntax'];
   }
+  return errors;
 }
 
-function validateBraceLanguageSyntax(code: string): string[] {
+function validateBraceLanguageStructure(
+  code: string,
+  language: 'go' | 'csharp'
+): string[] {
   const errors: string[] = [];
   const lines = code.split('\n');
-  let depth = 0;
+  const delimiterStack: Array<{ ch: string; line: number }> = [];
+  const closeToOpen: Record<string, string> = { '}': '{', ')': '(', ']': '[' };
+  const openToClose: Record<string, string> = { '{': '}', '(': ')', '[': ']' };
   let inBlockComment = false;
+  let blockCommentStartLine = 0;
+  let prevWasTodoComment = false;
 
   for (let idx = 0; idx < lines.length; idx++) {
     const lineNum = idx + 1;
     const trimmed = lines[idx].trim();
-    if (!trimmed) continue;
+    if (!trimmed) {
+      prevWasTodoComment = false;
+      continue;
+    }
 
     if (inBlockComment) {
-      if (trimmed.includes('*/')) inBlockComment = false;
+      if (trimmed.includes('*/')) {
+        inBlockComment = false;
+      }
+      prevWasTodoComment = false;
       continue;
     }
-    if (trimmed.startsWith('/*')) {
-      if (!trimmed.includes('*/')) inBlockComment = true;
+    if (trimmed.startsWith('//')) {
+      prevWasTodoComment = /\bTODO\b/i.test(trimmed);
       continue;
     }
-    if (trimmed.startsWith('//')) continue;
+
+    if (
+      prevWasTodoComment &&
+      (/^[A-Za-z0-9"'`(].*/.test(trimmed) &&
+        !/^(?:package|import|using|namespace|func|public|private|internal|protected|class|struct|interface|record|return|if|else|for|foreach|while|switch|var|const|try|catch|throw|defer|go|[{}])/.test(
+          trimmed
+        ))
+    ) {
+      errors.push(
+        `Line ${lineNum}: multiline TODO continuation must begin with "//": "${trimmed.slice(0, 60)}".`
+      );
+      prevWasTodoComment = true;
+      continue;
+    }
+    prevWasTodoComment = false;
 
     if (/^[-*•]\s+[A-Za-z]/.test(trimmed)) {
       errors.push(`Line ${lineNum}: uncommented bullet prose "${trimmed.slice(0, 60)}".`);
@@ -293,54 +533,114 @@ function validateBraceLanguageSyntax(code: string): string[] {
       errors.push(`Line ${lineNum}: uncommented TODO text must start with "//".`);
     }
 
+    if (language === 'go' && /^\s*func\b/.test(lines[idx])) {
+      if (/^func\s*\(/.test(lines[idx])) {
+        errors.push(`Line ${lineNum}: unnamed top-level Go func missing function identifier.`);
+      } else if (
+        !/^\s*func\s+(?:\([^)]*\)\s+)?[A-Za-z_][A-Za-z0-9_]*\s*\(/.test(lines[idx]) &&
+        !/^\s*func\s*\(/.test(lines[idx])
+      ) {
+        errors.push(`Line ${lineNum}: invalid Go function declaration "${trimmed.slice(0, 60)}".`);
+      }
+    }
+
+    if (language === 'csharp' && /\bclass\b/.test(trimmed)) {
+      if (!/^(?:(?:public|private|internal|protected|static|sealed|abstract|partial)\s+)*class\s+[A-Za-z_][A-Za-z0-9_]*/.test(trimmed)) {
+        errors.push(`Line ${lineNum}: invalid C# class declaration "${trimmed.slice(0, 60)}".`);
+      }
+    }
+
     let quote: '"' | "'" | '`' | null = null;
     for (let i = 0; i < lines[idx].length; i++) {
       const ch = lines[idx][i];
-      if (!quote && ch === '/' && lines[idx][i + 1] === '/') break;
-      if (quote) {
-        if (ch === quote && lines[idx][i - 1] !== '\\') quote = null;
+      if (!quote && ch === '/' && lines[idx][i + 1] === '*') {
+        inBlockComment = true;
+        blockCommentStartLine = lineNum;
+        i++;
         continue;
       }
-      if (ch === '"' || ch === "'" || ch === '`') {
+      if (inBlockComment) {
+        if (ch === '*' && lines[idx][i + 1] === '/') {
+          inBlockComment = false;
+          i++;
+        }
+        continue;
+      }
+      if (!quote && ch === '/' && lines[idx][i + 1] === '/') break;
+      if (quote) {
+        if (quote !== '`' && ch === '\\') {
+          i++;
+          continue;
+        }
+        if (ch === quote) quote = null;
+        continue;
+      }
+      if (ch === '"' || ch === "'" || (language === 'go' && ch === '`')) {
         quote = ch;
         continue;
       }
-      if (ch === '{') depth++;
-      if (ch === '}') {
-        depth--;
-        if (depth < 0) {
-          errors.push(`Line ${lineNum}: unexpected closing "}".`);
-          depth = 0;
+      if (ch === '{' || ch === '(' || ch === '[') {
+        delimiterStack.push({ ch, line: lineNum });
+      } else if (ch === '}' || ch === ')' || ch === ']') {
+        const expected = closeToOpen[ch];
+        const top = delimiterStack[delimiterStack.length - 1];
+        if (!top || top.ch !== expected) {
+          errors.push(`Line ${lineNum}: unexpected closing "${ch}".`);
+        } else {
+          delimiterStack.pop();
         }
       }
     }
+
+    if (quote === '"' || quote === "'") {
+      errors.push(`Line ${lineNum}: unterminated string or char literal.`);
+    }
   }
 
-  if (depth > 0) {
-    errors.push(`Unclosed "{" brace (${depth} remaining).`);
+  if (inBlockComment) {
+    errors.push(`Line ${blockCommentStartLine}: unclosed "/*" block comment.`);
+  }
+  for (const unclosed of delimiterStack) {
+    errors.push(
+      `Line ${unclosed.line}: unclosed "${unclosed.ch}" (missing "${openToClose[unclosed.ch]}").`
+    );
   }
   return errors;
 }
 
 /**
- * Validates starter code syntax per language so broken/uncommented starter code
- * is caught before reaching the learner workspace.
+ * Validates starter code and distinguishes real parser syntax checks (esbuild for
+ * JS/TS, CPython ast.parse when Python 3 is installed) from structural heuristics
+ * when no native compiler/interpreter is available on PATH.
  */
 export function validateStarterCodeSyntax(
   code: string,
-  language: LabLanguage
+  language: LabLanguage,
+  options?: { pythonAstCheck?: PythonAstCheckFn }
 ): StarterCodeValidationResult {
   const trimmed = (code ?? '').trim();
+  const baseKind: StarterCodeValidationKind =
+    language === 'javascript' || language === 'typescript' ? 'syntax' : 'structural';
+
   if (!trimmed) {
-    return { valid: false, errors: ['Starter code is empty.'] };
+    return {
+      valid: false,
+      errors: ['Starter code is empty.'],
+      validationKind: baseKind,
+    };
   }
   if (/```/.test(trimmed)) {
-    return { valid: false, errors: ['Starter code contains raw markdown code fences.'] };
+    return {
+      valid: false,
+      errors: ['Starter code contains raw markdown code fences.'],
+      validationKind: baseKind,
+    };
   }
   if (!trimmed.includes('\n') && /\\n/.test(trimmed)) {
     return {
       valid: false,
       errors: ['Starter code contains unexpanded literal "\\n" escape sequences.'],
+      validationKind: baseKind,
     };
   }
 
@@ -355,21 +655,57 @@ export function validateStarterCodeSyntax(
       errors: bulletLines.map(
         ({ line, num }) => `Line ${num}: uncommented bullet prose "${line.slice(0, 60)}".`
       ),
+      validationKind: baseKind,
     };
   }
 
-  let errors: string[] = [];
-  if (language === 'python') {
-    errors = validatePythonSyntax(trimmed);
-  } else if (language === 'typescript' || language === 'javascript') {
-    errors = validateJsOrTsSyntax(trimmed, language);
-  } else {
-    errors = validateBraceLanguageSyntax(trimmed);
+  if (language === 'typescript' || language === 'javascript') {
+    const errors = validateJsOrTsSyntax(trimmed, language);
+    return {
+      valid: errors.length === 0,
+      errors,
+      validationKind: 'syntax',
+      validatorTool: 'esbuild',
+    };
   }
 
+  if (language === 'python') {
+    const structuralErrors = validatePythonStructure(trimmed);
+    const astChecker = options?.pythonAstCheck ?? defaultPythonAstCheck;
+    const astRes = astChecker(trimmed);
+    if (astRes.available) {
+      const combinedErrors = [
+        ...structuralErrors,
+        ...(astRes.valid === false && astRes.error ? [astRes.error] : []),
+      ];
+      return {
+        valid: combinedErrors.length === 0,
+        errors: combinedErrors,
+        validationKind: 'syntax',
+        validatorTool: 'python-ast',
+      };
+    }
+
+    return {
+      valid: structuralErrors.length === 0,
+      errors: structuralErrors,
+      validationKind: 'structural',
+      validatorTool: 'python-structural',
+      limitation:
+        'Python interpreter unavailable on PATH; validated structurally rather than via full CPython AST parsing.',
+    };
+  }
+
+  const braceErrors = validateBraceLanguageStructure(trimmed, language);
   return {
-    valid: errors.length === 0,
-    errors,
+    valid: braceErrors.length === 0,
+    errors: braceErrors,
+    validationKind: 'structural',
+    validatorTool: `${language}-structural`,
+    limitation:
+      language === 'go'
+        ? 'Go compiler/parser unavailable; validated structurally rather than via go/parser.'
+        : '.NET C# compiler unavailable; validated structurally rather than via Roslyn.',
   };
 }
 
@@ -415,7 +751,8 @@ export function extractAndNormalizeChallengeTask(input: {
   acceptanceCriteria?: string[];
   targetSignature?: string;
   expectedExamples?: ChallengeExpectedExample[];
-  testCases?: ChallengeTestCasePublic[];
+  publicExamples?: ChallengeExpectedExample[];
+  visibleChecks?: ChallengeVisibleCheck[];
   language?: LabLanguage;
   executionMode?: 'sandbox' | 'rubric_fallback';
 }): NormalizedChallengeTask {
@@ -433,16 +770,22 @@ export function extractAndNormalizeChallengeTask(input: {
       ? repairStarterCode(extractedStarterCode, language)
       : extractedStarterCode;
 
-  const explicitExamples = input.expectedExamples?.filter(
+  const rawExamples = input.publicExamples ?? input.expectedExamples;
+  const explicitExamples = rawExamples?.filter(
     (ex) => ex.input?.trim().length > 0 && ex.output?.trim().length > 0
   );
 
-  const testCases: ChallengeTestCasePublic[] =
-    input.testCases && input.testCases.length > 0
-      ? input.testCases
+  const visibleChecks: ChallengeVisibleCheck[] =
+    input.visibleChecks && input.visibleChecks.length > 0
+      ? input.visibleChecks.map((vc, idx) => ({
+          id: vc.id || `chk-${idx + 1}`,
+          label: vc.label,
+          ...(vc.input ? { input: vc.input } : {}),
+          ...(vc.expectedOutput ? { expectedOutput: vc.expectedOutput } : {}),
+        }))
       : explicitExamples && explicitExamples.length > 0
         ? explicitExamples.map((ex, idx) => ({
-            id: `tc-${idx + 1}`,
+            id: `ex-chk-${idx + 1}`,
             label: ex.description?.trim() || `Example check ${idx + 1}`,
             input: ex.input.trim(),
             expectedOutput: ex.output.trim(),
@@ -471,9 +814,12 @@ export function extractAndNormalizeChallengeTask(input: {
     instructions,
     ...(targetSignature ? { targetSignature } : {}),
     ...(explicitExamples && explicitExamples.length > 0
-      ? { expectedExamples: explicitExamples }
+      ? {
+          expectedExamples: explicitExamples,
+          publicExamples: explicitExamples,
+        }
       : {}),
-    testCases,
+    visibleChecks,
     todoLocations,
     ...(runtimeRequirements ? { runtimeRequirements } : {}),
   };
@@ -539,11 +885,11 @@ export function validateAndPrepareStarterCode(params: {
     const fallbackCheck = validateStarterCodeSyntax(fallback, params.language);
     return {
       ok: fallbackCheck.valid,
-      code: fallback,
+      code: fallbackCheck.valid ? fallback : '',
       repaired: true,
       usedFallback: true,
       errors: fallbackCheck.errors,
-      todoLocations: extractTodoLocations(fallback),
+      todoLocations: fallbackCheck.valid ? extractTodoLocations(fallback) : [],
     };
   }
 
@@ -570,28 +916,91 @@ export function validateAndPrepareStarterCode(params: {
   const fallbackCheck = validateStarterCodeSyntax(fallback, params.language);
   return {
     ok: fallbackCheck.valid,
-    code: fallback,
+    code: fallbackCheck.valid ? fallback : '',
     repaired: false,
     usedFallback: true,
     errors: fallbackCheck.errors,
-    todoLocations: extractTodoLocations(fallback),
+    todoLocations: fallbackCheck.valid ? extractTodoLocations(fallback) : [],
   };
 }
 
 /**
- * Strips all server-private answer keys and reference solutions from an embedded
- * lesson Exercise before returning it in any learner-facing HTTP payload.
+ * Explicit allowlist serializer for an embedded Lesson Exercise.
+ * Strictly separates public examples/checks from server-private answer keys,
+ * rubrics, reference solutions, and hidden assertions.
  */
-export function sanitizeExerciseForClient(exe: Exercise): Exercise {
-  const {
-    correctOptionIds: _c,
-    expectedNumericValue: _n,
-    numericTolerance: _tol,
-    referenceSolution: _r,
-    sandboxTestCode: _t,
-    ...publicExercise
-  } = exe;
-  return publicExercise;
+export function toPublicLessonExercise(exe: Exercise): PublicLessonExercise {
+  const examples = exe.publicExamples ?? exe.expectedExamples;
+  return {
+    id: exe.id,
+    lessonId: exe.lessonId,
+    title: exe.title,
+    type: exe.type,
+    prompt: exe.prompt,
+    ...(exe.starterCode !== undefined ? { starterCode: exe.starterCode } : {}),
+    ...(exe.language !== undefined ? { language: exe.language } : {}),
+    acceptanceCriteria: [...exe.acceptanceCriteria],
+    hints: [...exe.hints],
+    verificationMode: exe.verificationMode,
+    ...(exe.responseFormat !== undefined ? { responseFormat: exe.responseFormat } : {}),
+    ...(exe.options ? { options: exe.options.map((o) => ({ id: o.id, label: o.label })) } : {}),
+    ...(exe.numericUnit !== undefined ? { numericUnit: exe.numericUnit } : {}),
+    ...(exe.targetSignature !== undefined ? { targetSignature: exe.targetSignature } : {}),
+    ...(examples
+      ? {
+          expectedExamples: examples.map((e) => ({ ...e })),
+          publicExamples: examples.map((e) => ({ ...e })),
+        }
+      : {}),
+    ...(exe.visibleChecks
+      ? { visibleChecks: exe.visibleChecks.map((v) => ({ ...v })) }
+      : {}),
+    ...(exe.todoLocations ? { todoLocations: [...exe.todoLocations] } : {}),
+    ...(exe.runtimeRequirements
+      ? {
+          runtimeRequirements: {
+            language: exe.runtimeRequirements.language,
+            executionMode: exe.runtimeRequirements.executionMode,
+            ...(exe.runtimeRequirements.packages
+              ? { packages: [...exe.runtimeRequirements.packages] }
+              : {}),
+          },
+        }
+      : {}),
+  };
+}
+
+export function sanitizeExerciseForClient(exe: Exercise): PublicLessonExercise {
+  return toPublicLessonExercise(exe);
+}
+
+/**
+ * Strips server-private answer keys, rubrics, and grading criteria from
+ * module Assessment questions before returning them to the learner client.
+ */
+export function sanitizeAssessmentForClient(assessment: Assessment): Assessment {
+  return {
+    id: assessment.id,
+    learningPathId: assessment.learningPathId,
+    moduleId: assessment.moduleId,
+    title: assessment.title,
+    learningObjectives: [...assessment.learningObjectives],
+    passThresholdPercent: assessment.passThresholdPercent,
+    createdAt: assessment.createdAt,
+    questions: assessment.questions.map((q) => ({
+      id: q.id,
+      assessmentId: q.assessmentId,
+      orderIndex: q.orderIndex,
+      type: q.type,
+      competencyId: q.competencyId,
+      difficulty: q.difficulty,
+      prompt: q.prompt,
+      ...(q.codeSnippet !== undefined ? { codeSnippet: q.codeSnippet } : {}),
+      ...(q.language !== undefined ? { language: q.language } : {}),
+      ...(q.options ? { options: q.options.map((o) => ({ id: o.id, text: o.text })) } : {}),
+      maxPoints: q.maxPoints,
+    })) as Assessment['questions'],
+  };
 }
 
 export function sanitizeLessonForClient(lesson: Lesson): Lesson {

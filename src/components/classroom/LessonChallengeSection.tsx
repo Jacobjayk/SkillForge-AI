@@ -539,12 +539,12 @@ export function LessonChallengeSection({
         data-testid="lesson-challenge-feedback"
         className={`p-3.5 rounded-lg border space-y-2.5 text-xs ${
           viewedAttempt.evaluation.outcome === 'correct'
-            ? 'border-emerald-500/35 bg-emerald-500/[0.07]'
+            ? 'border-emerald-500/35 bg-emerald-500/7'
             : viewedAttempt.evaluation.outcome === 'partially_correct'
-              ? 'border-amber-500/35 bg-amber-500/[0.07]'
+              ? 'border-amber-500/35 bg-amber-500/7'
               : viewedAttempt.evaluation.outcome === 'ambiguous'
-                ? 'border-blue-500/35 bg-blue-500/[0.07]'
-                : 'border-red-500/35 bg-red-500/[0.07]'
+                ? 'border-blue-500/35 bg-blue-500/7'
+                : 'border-red-500/35 bg-red-500/7'
         }`}
       >
         <div className="flex flex-wrap items-center justify-between gap-2">
@@ -764,7 +764,7 @@ export function LessonChallengeSection({
         )}
 
         {exercise.revealedHints.length > 0 && (
-          <div className="px-3.5 py-2 border-b border-amber-500/20 bg-amber-500/[0.06] text-xs text-amber-100 space-y-1 max-h-24 overflow-y-auto shrink-0">
+          <div className="px-3.5 py-2 border-b border-amber-500/20 bg-amber-500/6 text-xs text-amber-100 space-y-1 max-h-24 overflow-y-auto shrink-0">
             {exercise.revealedHints.map((h) => (
               <div key={h.level}>
                 <span className="font-semibold text-amber-300">
@@ -827,7 +827,7 @@ export function LessonChallengeSection({
                     type="button"
                     disabled={busy}
                     onClick={() => onRequestHint(false)}
-                    className="inline-flex items-center gap-1 px-2 py-1 rounded-md border border-white/10 bg-white/[0.03] hover:bg-white/[0.08] disabled:opacity-45 text-[11px] font-medium text-amber-300"
+                    className="inline-flex items-center gap-1 px-2 py-1 rounded-md border border-white/10 bg-white/3 hover:bg-white/8 disabled:opacity-45 text-[11px] font-medium text-amber-300"
                     title="Reveal next hint"
                   >
                     <Lightbulb className="w-3 h-3" />
@@ -841,7 +841,7 @@ export function LessonChallengeSection({
                   <button
                     type="button"
                     onClick={() => setPreferCodeEditor(false)}
-                    className="hidden sm:inline-flex items-center gap-1 px-2 py-1 rounded-md border border-white/10 bg-white/[0.03] hover:bg-white/[0.08] text-[11px] text-slate-300"
+                    className="hidden sm:inline-flex items-center gap-1 px-2 py-1 rounded-md border border-white/10 bg-white/3 hover:bg-white/8 text-[11px] text-slate-300"
                     title="Switch to plain text editor"
                   >
                     Plain Text
@@ -880,7 +880,7 @@ export function LessonChallengeSection({
             </span>
           )}
           {exercise && (
-            <span className="px-2 py-0.5 rounded-full bg-white/[0.05] border border-white/10 text-[11px] text-slate-300">
+            <span className="px-2 py-0.5 rounded-full bg-white/5 border border-white/10 text-[11px] text-slate-300">
               {isSetupConfirmation ? 'Setup Check' : formatPracticeFormatLabel(exercise.format)}
             </span>
           )}
@@ -1036,7 +1036,7 @@ export function LessonChallengeSection({
           {submissionBanner && !isCodePracticeFormat(exercise.format) && !useCodeEditorForText && (
             <div
               data-testid="challenge-submission-banner"
-              className="p-3 rounded-lg border border-blue-500/30 bg-blue-500/[0.08] flex flex-wrap items-center justify-between gap-2 text-xs text-slate-200"
+              className="p-3 rounded-lg border border-blue-500/30 bg-blue-500/8 flex flex-wrap items-center justify-between gap-2 text-xs text-slate-200"
             >
               <span>
                 <strong>
@@ -1202,7 +1202,7 @@ export function LessonChallengeSection({
                     setTerminalOutput(null);
                     if (draftKey) clearDraft(draftKey);
                   }}
-                  editorHeightClass="h-[260px]"
+                  editorHeightClass="h-65"
                 />
               </div>
             ) : (
@@ -1219,7 +1219,7 @@ export function LessonChallengeSection({
                       onClick={() =>
                         setPreferCodeEditor(!useCodeEditorForText)
                       }
-                      className="inline-flex items-center gap-1 px-2 py-0.5 rounded border border-white/12 bg-white/[0.04] hover:bg-white/[0.08] text-[11px] text-slate-300"
+                      className="inline-flex items-center gap-1 px-2 py-0.5 rounded border border-white/12 bg-white/4 hover:bg-white/8 text-[11px] text-slate-300"
                     >
                       <Code2 className="w-3 h-3 text-blue-400" />
                       <span>
@@ -1261,7 +1261,7 @@ export function LessonChallengeSection({
                       setTerminalOutput(null);
                       if (draftKey) clearDraft(draftKey);
                     }}
-                    editorHeightClass="h-[260px]"
+                    editorHeightClass="h-65"
                   />
                 ) : (
                   <textarea
@@ -1298,7 +1298,7 @@ export function LessonChallengeSection({
               {exercise.revealedHints.map((h) => (
                 <div
                   key={h.level}
-                  className="p-3 rounded-lg border border-amber-500/25 bg-amber-500/[0.06] text-xs text-amber-100"
+                  className="p-3 rounded-lg border border-amber-500/25 bg-amber-500/6 text-xs text-amber-100"
                 >
                   <span className="font-medium text-amber-300">
                     Hint {h.level}:{' '}
@@ -1339,7 +1339,7 @@ export function LessonChallengeSection({
                   type="button"
                   disabled={busy}
                   onClick={() => onRequestHint(false)}
-                  className="inline-flex items-center gap-1.5 px-3 py-2 rounded-lg border border-white/12 bg-white/[0.03] hover:bg-white/[0.07] disabled:opacity-45 text-xs font-medium text-slate-200"
+                  className="inline-flex items-center gap-1.5 px-3 py-2 rounded-lg border border-white/12 bg-white/3 hover:bg-white/7 disabled:opacity-45 text-xs font-medium text-slate-200"
                 >
                   {busyAction === 'hint' ? (
                     <Loader2 className="w-3.5 h-3.5 animate-spin" />
@@ -1374,7 +1374,7 @@ export function LessonChallengeSection({
                     type="button"
                     disabled={busy}
                     onClick={onNextAdaptiveChallenge}
-                    className="inline-flex items-center gap-1.5 px-3 py-2 rounded-lg border border-white/12 bg-white/[0.03] hover:bg-white/[0.07] disabled:opacity-45 text-xs font-medium text-slate-200"
+                    className="inline-flex items-center gap-1.5 px-3 py-2 rounded-lg border border-white/12 bg-white/3 hover:bg-white/7 disabled:opacity-45 text-xs font-medium text-slate-200"
                   >
                     <Sparkles className="w-3.5 h-3.5 text-blue-400" />
                     <span>Try Another Challenge</span>
@@ -1390,12 +1390,12 @@ export function LessonChallengeSection({
               data-testid="lesson-challenge-feedback"
               className={`p-4 rounded-xl border space-y-3 text-xs ${
                 viewedAttempt.evaluation.outcome === 'correct'
-                  ? 'border-emerald-500/35 bg-emerald-500/[0.07]'
+                  ? 'border-emerald-500/35 bg-emerald-500/7'
                   : viewedAttempt.evaluation.outcome === 'partially_correct'
-                    ? 'border-amber-500/35 bg-amber-500/[0.07]'
+                    ? 'border-amber-500/35 bg-amber-500/7'
                     : viewedAttempt.evaluation.outcome === 'ambiguous'
-                      ? 'border-blue-500/35 bg-blue-500/[0.07]'
-                      : 'border-red-500/35 bg-red-500/[0.07]'
+                      ? 'border-blue-500/35 bg-blue-500/7'
+                      : 'border-red-500/35 bg-red-500/7'
               }`}
             >
               <div className="flex flex-wrap items-center justify-between gap-2">
@@ -1551,7 +1551,7 @@ export function LessonChallengeSection({
                     className={`w-full text-left px-3 py-2 rounded-lg border text-xs flex items-center justify-between gap-2 transition-colors ${
                       viewedAttempt?.id === att.id
                         ? 'border-blue-500/40 bg-blue-500/10 text-white'
-                        : 'border-white/8 bg-[#111622] hover:bg-white/[0.04] text-slate-300'
+                        : 'border-white/8 bg-[#111622] hover:bg-white/4 text-slate-300'
                     }`}
                   >
                     <span className="truncate">

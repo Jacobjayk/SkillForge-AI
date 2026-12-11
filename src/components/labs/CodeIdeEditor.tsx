@@ -713,7 +713,7 @@ export const CodeIdeEditor: React.FC<CodeIdeEditorProps> = ({
   runtimeBadge = null,
   starterCode,
   onResetStarter,
-  editorHeightClass = 'h-[300px] lg:h-[340px]',
+  editorHeightClass = 'h-75 lg:h-85',
   fullHeight = false,
   onSubmitCode,
   submittingCode = false,

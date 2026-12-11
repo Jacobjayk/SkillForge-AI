@@ -841,20 +841,30 @@ function normalizeExpandedModulePayload(raw: unknown): unknown {
             10,
             `Walk through applying ${title} step by step and verify expected outputs.`
           ),
-          exerciseTitle: ensureString(l.exerciseTitle, 3, `Practice: ${title}`),
+          exerciseTitle: ensureString(l.exerciseTitle, 3, `Apply: ${title}`),
           exercisePrompt: ensureString(
             l.exercisePrompt,
             10,
-            `Implement a focused solution applying ${title} and verify edge cases.`
+            ensureString(
+              l.objectiveStatement,
+              10,
+              `Implement and verify the core workflow taught in ${title}.`
+            )
           ),
           exerciseAcceptanceCriteria: coerceStringArray(
             l.exerciseAcceptanceCriteria,
-            ['Solution meets all functional and validation requirements'],
+            [
+              ensureString(
+                l.measurableCriteria,
+                8,
+                `Matches the exact behavior, return type, and edge-case rules for ${title}`
+              ),
+            ],
             8
           ),
           exerciseHints: coerceStringArray(
             l.exerciseHints,
-            [`Start by reviewing the core contract in ${title}`],
+            [`Review the worked examples in "${title}" and match the expected signature and return shape.`],
             6
           ),
           ...(typeof l.exerciseTargetSignature === 'string' && l.exerciseTargetSignature.trim()
@@ -1722,7 +1732,7 @@ Strict Expansion Requirements:
      }
      * practicalDemonstration & ONE focused interactive challenge (exerciseTitle, exercisePrompt, exerciseResponseFormat, exerciseEvaluationStrategy, exercisePartialCreditRules, exerciseStarterCode, >= 2 exerciseAcceptanceCriteria, >= 2 progressive exerciseHints):
        - CRITICAL: Target 5-15 minutes per micro-lesson. Focus on ONE concrete skill directly matching this lesson's title.
-       - SETUP LESSONS (tool/package install, venv setup, cloud account/CLI auth, starting local dev server): write a clear setup verification prompt + concrete checks (e.g. \`python --version\` output), leave \`exerciseStarterCode: ""\`, and set \`exerciseResponseFormat: "multiple_choice"\`, \`exerciseEvaluationStrategy: "deterministic_objective"\` so SkillForge renders Setup Check radio confirmation buttons — NEVER invent an unrelated Python coding task!
+       - SETUP LESSONS (tool/package install, venv setup, cloud account/CLI auth, starting local dev server): NEVER generate a coding problem! Write a clear multiple-choice comprehension question testing the setup commands/venv/package concepts taught in the lesson, leave \`exerciseStarterCode: ""\`, and set \`exerciseResponseFormat: "multiple_choice"\`, \`exerciseEvaluationStrategy: "deterministic_objective"\` — NEVER invent a dummy Python coding task!
        - PRACTICAL-FIRST CHALLENGE RULE (CRITICAL): ${
          params.nonProgramming
            ? 'Never force coding formats into non-programming subjects. Prefer hands-on architecture_decision, configuration_analysis, or practical_task for DevOps/Cloud/Architecture/CLI; use short_written only when strictly theoretical.'
@@ -1731,14 +1741,14 @@ Strict Expansion Requirements:
        - Set exerciseResponseFormat to one of: code_writing, debugging, short_written, extended_written, numerical, multiple_choice, multiple_select, scenario, architecture_decision, configuration_analysis, practical_task.
        - Set exerciseEvaluationStrategy to one of: sandbox_execution (for runnable JS/Python code), deterministic_objective, deterministic_numerical, or ai_rubric.
        - LESSON-SPECIFIC STARTER CODE (REQUIRED for code_writing or debugging):
-         * Keep code 100% specific to THIS lesson's title — zero unrelated imports (never import unused HTTPException/BaseModel/Field), unused classes, or generic filler TODOs.
-         * Every TODO inside exerciseStarterCode MUST be a single-line comment ("# TODO (Step 1/N): ..." or "// TODO (Step 1/N): ..."). NEVER place raw multiline prose or "- " bullets outside comments!
+         * Keep code 100% specific to THIS lesson's title — zero unrelated imports (never import unused HTTPException/BaseModel/Field), unused classes, or generic filler TODOs ("Solution meets all functional and validation requirements").
+         * Every TODO inside exerciseStarterCode MUST be a single-line comment ("# TODO: ..." or "// TODO: ...") naming concrete inputs, constraints, and return format directly where the learner writes code (DomeTrain style, without verbose multi-line docstrings). NEVER place raw multiline prose or "- " bullets outside comments!
          * Emit atomic single-line exerciseAcceptanceCriteria items (one check per array element, never inline "- " bullet chains).
          * Use modern datetime.now(timezone.utc) in Python (never datetime.utcnow()).
          * Include exerciseTargetSignature, 2 concrete exerciseExpectedExamples ({input, output}), and a private exerciseReferenceSolution when writing coding tasks.
        - DOMETRAIN-STYLE GUIDED STARTER CODE (REQUIRED whenever exerciseResponseFormat is "code_writing" or "debugging"):
-         * Provide realistic pre-written boilerplate in exerciseStarterCode: required imports, class/function/model signatures, type hints, and a runnable self-check block at the bottom (e.g., \`if __name__ == "__main__":\` in Python or sample calls/assertions in JS/TS) so the learner can click Run immediately.
-         * Leave the core implementation incomplete with clear numbered TODO comments (e.g. \`# TODO (Step 1/3): ...\` or \`// TODO (Step 1/3): ...\`) explaining WHAT to implement without giving away the answer.
+         * Provide clean pre-written boilerplate in exerciseStarterCode: required imports, class/function/model signatures, type hints, and a runnable self-check block at the bottom (e.g., \`if __name__ == "__main__":\` in Python or sample calls/assertions in JS/TS) so the learner can click Run immediately.
+         * Leave the core implementation incomplete with concrete TODO comments (e.g. \`# TODO: Extract name and return f"Hello, {name}"\`) explaining WHAT to implement and exact return format without giving away the answer.
          * For "debugging" challenges, provide realistic working-looking code containing 1-2 specific bugs plus \`TODO\` comments pointing to the failing behavior to diagnose and fix.
 2. Practical Assignment:
    - Provide >= 2 concrete deliverables and >= 2 verifiable acceptanceCriteria.

@@ -83,15 +83,45 @@ export function isSetupConfirmationLesson(
 
   // Exclude lessons that author code, endpoints, schemas, tests, Dockerfiles, CI YAML, or CLI command practice
   if (
-    /\b(write a (?:minimal |multi-stage )?dockerfile|write a\b|define a\b|create a (?:get|post|put|patch|delete|minimal)\b|implement\b|build\b|add pydantic|request model|request schema|unit test|snapshot test|github actions|ci\/cd pipeline|benchmark|streamingresponse|model loader|dependency injection|depends\b|handle .* errors|app\.py|uvicorn|curl|httpie|endpoint|route|git\s+(?:repo|init|commit))\b/i.test(
+    /\b(write a (?:minimal |multi-stage )?dockerfile|write a\b|define a\b|create a (?:get|post|put|patch|delete|minimal)\b|implement\b|build\b|add pydantic|request model|request schema|middleware|unit test|snapshot test|github actions|ci\/cd pipeline|benchmark|streamingresponse|model loader|dependency injection|depends\b|handle .* errors|app\.py|(?:run|start|serve|launch)\b[^,]*\buvicorn|curl|httpie|endpoint|route|git\s+(?:repo|init|commit))\b/i.test(
       titleLower
     )
   ) {
     return false;
   }
 
-  return /\b(create\s+(?:a\s+|an\s+)?[\w.-]+\s+account|sign\s*up|auth\s+login|authenticate\s+.*cli|install\s+(?:the\s+)?(?:python|git|vs\s*code|vscode|node|docker|poetry|pipenv|conda|uv|pyenv|nvm|virtualenv|cli|sdk|flyctl|aws\s+cli|gcloud|kubectl|terraform|packages|dependencies|[\w.-]+\s+cli)|add\s+[\w.-]+\s+to\s+(?:project\s+)?dependencies|pip\s+install|npm\s+install|pnpm\s+add|poetry\s+(?:install|add|init|env)|uv\s+(?:add|venv)|install\s+dependencies|create\s+(?:a\s+|an\s+)?(?:virtual\s+env(?:ironment)?|venv|poetry\s+env(?:ironment)?|conda\s+env(?:ironment)?)|set\s*up\s+(?:a\s+|an\s+)?(?:virtual\s+env(?:ironment)?|venv|local\s+env(?:ironment)?|dev(?:elopment)?\s+env(?:ironment)?))\b/i.test(
+  return /\b(create\s+(?:a\s+|an\s+)?[\w.-]+\s+account|sign\s*up|auth\s+login|authenticate\s+.*cli|install\s+(?:the\s+)?(?:python|git|vs\s*code|vscode|node|docker|poetry|pipenv|conda|uv|pyenv|nvm|virtualenv|fastapi|uvicorn|pydantic|pytest|cli|sdk|flyctl|aws\s+cli|gcloud|kubectl|terraform|packages|dependencies|[\w.-]+\s+cli)|add\s+(?:fastapi(?:\s*(?:&|and)\s*uvicorn)?|uvicorn|[\w.-]+\s+to\s+(?:project\s+)?dependencies)\b|pip\s+install|npm\s+install|pnpm\s+add|poetry\s+(?:install|add|init|env)|uv\s+(?:add|venv)|install\s+dependencies|create\s+(?:a\s+|an\s+)?(?:virtual\s+env(?:ironment)?|venv|poetry\s+env(?:ironment)?|conda\s+env(?:ironment)?)|set\s*up\s+(?:a\s+|an\s+)?(?:virtual\s+env(?:ironment)?|venv|local\s+env(?:ironment)?|dev(?:elopment)?\s+env(?:ironment)?))\b/i.test(
     combined
+  );
+}
+
+/**
+ * Identifies low-signal placeholder exercises produced by schema/generation fallbacks
+ * so enrichment and Practice Session refresh can replace them seamlessly.
+ */
+export function isGenericPlaceholderExercise(exe?: {
+  prompt?: string;
+  acceptanceCriteria?: string[];
+  instructions?: string[];
+  starterCode?: string;
+  hints?: ReadonlyArray<string | { guidance?: string; prompt?: string }>;
+} | null): boolean {
+  if (!exe) return false;
+  const corpus = [
+    exe.prompt ?? '',
+    exe.starterCode ?? '',
+    ...(exe.acceptanceCriteria ?? []),
+    ...(exe.instructions ?? []),
+    ...(exe.hints ?? []).map((h) =>
+      typeof h === 'string' ? h : (h?.guidance ?? h?.prompt ?? '')
+    ),
+  ].join('\n');
+
+  return (
+    corpus.includes('Solution meets all functional and validation requirements') ||
+    corpus.includes('Implement a focused solution applying ') ||
+    corpus.includes('Start by reviewing the core contract in ') ||
+    /\bdef practice_[a-z0-9_]+\(/i.test(exe.starterCode ?? '')
   );
 }
 
@@ -151,10 +181,13 @@ export function isPracticeSessionStaleForLesson(
     primaryExercise?.title ?? '',
     primaryExercise?.prompt ?? ''
   );
+  const sessionIsObjective =
+    session.currentExercise.format === 'multiple_choice' ||
+    session.currentExercise.format === 'multiple_select';
   const sessionIsSetupCheck =
     session.currentExercise.format === 'multiple_choice' &&
     Boolean(session.currentExercise.options?.some((o) => o.id === 'setup_completed'));
-  if (isSetup !== sessionIsSetupCheck) {
+  if ((isSetup && !sessionIsObjective) || (!isSetup && sessionIsSetupCheck)) {
     return true;
   }
 
@@ -167,12 +200,13 @@ export function isPracticeSessionStaleForLesson(
     return true;
   }
 
+  if (session.currentExercise.starterCode?.includes('async def __main__')) {
+    return true;
+  }
+
   if (
-    session.currentExercise.starterCode?.includes('async def __main__') ||
-    session.currentExercise.starterCode?.includes(
-      'Solution meets all functional and validation requirements'
-    ) ||
-    /\bdef practice_[a-z0-9_]+\(/i.test(session.currentExercise.starterCode ?? '')
+    isGenericPlaceholderExercise(session.currentExercise) &&
+    (isSetup || (primaryExercise && !isGenericPlaceholderExercise(primaryExercise)))
   ) {
     return true;
   }

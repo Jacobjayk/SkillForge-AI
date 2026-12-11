@@ -124,7 +124,8 @@ function toCamelCase(raw: string): string {
  */
 function normalizeTodoSteps(
   instructions: string[] | undefined,
-  fallbackPrompt: string
+  fallbackPrompt: string,
+  fallbackTitle = ''
 ): string[] {
   const split = splitStructuredCriteria(instructions ?? [])
     .map((s) => s.replace(/^Partial credit:\s*/i, '').replace(/\s+/g, ' ').trim())
@@ -134,18 +135,33 @@ function normalizeTodoSteps(
         !/^partial credit/i.test(s) &&
         !/^(?:no errors\b|throws? no error|compiles cleanly|runs without error|passes? all checks?)/i.test(
           s
-        )
+        ) &&
+        !/solution meets all functional and validation requirements/i.test(s) &&
+        !/^working verified output demonstrating\b/i.test(s) &&
+        !/^correctly applies\b/i.test(s)
     )
     .slice(0, 5);
 
   if (split.length >= 1) return split;
 
   const singleLinePrompt = fallbackPrompt.replace(/\s+/g, ' ').trim();
-  const shortPrompt =
-    singleLinePrompt.length > 95
-      ? `${singleLinePrompt.slice(0, 92).trim()}...`
-      : singleLinePrompt;
-  return [shortPrompt || 'Implement the required logic for this lesson challenge'];
+  const isGenericPrompt =
+    !singleLinePrompt ||
+    /^implement a focused solution applying\b/i.test(singleLinePrompt);
+  if (!isGenericPrompt) {
+    const shortPrompt =
+      singleLinePrompt.length > 95
+        ? `${singleLinePrompt.slice(0, 92).trim()}...`
+        : singleLinePrompt;
+    return [shortPrompt];
+  }
+
+  const subjectHint = fallbackTitle.replace(/^Practice:\s*/i, '').trim();
+  return [
+    subjectHint
+      ? `Implement the logic for "${subjectHint}" and return the expected result`
+      : 'Implement the required logic and return the expected output',
+  ];
 }
 
 function formatCommentTodos(
@@ -166,7 +182,11 @@ function buildPythonScaffold(input: GuidedStarterCodeInput): string {
   const taskOnlyLower = combined.toLowerCase();
   const criteriaLower = (input.instructions ?? []).join(' ').toLowerCase();
   const fullContextLower = `${taskOnlyLower} ${criteriaLower}`;
-  const steps = normalizeTodoSteps(input.instructions, input.prompt);
+  const steps = normalizeTodoSteps(
+    input.instructions,
+    input.prompt,
+    input.lessonTitle || input.title
+  );
   const todoBlock = formatCommentTodos(steps, '    ', '#');
 
   const isPydantic = /\b(pydantic|basemodel|validationerror|field\()\b/.test(taskOnlyLower);
@@ -194,10 +214,6 @@ function buildPythonScaffold(input: GuidedStarterCodeInput): string {
     ];
 
     return [
-      `"""${input.title}`,
-      '',
-      'Complete the TODO steps below, then click Run to execute the self-check.',
-      '"""',
       ...(typingImports.length > 0
         ? [`from typing import ${typingImports.join(', ')}`]
         : []),
@@ -254,10 +270,6 @@ function buildPythonScaffold(input: GuidedStarterCodeInput): string {
     const defKeyword = isAsync ? 'async def' : 'def';
 
     return [
-      `"""${input.title}`,
-      '',
-      'Complete the TODO steps below, then click Run to inspect your route.',
-      '"""',
       ...imports,
       '',
       'app = FastAPI()',
@@ -281,10 +293,6 @@ function buildPythonScaffold(input: GuidedStarterCodeInput): string {
 
   if (isAsync) {
     return [
-      `"""${input.title}`,
-      '',
-      'Complete the TODO steps below, then click Run to verify your output.',
-      '"""',
       'import asyncio',
       ...(needsSys ? ['import sys'] : []),
       '',
@@ -305,11 +313,7 @@ function buildPythonScaffold(input: GuidedStarterCodeInput): string {
   }
 
   return [
-    `"""${input.title}`,
-    '',
-    'Complete the TODO steps below, then click Run to verify your output.',
-    '"""',
-    ...(needsSys ? ['import sys', '', ''] : ['']),
+    ...(needsSys ? ['import sys', '', ''] : []),
     `def ${fnName}(${paramList}):`,
     todoBlock,
     '    pass',
@@ -323,7 +327,11 @@ function buildPythonScaffold(input: GuidedStarterCodeInput): string {
 function buildJsOrTsScaffold(input: GuidedStarterCodeInput): string {
   const isTs = input.language === 'typescript';
   const combined = `${input.subject ?? ''} ${input.lessonTitle ?? ''} ${input.title} ${input.prompt}`;
-  const steps = normalizeTodoSteps(input.instructions, input.prompt);
+  const steps = normalizeTodoSteps(
+    input.instructions,
+    input.prompt,
+    input.lessonTitle || input.title
+  );
   const className = extractClassName(combined);
   const fnName = extractFunctionName(combined) ?? toCamelCase(input.title);
   const todoBlock = formatCommentTodos(steps, '  ', '//');
@@ -332,7 +340,6 @@ function buildJsOrTsScaffold(input: GuidedStarterCodeInput): string {
     const ifaceName = className ?? 'ChallengeInput';
     return [
       `// ${input.title}`,
-      '// Complete the TODO steps below, then click Run to execute the self-check.',
       '',
       `export interface ${ifaceName} {`,
       '  // TODO: Define the required input fields and types',
@@ -350,7 +357,6 @@ function buildJsOrTsScaffold(input: GuidedStarterCodeInput): string {
 
   return [
     `// ${input.title}`,
-    '// Complete the TODO steps below, then click Run to execute the self-check.',
     '',
     `function ${fnName}(input) {`,
     todoBlock,
@@ -364,7 +370,11 @@ function buildJsOrTsScaffold(input: GuidedStarterCodeInput): string {
 }
 
 function buildGoScaffold(input: GuidedStarterCodeInput): string {
-  const steps = normalizeTodoSteps(input.instructions, input.prompt);
+  const steps = normalizeTodoSteps(
+    input.instructions,
+    input.prompt,
+    input.lessonTitle || input.title
+  );
   const todoBlock = formatCommentTodos(steps, '\t', '//');
 
   return [
@@ -389,7 +399,11 @@ function buildGoScaffold(input: GuidedStarterCodeInput): string {
 function buildCSharpScaffold(input: GuidedStarterCodeInput): string {
   const combined = `${input.title} ${input.prompt}`;
   const className = extractClassName(combined) ?? 'ChallengeSolution';
-  const steps = normalizeTodoSteps(input.instructions, input.prompt);
+  const steps = normalizeTodoSteps(
+    input.instructions,
+    input.prompt,
+    input.lessonTitle || input.title
+  );
   const todoBlock = formatCommentTodos(steps, '        ', '//');
 
   return [

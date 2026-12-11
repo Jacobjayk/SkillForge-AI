@@ -8,6 +8,7 @@ import {
 } from '../../adaptive/challengeContract';
 import {
   isCliCommandLesson,
+  isGenericPlaceholderExercise,
   isSetupConfirmationLesson,
   SETUP_CONFIRMATION_OPTION_IDS,
   SETUP_CONFIRMATION_OPTIONS,
@@ -95,6 +96,17 @@ export const EnrichedLessonSchema = z.object({
           .min(1)
           .max(8),
         hints: z.array(z.string().trim().min(4).max(400)).min(1).max(6),
+        options: z
+          .array(
+            z.object({
+              id: z.string().trim().min(1).max(40),
+              label: z.string().trim().min(2).max(400),
+            })
+          )
+          .min(2)
+          .max(6)
+          .optional(),
+        correctOptionIds: z.array(z.string().trim().min(1).max(40)).max(4).optional(),
         referenceSolution: z.string().max(4000).optional(),
         sandboxTestCode: z.string().max(4000).optional(),
       })
@@ -144,8 +156,9 @@ STRICT ANTI-JARGON & HUMAN-TEACHER RULES (CRITICAL):
 - ALIGN 100% WITH THE CHALLENGE: Every single concept, import, parameter, and error type required to complete the lesson's exercise MUST be explicitly taught and demonstrated in the examples BEFORE the learner attempts the challenge.
 - NEVER paste starter code inside \`exercise.prompt\` — put starter code ONLY in \`starterCode\`.
 - LESSON-SPECIFIC & CLEAN STARTER CODE RULES:
-  * Every coding exercise MUST be specific to THIS lesson's title — zero unrelated imports (do NOT import unused HTTPException/BaseModel/Field), classes, or generic placeholder TODOs.
-  * Every TODO inside \`starterCode\` MUST be a valid single-line language comment (\`# TODO (Step 1/N): ...\` for Python or \`// TODO (Step 1/N): ...\` for JS/TS/Go/C#). NEVER place raw multiline prose or \`- \` bullet lines outside comments!
+  * Every coding exercise MUST be specific to THIS lesson's title — zero unrelated imports (do NOT import unused HTTPException/BaseModel/Field), classes, or generic placeholder TODOs like "Solution meets all functional and validation requirements".
+  * Follow DomeTrain-style clean starter code: place focused inline comments directly above/inside the target function or class specifying exact inputs, return shape, and edge-case handling (do NOT wrap starter files in noisy multi-line triple-quoted docstrings like \`"""Practice: ..."""\`).
+  * Every TODO inside \`starterCode\` MUST be a valid single-line language comment (\`# TODO: ...\` or \`// TODO: ...\`). NEVER place raw multiline prose or \`- \` bullet lines outside comments!
   * Starter code MUST parse/compile cleanly with valid indentation and exact function/route/class signatures matching the task.
   * Use modern \`datetime.now(timezone.utc)\` in Python (never deprecated \`datetime.utcnow()\`).
   * Emit atomic single-line \`acceptanceCriteria\` array items (one check per array element, never cram multiple \`- \` bullets into one string).
@@ -178,11 +191,11 @@ Pedagogical & Domain Standards:
 4. Practical-First Exercises (CRITICAL):
    - ${
      isSetupLesson
-       ? 'This is a SETUP CONFIRMATION lesson where the learner confirms via radio buttons that they completed the setup steps on their machine. Write a crisp setup checklist prompt and concrete verifiable acceptanceCriteria (e.g. "Running the command outputs version X" or "Local server responds on /docs"). Leave starterCode empty ("").'
+       ? 'This is a SETUP / INSTALLATION lesson — NEVER force a dummy Python/JS coding stub! Instead, make exercises[0] a crisp, practical 4-option MULTIPLE-CHOICE quiz (`options`: [{id:"a",label:"..."},{id:"b",label:"..."},{id:"c",label:"..."},{id:"d",label:"..."}], `correctOptionIds`: ["<correctId>"]) verifying that the learner understands the exact commands, venv activation, or package behavior taught in this lesson (e.g., why `python -m venv venv` isolates packages or which tool serves FastAPI via ASGI). Set `starterCode: ""`.'
        : isCliLesson
          ? 'This is a hands-on CLI COMMAND challenge where the learner writes the exact shell commands (e.g. `git init && git add ...` or `curl -i ...`). Set clear acceptanceCriteria and leave starterCode empty ("").'
          : !nonCodeFormat
-         ? 'Because this is a practical coding lesson, EVERY exercise MUST be a hands-on "guided" or "debugging" coding challenge (DomeTrain style) with realistic pre-written starterCode containing concrete, step-by-step TODO comments specifying exact inputs, behavior, and return format (e.g. `# TODO (Step 1/2): Parse the request payload and validate status == "ok"` — NEVER vague text like "Solution meets all functional and validation requirements") and a runnable self-check block — NEVER ask for a written essay explaining terminology!'
+         ? 'Because this is a practical coding lesson, model DomeTrain-style hands-on "guided" or "debugging" challenges: clean, minimal starterCode with inline comments right where the learner codes naming exact inputs, types, formatting, and edge cases (NEVER generic filler like "Solution meets all functional and validation requirements"), explicit targetSignature, 2-3 callable expectedExamples, and a runnable self-check block.'
          : subjectIsPractical
            ? 'This is a practical infrastructure/CLI/architecture lesson — make exercises hands-on configuration, CLI command, or design deliverables with concrete templates rather than essay questions.'
            : 'Provide focused theoretical/analytical exercises appropriate to the discipline.'
@@ -200,13 +213,14 @@ Pedagogical & Domain Standards:
       : 'None recorded';
 
   const existingChallenge = params.lesson.exercises[0];
-  const challengeContext = existingChallenge
-    ? `\n- Existing Lesson Challenge to Prepare Learner For:
+  const challengeContext =
+    existingChallenge && !isGenericPlaceholderExercise(existingChallenge)
+      ? `\n- Existing Lesson Challenge to Prepare Learner For:
   * Title: ${existingChallenge.title}
   * Prompt: ${existingChallenge.prompt}
   * Acceptance Criteria: ${existingChallenge.acceptanceCriteria.join(' | ')}
   * IMPORTANT: Your plain-English explanation and bite-sized examples MUST explicitly teach and decode every single concept, import, parameter, and error type needed to solve this challenge!`
-    : '';
+      : '';
 
   const prompt = `Rewrite and simplify this lesson so ANY regular person understands every concept and line of code on the first read:
 - Path: ${params.learningPath.title} (${params.learningPath.subject})
@@ -342,6 +356,21 @@ Pedagogical & Domain Standards:
                       items: { type: Type.STRING },
                     },
                     hints: { type: Type.ARRAY, items: { type: Type.STRING } },
+                    options: {
+                      type: Type.ARRAY,
+                      items: {
+                        type: Type.OBJECT,
+                        properties: {
+                          id: { type: Type.STRING },
+                          label: { type: Type.STRING },
+                        },
+                        required: ['id', 'label'],
+                      },
+                    },
+                    correctOptionIds: {
+                      type: Type.ARRAY,
+                      items: { type: Type.STRING },
+                    },
                     referenceSolution: { type: Type.STRING },
                     sandboxTestCode: { type: Type.STRING },
                   },
@@ -488,18 +517,35 @@ Pedagogical & Domain Standards:
         prompt: exe.prompt,
         acceptanceCriteria: exe.acceptanceCriteria,
       });
+      const validOptions = (exe.options ?? []).filter(
+        (o) => o.id?.trim() && o.label?.trim()
+      );
+      const validOptionIdSet = new Set(validOptions.map((o) => o.id));
+      const validCorrectIds = (exe.correctOptionIds ?? []).filter((id) =>
+        validOptionIdSet.has(id)
+      );
+      const hasQuizMcq = validOptions.length >= 2 && validCorrectIds.length >= 1;
+      const responseFmt: 'multiple_select' | 'multiple_choice' =
+        hasQuizMcq && validCorrectIds.length > 1
+          ? 'multiple_select'
+          : 'multiple_choice';
+
       return {
         id: `exe-${stamp}-${idx}`,
         lessonId: params.lesson.id,
-        title: `Setup Check: ${params.lesson.title}`,
+        title: hasQuizMcq ? exe.title : `Setup Check: ${params.lesson.title}`,
         type: 'guided' as const,
         prompt: normalizedSetup.prompt,
         acceptanceCriteria: normalizedSetup.instructions,
         hints: exe.hints,
-        options: SETUP_CONFIRMATION_OPTIONS.map((o) => ({ ...o })),
-        correctOptionIds: [SETUP_CONFIRMATION_OPTION_IDS.completed],
+        options: hasQuizMcq
+          ? validOptions
+          : SETUP_CONFIRMATION_OPTIONS.map((o) => ({ ...o })),
+        correctOptionIds: hasQuizMcq
+          ? validCorrectIds
+          : [SETUP_CONFIRMATION_OPTION_IDS.completed],
         verificationMode: 'deterministic_js' as const,
-        responseFormat: 'multiple_choice' as const,
+        responseFormat: responseFmt,
         evaluationStrategy: 'deterministic_objective' as const,
       };
     }
@@ -621,6 +667,7 @@ Pedagogical & Domain Standards:
       const existing0BrokenOrMissing =
         !existing0 ||
         params.lesson.generatedByModel === 'outline_pending_expansion' ||
+        isGenericPlaceholderExercise(existing0) ||
         (!nonCodeFormat &&
           (existing0.responseFormat === 'short_written' ||
             !existing0.starterCode?.trim() ||

@@ -553,5 +553,45 @@ test('Recursive serialization audit: NO forbidden answer/rubric/test fields or m
       ),
       []
     );
+
+    // PATCH /api/paths/:pathId with sanitized milestones preserves server-private correctOptionIds / referenceSolution
+    const enrichedTargetMod = enriched.body.id;
+    assert.ok(enrichedTargetMod);
+    const wsBeforePatch = await reqJson<WorkspaceSnapshot>(baseUrl, '/workspace');
+    const sanitizedPathForPatch = wsBeforePatch.body.learningPaths.find((p) => p.id === lp.id)!;
+    const patched = await reqJson<LearningPath>(baseUrl, `/paths/${lp.id}`, {
+      method: 'PUT',
+      body: JSON.stringify({
+        approve: true,
+        milestones: sanitizedPathForPatch.milestones,
+      }),
+    });
+    assert.equal(patched.status, 200);
+    assert.deepEqual(
+      collectForbiddenHits(
+        patched.body,
+        FORBIDDEN_PRE_SUBMIT_KEYS,
+        [SECRET_REF_SOL, SECRET_TEST_CODE],
+        'PUT /paths/:pathId'
+      ),
+      []
+    );
+
+    const postPatchSession = await reqJson<PracticeSessionActionResponse>(
+      baseUrl,
+      '/practice/sessions',
+      {
+        method: 'POST',
+        body: JSON.stringify({
+          learningPathId: lp.id,
+          moduleId: mod.id,
+          lessonId: les.id,
+          competencyId: mod.competencyIds[0],
+          source: 'lesson_challenge',
+          clientRequestId: 'post-patch-start-1',
+        }),
+      }
+    );
+    assert.ok(postPatchSession.status === 200 || postPatchSession.status === 201);
   });
 });

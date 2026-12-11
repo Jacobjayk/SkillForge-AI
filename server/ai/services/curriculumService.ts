@@ -873,6 +873,41 @@ function normalizeExpandedModulePayload(raw: unknown): unknown {
           ...(Array.isArray(l.exerciseExpectedExamples)
             ? { exerciseExpectedExamples: l.exerciseExpectedExamples }
             : {}),
+          ...(Array.isArray(l.exerciseOptions)
+            ? {
+                exerciseOptions: l.exerciseOptions
+                  .map((o, oIdx) => {
+                    if (typeof o === 'string' && o.trim()) {
+                      return { id: ['a', 'b', 'c', 'd'][oIdx] ?? `opt-${oIdx + 1}`, label: o.trim() };
+                    }
+                    if (o && typeof o === 'object') {
+                      const rec = o as Record<string, unknown>;
+                      const id =
+                        typeof rec.id === 'string' && rec.id.trim()
+                          ? rec.id.trim()
+                          : ['a', 'b', 'c', 'd'][oIdx] ?? `opt-${oIdx + 1}`;
+                      const label =
+                        typeof rec.label === 'string' && rec.label.trim()
+                          ? rec.label.trim()
+                          : typeof rec.text === 'string' && rec.text.trim()
+                            ? rec.text.trim()
+                            : '';
+                      if (label) return { id, label };
+                    }
+                    return null;
+                  })
+                  .filter((v): v is { id: string; label: string } => v !== null),
+              }
+            : {}),
+          ...(Array.isArray(l.exerciseCorrectOptionIds)
+            ? {
+                exerciseCorrectOptionIds: l.exerciseCorrectOptionIds.filter(
+                  (v): v is string => typeof v === 'string' && v.trim().length > 0
+                ),
+              }
+            : typeof l.exerciseCorrectOptionId === 'string' && l.exerciseCorrectOptionId.trim()
+              ? { exerciseCorrectOptionIds: [l.exerciseCorrectOptionId.trim()] }
+              : {}),
           ...(typeof l.exerciseReferenceSolution === 'string' &&
           l.exerciseReferenceSolution.trim()
             ? { exerciseReferenceSolution: l.exerciseReferenceSolution.trim() }
@@ -1113,6 +1148,16 @@ export const ExpandedModuleSchema = z.preprocess(
           )
           .max(4)
           .optional(),
+        exerciseOptions: z
+          .array(
+            z.object({
+              id: z.string().trim().min(1).max(40),
+              label: z.string().trim().min(2).max(400),
+            })
+          )
+          .max(6)
+          .optional(),
+        exerciseCorrectOptionIds: z.array(z.string().trim().min(1).max(40)).max(4).optional(),
         exerciseReferenceSolution: z.string().max(4000).optional(),
         exerciseSandboxTestCode: z.string().max(4000).optional(),
         summary: z.string().trim().min(10).max(2000),
@@ -1275,6 +1320,8 @@ interface RawExpandedModulePayload {
       output: string;
       description?: string;
     }[];
+    exerciseOptions?: { id: string; label: string }[];
+    exerciseCorrectOptionIds?: string[];
     exerciseReferenceSolution?: string;
     exerciseSandboxTestCode?: string;
     summary: string;
@@ -1908,6 +1955,21 @@ ${mod.lessonOutlines
                       },
                       required: ['input', 'output'],
                     },
+                  },
+                  exerciseOptions: {
+                    type: Type.ARRAY,
+                    items: {
+                      type: Type.OBJECT,
+                      properties: {
+                        id: { type: Type.STRING },
+                        label: { type: Type.STRING },
+                      },
+                      required: ['id', 'label'],
+                    },
+                  },
+                  exerciseCorrectOptionIds: {
+                    type: Type.ARRAY,
+                    items: { type: Type.STRING },
                   },
                   exerciseReferenceSolution: { type: Type.STRING },
                   exerciseSandboxTestCode: { type: Type.STRING },
@@ -2693,12 +2755,27 @@ export async function generateStructuredCurriculum(params: {
                   les.exercisePrompt
                 );
                 if (isSetup) {
+                  const validOpts = (les.exerciseOptions ?? []).filter(
+                    (o) => o.id?.trim() && o.label?.trim()
+                  );
+                  const optIdSet = new Set(validOpts.map((o) => o.id));
+                  const validCorrect = (les.exerciseCorrectOptionIds ?? []).filter((id) =>
+                    optIdSet.has(id)
+                  );
+                  const hasRealMcq = validOpts.length >= 2 && validCorrect.length >= 1;
+                  const isQuizPrompt =
+                    /\?\s*$/.test(les.exercisePrompt.trim()) ||
+                    /^(?:which|what|how|why)\b/i.test(les.exercisePrompt.trim());
+
                   return {
                     id: `exe-${lesId}-0`,
                     lessonId: lesId,
-                    title: `Setup Check: ${lesTitle}`,
+                    title: hasRealMcq ? les.exerciseTitle : `Setup Check: ${lesTitle}`,
                     type: 'guided' as const,
-                    prompt: les.exercisePrompt,
+                    prompt:
+                      hasRealMcq || !isQuizPrompt
+                        ? les.exercisePrompt
+                        : `Complete the setup steps for "${lesTitle}" on your machine, verify the expected output, and confirm below.`,
                     acceptanceCriteria:
                       les.exerciseAcceptanceCriteria?.length > 0
                         ? les.exerciseAcceptanceCriteria
@@ -2707,10 +2784,16 @@ export async function generateStructuredCurriculum(params: {
                       les.exerciseHints?.length > 0
                         ? les.exerciseHints
                         : ['Run each verification command shown in the Lesson Guide and check its output.'],
-                    options: SETUP_CONFIRMATION_OPTIONS.map((o) => ({ ...o })),
-                    correctOptionIds: [SETUP_CONFIRMATION_OPTION_IDS.completed],
+                    options: hasRealMcq
+                      ? validOpts
+                      : SETUP_CONFIRMATION_OPTIONS.map((o) => ({ ...o })),
+                    correctOptionIds: hasRealMcq
+                      ? validCorrect
+                      : [SETUP_CONFIRMATION_OPTION_IDS.completed],
                     verificationMode: 'deterministic_js' as const,
-                    responseFormat: 'multiple_choice' as const,
+                    responseFormat: (hasRealMcq && validCorrect.length > 1
+                      ? 'multiple_select'
+                      : 'multiple_choice') as 'multiple_choice' | 'multiple_select',
                     evaluationStrategy: 'deterministic_objective' as const,
                   };
                 }

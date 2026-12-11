@@ -864,67 +864,10 @@ Pedagogical & Domain Standards:
       })),
     practicalDemonstration: enriched.practicalDemonstration,
     exercises: (() => {
-      const existing0 = params.lesson.exercises[0];
-      const existing0BrokenOrMissing =
-        !existing0 ||
-        params.lesson.generatedByModel === 'outline_pending_expansion' ||
-        isGenericPlaceholderExercise(existing0) ||
-        (!nonCodeFormat &&
-          (existing0.responseFormat === 'short_written' ||
-            !existing0.starterCode?.trim() ||
-            existing0.starterCode.includes('async def __main__') ||
-            !validateStarterCodeSyntax(
-              repairStarterCode(existing0.starterCode, 'python'),
-              (existing0.language as LabLanguage) || 'python'
-            ).valid));
-
-      if (existing0 && !existing0BrokenOrMissing && !isSetupLesson) {
-        const primaryEnriched = enriched.exercises[0]
-          ? normalizeExercise(enriched.exercises[0], 0)
-          : null;
-        const repairedExisting = extractAndNormalizeChallengeTask({
-          prompt: existing0.prompt,
-          starterCode: existing0.starterCode,
-          acceptanceCriteria: existing0.acceptanceCriteria,
-          targetSignature: existing0.targetSignature ?? primaryEnriched?.targetSignature,
-          expectedExamples: existing0.expectedExamples ?? primaryEnriched?.expectedExamples,
-          visibleChecks: existing0.visibleChecks,
-          language: existing0.language as LabLanguage | undefined,
-        });
-        return [
-          {
-            ...existing0,
-            prompt: repairedExisting.prompt,
-            acceptanceCriteria: repairedExisting.instructions,
-            ...(repairedExisting.starterCode
-              ? { starterCode: repairedExisting.starterCode }
-              : primaryEnriched?.starterCode
-                ? { starterCode: primaryEnriched.starterCode }
-                : {}),
-            ...(repairedExisting.targetSignature
-              ? { targetSignature: repairedExisting.targetSignature }
-              : {}),
-            ...(repairedExisting.expectedExamples
-              ? {
-                  expectedExamples: repairedExisting.expectedExamples,
-                  publicExamples: repairedExisting.expectedExamples,
-                }
-              : {}),
-            ...(repairedExisting.visibleChecks.length > 0
-              ? { visibleChecks: repairedExisting.visibleChecks }
-              : {}),
-            ...(repairedExisting.todoLocations.length > 0
-              ? { todoLocations: repairedExisting.todoLocations }
-              : {}),
-            ...(repairedExisting.runtimeRequirements
-              ? { runtimeRequirements: repairedExisting.runtimeRequirements }
-              : {}),
-          },
-          ...enriched.exercises.slice(1).map((exe, i) => normalizeExercise(exe, i + 1)),
-        ];
+      if (enriched.exercises.length > 0) {
+        return enriched.exercises.map((exe, i) => normalizeExercise(exe, i));
       }
-
-      return enriched.exercises.map((exe, i) => normalizeExercise(exe, i));
+      return params.lesson.exercises;
     })(),
     summary: enriched.summary,
     acceptanceCriteria: enriched.acceptanceCriteria,

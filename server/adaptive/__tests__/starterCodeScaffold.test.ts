@@ -1,12 +1,15 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { synthesizeGuidedStarterCode } from '../starterCodeScaffold';
+import { extractAndNormalizeChallengeTask } from '../challengeContract';
 import {
+  buildPracticeExerciseFromLessonExercise,
   isGenericPlaceholderExercise,
   isPracticeSessionStaleForLesson,
   isSetupConfirmationLesson,
   sanitizeExerciseForLearner,
 } from '../practiceSelector';
+import { evaluateObjectiveSubmission } from '../practiceEvaluator';
 import { enrichLessonContent, EnrichedLessonSchema } from '../../ai/services/lessonService';
 import type {
   LearningPath,
@@ -361,4 +364,106 @@ test('scaffolding classification, Pass A stub detection, targetSignature preserv
   assert.deepEqual(parsedDrifted.exercises[0].correctOptionIds, ['b']);
   assert.match(parsedDrifted.summary, /importable package/);
   assert.ok(parsedDrifted.acceptanceCriteria.length >= 1);
+});
+
+test('setup evaluator recovers setup_completed key, prompt mismatch is prevented, and duplicate expectedExamples deduplicate', () => {
+  const legacyStrippedSetup = {
+    id: 'ex-legacy-setup',
+    mode: 'guided',
+    difficulty: 'Beginner',
+    format: 'multiple_choice',
+    title: 'Setup Check: Install venv',
+    prompt: 'Complete setup steps below.',
+    instructions: ['Verify venv'],
+    estimatedMinutes: 5,
+    targetCompetencyId: 'c1',
+    targetCompetencyCode: 'C1',
+    targetCompetencyTitle: 'Setup',
+    selectionRationale: 'Setup',
+    options: [
+      { id: 'setup_completed', label: 'Yes — completed' },
+      { id: 'setup_stuck', label: 'Stuck' },
+      { id: 'setup_reading_ahead', label: 'Reading ahead' },
+    ],
+    correctOptionIds: [], // simulates previously stripped db.json answer key
+    acceptanceCriteria: ['Verified output'],
+    hintsRevealedCount: 0,
+    totalHintsAvailable: 0,
+    revealedHints: [],
+    workedSolutionRevealed: false,
+    rubricCriteria: [],
+    expectedCriteriaSummary: 'Verified output',
+    explanation: 'Setup check.',
+    patternFingerprint: 'setup',
+    generatedByModel: 'test',
+    generatedAt: '2026-12-11T00:00:00Z',
+  } as unknown as PracticeExerciseFull;
+
+  const evalRes = evaluateObjectiveSubmission({
+    exercise: legacyStrippedSetup,
+    selectedOptionIds: ['setup_completed'],
+  });
+  assert.equal(evalRes.outcome, 'correct');
+  assert.equal(evalRes.scorePercent, 100);
+  assert.equal(evalRes.passed, true);
+
+  const task = extractAndNormalizeChallengeTask({
+    prompt: 'Implement route.',
+    expectedExamples: [
+      { input: '(no input)', output: "{'greeting': 'Hi there!'}" },
+      { input: '(no input)', output: "{'greeting': 'Hi there!'}" },
+      { input: 'add(1, 2)', output: '3' },
+    ],
+  });
+  assert.equal(task.expectedExamples?.length, 2);
+
+  // Quiz question prompt paired with SETUP_CONFIRMATION_OPTIONS gets replaced with matching setup confirmation prompt
+  const setupLesson = {
+    id: 'les-mismatch',
+    moduleId: 'mod-1',
+    title: 'Install Python & venv',
+    format: 'coding_and_debugging',
+    objectives: [],
+    prerequisites: [],
+    estimatedMinutes: 10,
+    status: 'Available',
+    contentBlocks: [],
+    codeExamples: [],
+    exercises: [
+      {
+        id: 'exe-mismatch',
+        lessonId: 'les-mismatch',
+        title: 'Setup Check',
+        type: 'guided',
+        prompt: 'Which sequence of commands creates a venv?',
+        options: [
+          { id: 'setup_completed', label: 'Yes — completed' },
+          { id: 'setup_stuck', label: 'Stuck' },
+        ],
+        acceptanceCriteria: ['Verify python --version'],
+        hints: ['Run python -m venv venv'],
+        responseFormat: 'multiple_choice',
+      },
+    ],
+  } as unknown as Lesson;
+
+  const builtMismatch = buildPracticeExerciseFromLessonExercise({
+    lesson: setupLesson,
+    exercise: setupLesson.exercises[0],
+    context: {
+      baseContext: {
+        subject: 'FastAPI',
+        targetCompetency: { id: 'c1', code: 'C1', title: 'Setup' },
+      },
+    } as never,
+    decision: {
+      mode: 'guided',
+      difficulty: 'Beginner',
+      recommendedFormat: 'multiple_choice',
+      rationale: 'Setup check',
+    } as never,
+    nowIso: '2026-12-11T00:00:00Z',
+  });
+  assert.equal(/\?\s*$/.test(builtMismatch.prompt), false);
+  assert.deepEqual(builtMismatch.correctOptionIds, ['setup_completed']);
 });

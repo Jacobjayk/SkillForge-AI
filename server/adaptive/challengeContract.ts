@@ -771,9 +771,16 @@ export function extractAndNormalizeChallengeTask(input: {
       : extractedStarterCode;
 
   const rawExamples = input.publicExamples ?? input.expectedExamples;
-  const explicitExamples = rawExamples?.filter(
-    (ex) => ex.input?.trim().length > 0 && ex.output?.trim().length > 0
-  );
+  const seenExampleKeys = new Set<string>();
+  const explicitExamples = rawExamples?.filter((ex) => {
+    const inp = ex.input?.trim() ?? '';
+    const out = ex.output?.trim() ?? '';
+    if (!inp || !out) return false;
+    const key = `${inp.toLowerCase()}||${out.toLowerCase()}`;
+    if (seenExampleKeys.has(key)) return false;
+    seenExampleKeys.add(key);
+    return true;
+  });
 
   const visibleChecks: ChallengeVisibleCheck[] =
     input.visibleChecks && input.visibleChecks.length > 0

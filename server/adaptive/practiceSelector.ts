@@ -1428,25 +1428,36 @@ export function buildPracticeExerciseFromLessonExercise(params: {
       ? splitCriteriaForRubric.join('; ')
       : `Accurate completion of ${exercise.title}`;
 
+  const hasSetupConfirmationOptions = Boolean(
+    exercise.options?.some((o) => o.id === SETUP_CONFIRMATION_OPTION_IDS.completed)
+  );
+  const isAnySetupCheck = isSetupConfirm || hasSetupConfirmationOptions;
+
   const effectiveOptions = isSetupConfirm
     ? SETUP_CONFIRMATION_OPTIONS.map((o) => ({ ...o }))
     : exercise.options?.map((o) => ({ ...o }));
-  const effectiveCorrectOptionIds = isSetupConfirm
-    ? [SETUP_CONFIRMATION_OPTION_IDS.completed]
+  const effectiveCorrectOptionIds = isAnySetupCheck
+    ? exercise.correctOptionIds && exercise.correctOptionIds.length > 0
+      ? [...exercise.correctOptionIds]
+      : [SETUP_CONFIRMATION_OPTION_IDS.completed]
     : exercise.correctOptionIds
       ? [...exercise.correctOptionIds]
       : undefined;
+
+  const isQuizQuestionPrompt =
+    /\?\s*$/.test(normalizedContract.prompt.trim()) ||
+    /^(?:which|what|how|why)\b/i.test(normalizedContract.prompt.trim());
 
   return {
     id: params.exerciseIdOverride ?? `lesson-chal-${lesson.id}-${exercise.id}`,
     mode: decision.mode,
     difficulty: decision.difficulty,
     format: inferredFormat,
-    title: isSetupConfirm ? `Setup Check: ${lesson.title}` : exercise.title,
-    prompt: isSetupConfirm
-      ? normalizedContract.prompt.length > 0
+    title: isAnySetupCheck ? `Setup Check: ${lesson.title}` : exercise.title,
+    prompt: isAnySetupCheck
+      ? normalizedContract.prompt.length > 0 && !isQuizQuestionPrompt
         ? `${normalizedContract.prompt} Complete the steps in the Lesson Guide on your machine, verify the expected output, and confirm below.`
-        : `Complete the setup steps in the Lesson Guide for "${lesson.title}", verify the expected output, and confirm your status below.`
+        : `Complete the setup steps in the Lesson Guide for "${lesson.title}", verify the expected output on your machine, and confirm your status below.`
       : normalizedContract.prompt,
     scenarioContext: `Lesson challenge for "${lesson.title}".`,
     instructions: [

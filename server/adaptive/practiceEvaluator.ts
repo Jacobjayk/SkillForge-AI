@@ -24,8 +24,14 @@ export function evaluateObjectiveSubmission(params: {
 }): PracticeEvaluationResult {
   const nowIso = params.nowIso ?? new Date().toISOString();
   const expectedSet = new Set(
-    (params.exercise.correctOptionIds ?? []).map((id) => id.trim())
+    (params.exercise.correctOptionIds ?? []).map((id) => id.trim()).filter(Boolean)
   );
+  if (
+    expectedSet.size === 0 &&
+    params.exercise.options?.some((o) => o.id === 'setup_completed')
+  ) {
+    expectedSet.add('setup_completed');
+  }
   const selectedSet = new Set(
     params.selectedOptionIds.map((id) => id.trim()).filter(Boolean)
   );

@@ -94,11 +94,42 @@ export function RichText({ text }: RichTextProps) {
                 firstLineTrimmed.endsWith(':') &&
                 restLines.every((l) => l.trim().startsWith('- ') || l.trim().startsWith('* '))
               ) {
-                return (
-                  <div key={bIdx} className="space-y-2">
-                    <div className="text-xs font-semibold uppercase tracking-wider text-slate-300">
-                      {renderInline(firstLineTrimmed.slice(0, -1))}
+                const isShortHeading =
+                  firstLineTrimmed.length <= 72 && !/[.!?]\s+/.test(firstLineTrimmed);
+                if (isShortHeading) {
+                  return (
+                    <div key={bIdx} className="space-y-2">
+                      <div className="text-xs font-semibold uppercase tracking-wider text-slate-300">
+                        {renderInline(firstLineTrimmed.slice(0, -1))}
+                      </div>
+                      <ul className="list-disc pl-5 space-y-1.5 text-sm text-slate-300">
+                        {restLines.map((line, lIdx) => (
+                          <li key={lIdx}>{renderInline(line.trim().slice(2))}</li>
+                        ))}
+                      </ul>
                     </div>
+                  );
+                }
+
+                const trailingHeadingMatch = firstLineTrimmed.match(
+                  /^([\s\S]+?[.!?])\s+([A-Za-z0-9 &/-]{3,60}:)$/
+                );
+                return (
+                  <div key={bIdx} className="space-y-2.5">
+                    {trailingHeadingMatch ? (
+                      <>
+                        <p className="whitespace-pre-line">
+                          {renderInline(trailingHeadingMatch[1].trim())}
+                        </p>
+                        <div className="text-xs font-semibold uppercase tracking-wider text-slate-300 pt-1">
+                          {renderInline(trailingHeadingMatch[2].slice(0, -1))}
+                        </div>
+                      </>
+                    ) : (
+                      <p className="whitespace-pre-line">
+                        {renderInline(firstLineTrimmed)}
+                      </p>
+                    )}
                     <ul className="list-disc pl-5 space-y-1.5 text-sm text-slate-300">
                       {restLines.map((line, lIdx) => (
                         <li key={lIdx}>{renderInline(line.trim().slice(2))}</li>

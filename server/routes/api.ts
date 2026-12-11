@@ -2412,6 +2412,67 @@ apiRouter.put(
       return;
     }
 
+    const mergeMilestonesPreservingPrivateFields = (
+      existingMilestones: LearningPath['milestones'],
+      patchedMilestones: LearningPath['milestones']
+    ): LearningPath['milestones'] => {
+      const existingByExId = new Map<string, LearningPath['milestones'][number]['modules'][number]['lessons'][number]['exercises'][number]>();
+      const existingByPosKey = new Map<string, LearningPath['milestones'][number]['modules'][number]['lessons'][number]['exercises'][number]>();
+      for (const ms of existingMilestones) {
+        for (const mod of ms.modules) {
+          for (const les of mod.lessons) {
+            les.exercises.forEach((ex, idx) => {
+              existingByExId.set(ex.id, ex);
+              existingByPosKey.set(`${les.id}:${idx}`, ex);
+            });
+          }
+        }
+      }
+
+      return patchedMilestones.map((ms) => ({
+        ...ms,
+        modules: (ms.modules ?? []).map((mod) => ({
+          ...mod,
+          lessons: (mod.lessons ?? []).map((les) => ({
+            ...les,
+            exercises: (les.exercises ?? []).map((ex, idx) => {
+              const prev =
+                existingByExId.get(ex.id) ?? existingByPosKey.get(`${les.id}:${idx}`);
+              if (!prev) return ex;
+              return {
+                ...ex,
+                ...(ex.correctOptionIds === undefined && prev.correctOptionIds !== undefined
+                  ? { correctOptionIds: prev.correctOptionIds }
+                  : {}),
+                ...(ex.referenceSolution === undefined && prev.referenceSolution !== undefined
+                  ? { referenceSolution: prev.referenceSolution }
+                  : {}),
+                ...(ex.sandboxTestCode === undefined && prev.sandboxTestCode !== undefined
+                  ? { sandboxTestCode: prev.sandboxTestCode }
+                  : {}),
+                ...(ex.privateTestCases === undefined && prev.privateTestCases !== undefined
+                  ? { privateTestCases: prev.privateTestCases }
+                  : {}),
+                ...(ex.expectedNumericValue === undefined &&
+                prev.expectedNumericValue !== undefined
+                  ? { expectedNumericValue: prev.expectedNumericValue }
+                  : {}),
+                ...(ex.numericTolerance === undefined && prev.numericTolerance !== undefined
+                  ? { numericTolerance: prev.numericTolerance }
+                  : {}),
+                ...(ex.verificationMode === undefined && prev.verificationMode !== undefined
+                  ? { verificationMode: prev.verificationMode }
+                  : {}),
+                ...(ex.evaluationStrategy === undefined && prev.evaluationStrategy !== undefined
+                  ? { evaluationStrategy: prev.evaluationStrategy }
+                  : {}),
+              };
+            }),
+          })),
+        })),
+      }));
+    };
+
     const updated = await repo.updateLearningPath(pathId, (existing) => {
       const next: LearningPath = {
         ...existing,
@@ -2420,7 +2481,14 @@ apiRouter.put(
         ...(typeof patch.suggestedDurationWeeks === 'number'
           ? { suggestedDurationWeeks: patch.suggestedDurationWeeks }
           : {}),
-        ...(patch.milestones ? { milestones: patch.milestones as LearningPath['milestones'] } : {}),
+        ...(patch.milestones
+          ? {
+              milestones: mergeMilestonesPreservingPrivateFields(
+                existing.milestones,
+                patch.milestones as LearningPath['milestones']
+              ),
+            }
+          : {}),
         ...(patch.draftVersions
           ? { draftVersions: patch.draftVersions as DraftCurriculumVersion[] }
           : {}),

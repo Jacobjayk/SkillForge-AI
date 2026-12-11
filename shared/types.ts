@@ -666,6 +666,9 @@ export interface LabExercise {
 export interface LabTestCaseResult {
   name: string;
   passed: boolean;
+  input?: string;
+  expected?: string;
+  actual?: string;
   message?: string;
   durationMs: number;
 }

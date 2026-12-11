@@ -887,7 +887,20 @@ export function ClassroomView({
         clientRequestId: makePracticeClientRequestId('psubmit'),
       });
       upsertPracticeSessionState(result.session);
-      if (result.evidenceRecorded || result.updatedKnowledgeNode) {
+      const passedNow =
+        result.session.attempts[result.session.attempts.length - 1]?.evaluation
+          .outcome === 'correct';
+      if (passedNow && !isCompleted) {
+        await apiClient
+          .toggleLessonProgress({
+            learningPathId: activePath.id,
+            lessonId: activeLesson.id,
+            completed: true,
+            timeSpentMinutes: activeLesson.estimatedMinutes,
+          })
+          .catch(() => undefined);
+      }
+      if (passedNow || result.evidenceRecorded || result.updatedKnowledgeNode) {
         await onWorkspaceRefresh().catch(() => undefined);
       }
       return true;

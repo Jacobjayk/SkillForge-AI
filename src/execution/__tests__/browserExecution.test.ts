@@ -5,6 +5,7 @@ import type { PracticeExercisePublic } from '../../../shared/types';
 import {
   collectServerHttpFixtures,
   executeChallengeInBestRuntime,
+  inferPublicFastApiHttpFixtures,
   partitionPublicFixtures,
 } from '../challengeExecutionClient';
 import {
@@ -565,4 +566,35 @@ test('collectServerHttpFixtures extracts public HTTP route checks and forwards t
   } finally {
     globalThis.fetch = prevFetch;
   }
+});
+
+test('inferPublicFastApiHttpFixtures derives concrete GET fixtures from prose-only FastAPI challenges', () => {
+  const proseExercise = {
+    id: 'ex-fastapi-prose',
+    competencyId: 'comp-1',
+    title: 'Greeting endpoint',
+    format: 'code_writing',
+    difficulty: 'Beginner',
+    prompt:
+      'Write a FastAPI application that defines a single GET endpoint at /greet/{name}. The endpoint must return a JSON response with the shape {"message": "Hello, <name>!"} where <name> is the path parameter.',
+    instructions: [
+      'Install FastAPI and Uvicorn (e.g., pip install fastapi uvicorn).',
+      'Complete the starter code below.',
+    ],
+    codeLanguage: 'python',
+    revealedHints: [],
+    totalHintsAvailable: 0,
+    hintsRevealedCount: 0,
+    workedSolutionRevealed: false,
+  } as unknown as PracticeExercisePublic;
+
+  const inferred = inferPublicFastApiHttpFixtures(
+    proseExercise,
+    'from fastapi import FastAPI\napp = FastAPI()\n@app.get("/greet/{name}")\ndef greet(name: str):\n    return {"message": f"Hello, {name}!"}'
+  );
+  assert.equal(inferred.length, 2);
+  assert.equal(inferred[0]?.input, 'GET /greet/Alice');
+  assert.equal(inferred[0]?.expectedOutput, '{"message": "Hello, Alice!"}');
+  assert.equal(inferred[1]?.input, 'GET /greet/Bob');
+  assert.equal(inferred[1]?.expectedOutput, '{"message": "Hello, Bob!"}');
 });

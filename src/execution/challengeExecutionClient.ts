@@ -5,7 +5,10 @@ import {
   type ExecutionProgressEvent,
   type ExecutionTestFixture,
 } from '../../shared/executionContract';
-import { routeChallengeExecution } from '../../shared/runtimeRouting';
+import {
+  isFastApiChallenge,
+  routeChallengeExecution,
+} from '../../shared/runtimeRouting';
 import type { LabLanguage, PracticeExercisePublic } from '../../shared/types';
 import { apiClient } from '../services/apiClient';
 import {
@@ -69,6 +72,111 @@ export function collectServerHttpFixtures(
   });
 
   return httpFixtures;
+}
+
+function findValidJsonTemplateInText(text: string): string | undefined {
+  const candidates = text.match(/\{[^{}]+\}/g) ?? [];
+  for (const raw of candidates) {
+    const probed = raw.replace(/<([A-Za-z_][A-Za-z0-9_]*)>|\{([A-Za-z_][A-Za-z0-9_]*)\}/g, 'sample');
+    try {
+      const parsed = JSON.parse(probed);
+      if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+        return raw.trim();
+      }
+    } catch {
+      // ignore non-JSON braces in prose
+    }
+  }
+  return undefined;
+}
+
+/**
+ * Fallback for legacy or prose-only FastAPI challenges that lack explicit
+ * `IN -> OUT` HTTP fixtures: derives concrete public `GET` checks strictly
+ * from learner-visible route signatures, starter code, and prompt prose.
+ */
+export function inferPublicFastApiHttpFixtures(
+  exercise: PracticeExercisePublic,
+  sourceCode: string
+): ExecutionTestFixture[] {
+  if (
+    !isFastApiChallenge(
+      sourceCode,
+      exercise.runtimeRequirements?.packages,
+      exercise.targetSignature
+    )
+  ) {
+    return [];
+  }
+
+  const codeAndSig = `${sourceCode ?? ''}\n${exercise.targetSignature ?? ''}`;
+  const getRouteMatch = codeAndSig.match(
+    /@(?:app|router)\.get\s*\(\s*["'](\/[^"']*)["']/i
+  );
+  const proseRouteMatch =
+    getRouteMatch ??
+    (exercise.prompt ?? '').match(/\bGET\s+(?:endpoint\s+at\s+)?[`"']?(\/[A-Za-z0-9_{}/-]+)[`"']?/i) ??
+    (exercise.prompt ?? '').match(/[`"'](\/[A-Za-z0-9_-]*\{[A-Za-z0-9_]+\}[A-Za-z0-9_{}/-]*)[`"']/i);
+
+  const routePath = proseRouteMatch?.[1]?.trim();
+  if (!routePath) return [];
+
+  const promptAndCriteria = `${exercise.prompt ?? ''}\n${(exercise.instructions ?? []).join('\n')}`;
+  const jsonTemplate = findValidJsonTemplateInText(promptAndCriteria);
+  const pathParams = Array.from(routePath.matchAll(/\{([A-Za-z_][A-Za-z0-9_]*)\}/g)).map(
+    (m) => m[1]
+  );
+
+  if (pathParams.length === 1) {
+    const paramName = pathParams[0];
+    const samples = /(?:^id$|_id$|num|count|age|index)/i.test(paramName)
+      ? ['1', '2']
+      : ['Alice', 'Bob'];
+    return samples.map((sample, idx) => {
+      const concretePath = routePath.replace(`{${paramName}}`, sample);
+      let expectedOutput: string | undefined;
+      if (jsonTemplate) {
+        const substituted = jsonTemplate.replace(
+          new RegExp(`<${paramName}>|\\{${paramName}\\}`, 'gi'),
+          sample
+        );
+        try {
+          JSON.parse(substituted);
+          expectedOutput = substituted;
+        } catch {
+          expectedOutput = undefined;
+        }
+      }
+      return {
+        id: `inferred-http-${idx + 1}`,
+        name: `GET ${concretePath}`,
+        input: `GET ${concretePath}`,
+        ...(expectedOutput ? { expectedOutput } : {}),
+      };
+    });
+  }
+
+  if (pathParams.length === 0) {
+    let expectedOutput: string | undefined;
+    if (jsonTemplate) {
+      try {
+        JSON.parse(jsonTemplate);
+        expectedOutput = jsonTemplate;
+      } catch {
+        expectedOutput = undefined;
+      }
+    }
+    return [
+      {
+        id: 'inferred-http-1',
+        name: `GET ${routePath}`,
+        input: `GET ${routePath}`,
+        ...(expectedOutput ? { expectedOutput } : {}),
+      },
+    ];
+  }
+
+  return [];
 }
 
 export interface PartitionedPublicFixtures {
@@ -223,6 +331,14 @@ export async function executeChallengeInBestRuntime(params: {
         (f) => f.input === httpFx.input && f.expectedOutput === httpFx.expectedOutput
       );
       if (!dup) combinedFixtures.push(httpFx);
+    }
+    if (combinedFixtures.length === 0 && params.language === 'python') {
+      for (const inferredFx of inferPublicFastApiHttpFixtures(
+        params.exercise,
+        params.sourceCode
+      )) {
+        combinedFixtures.push(inferredFx);
+      }
     }
     const srvRes: CodeExecutionResult = await apiClient.quickRunCode({
       language: params.language,

@@ -65,6 +65,39 @@ function unescapeInlineNewlines(raw: string): string {
  * - turns accidental uncommented `- ...` / `* ...` / `• ...` prose bullets into valid comments
  * - replaces deprecated `datetime.utcnow()` calls with `datetime.now(timezone.utc)`
  */
+/**
+ * Renumbers `TODO (Step X/Y)` comments so the denominator `Y` always matches the
+ * actual number of TODO step lines present in the starter code (e.g. `1/2`, `2/2`
+ * instead of `1/3`, `2/3` when only 2 code TODOs exist).
+ */
+export function normalizeTodoStepNumbering(
+  code: string,
+  language: LabLanguage
+): string {
+  const commentPrefix = language === 'python' ? '#' : '//';
+  const escapedPrefix = commentPrefix.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+  const todoStepRe = new RegExp(
+    `^(\\s*${escapedPrefix}\\s*)TODO\\s*\\(\\s*Step\\s+\\d+\\s*/\\s*\\d+\\s*\\)(.*)$`,
+    'i'
+  );
+  const lines = (code ?? '').replace(/\r\n/g, '\n').split('\n');
+  const matchIndices: number[] = [];
+  for (let i = 0; i < lines.length; i++) {
+    if (todoStepRe.test(lines[i])) {
+      matchIndices.push(i);
+    }
+  }
+  if (matchIndices.length === 0) return code;
+  const total = matchIndices.length;
+  matchIndices.forEach((lineIdx, stepIdx) => {
+    const m = lines[lineIdx].match(todoStepRe);
+    if (m) {
+      lines[lineIdx] = `${m[1]}TODO (Step ${stepIdx + 1}/${total})${m[2]}`;
+    }
+  });
+  return lines.join('\n');
+}
+
 export function repairStarterCode(
   code: string,
   language: LabLanguage
@@ -104,23 +137,29 @@ export function repairStarterCode(
     }
   }
 
-  return repaired;
+  return normalizeTodoStepNumbering(repaired, language);
 }
 
-let cachedPythonCmd: string | null | undefined;
+let cachedPythonCmd: { cmd: string; prefixArgs: string[] } | null | undefined;
 
-function detectPythonCommand(): string | null {
+function detectPythonCommand(): { cmd: string; prefixArgs: string[] } | null {
   if (cachedPythonCmd !== undefined) return cachedPythonCmd;
-  for (const cmd of ['python3', 'python']) {
+  const candidates: Array<{ cmd: string; prefixArgs: string[] }> = [
+    { cmd: 'python3', prefixArgs: [] },
+    { cmd: 'python', prefixArgs: [] },
+    { cmd: 'py', prefixArgs: ['-3'] },
+  ];
+  for (const candidate of candidates) {
     try {
-      const res = spawnSync(cmd, ['--version'], {
+      const res = spawnSync(candidate.cmd, [...candidate.prefixArgs, '--version'], {
         encoding: 'utf8',
         timeout: 2000,
         windowsHide: true,
       });
-      if (res.status === 0 && !res.error) {
-        cachedPythonCmd = cmd;
-        return cmd;
+      const out = `${res.stdout ?? ''} ${res.stderr ?? ''}`;
+      if (res.status === 0 && !res.error && /\bPython\s+3\.\d+/i.test(out)) {
+        cachedPythonCmd = candidate;
+        return candidate;
       }
     } catch {
       // ignore missing interpreter
@@ -131,12 +170,13 @@ function detectPythonCommand(): string | null {
 }
 
 export const defaultPythonAstCheck: PythonAstCheckFn = (code: string) => {
-  const cmd = detectPythonCommand();
-  if (!cmd) return { available: false };
+  const py = detectPythonCommand();
+  if (!py) return { available: false };
   try {
     const res = spawnSync(
-      cmd,
+      py.cmd,
       [
+        ...py.prefixArgs,
         '-c',
         'import ast, sys; ast.parse(sys.stdin.read())',
       ],

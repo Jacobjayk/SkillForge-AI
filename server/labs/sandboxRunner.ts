@@ -635,19 +635,29 @@ results = []
 for name, fn in TESTS:
     t0 = time.monotonic()
     try:
-        fn()
-        results.append({
+        meta = fn()
+        entry = {
             "name": name,
             "passed": True,
             "durationMs": int((time.monotonic() - t0) * 1000),
-        })
+        }
+        if isinstance(meta, dict):
+            for k in ("input", "expected", "actual"):
+                if meta.get(k) is not None:
+                    entry[k] = str(meta[k])
+        results.append(entry)
     except Exception as exc:
-        results.append({
+        entry = {
             "name": name,
             "passed": False,
             "message": f"{type(exc).__name__}: {exc}",
             "durationMs": int((time.monotonic() - t0) * 1000),
-        })
+        }
+        for k in ("input", "expected", "actual"):
+            val = getattr(exc, k, None)
+            if val is not None:
+                entry[k] = str(val)
+        results.append(entry)
 
 print("${RESULT_MARKER}" + json.dumps(results))
 if any(not r["passed"] for r in results):
@@ -919,19 +929,29 @@ results = []
 for name, fn in TESTS:
     t0 = time.monotonic()
     try:
-        fn()
-        results.append({
+        meta = fn()
+        entry = {
             "name": name,
             "passed": True,
             "durationMs": int((time.monotonic() - t0) * 1000),
-        })
+        }
+        if isinstance(meta, dict):
+            for k in ("input", "expected", "actual"):
+                if meta.get(k) is not None:
+                    entry[k] = str(meta[k])
+        results.append(entry)
     except Exception as exc:
-        results.append({
+        entry = {
             "name": name,
             "passed": False,
             "message": f"{type(exc).__name__}: {exc}",
             "durationMs": int((time.monotonic() - t0) * 1000),
-        })
+        }
+        for k in ("input", "expected", "actual"):
+            val = getattr(exc, k, None)
+            if val is not None:
+                entry[k] = str(val)
+        results.append(entry)
 
 print("${RESULT_MARKER}" + json.dumps(results))
 if len(results) == 0 or any(not r["passed"] for r in results):

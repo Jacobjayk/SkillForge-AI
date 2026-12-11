@@ -652,6 +652,12 @@ if __name__ == "__main__":
       passedTests: number;
       totalTests: number;
       stdout: string;
+      testResults: Array<{
+        passed: boolean;
+        input?: string;
+        expected?: string;
+        actual?: string;
+      }>;
     }>(baseUrl, '/labs/quick-run', {
       method: 'POST',
       body: JSON.stringify({
@@ -674,6 +680,12 @@ if __name__ == "__main__":
     assert.equal(passRes.body.executed, true);
     assert.equal(passRes.body.passedTests, 1);
     assert.equal(passRes.body.totalTests, 1);
+    assert.equal(passRes.body.testResults[0]?.passed, true);
+    assert.equal(passRes.body.testResults[0]?.input, 'GET /greet/Alice');
+    assert.equal(passRes.body.testResults[0]?.expected, '{"message": "Hello, Alice!"}');
+    assert.deepEqual(JSON.parse(passRes.body.testResults[0]?.actual ?? '{}'), {
+      message: 'Hello, Alice!',
+    });
 
     // 3. Buggy non-f-string implementation fails the HTTP fixture cleanly
     const buggyCode = validFastApiCode.replace('f"Hello, {name}!"', '"Hello, {name}!"');
@@ -681,6 +693,12 @@ if __name__ == "__main__":
       status: string;
       passed: boolean;
       failedTests: number;
+      testResults: Array<{
+        passed: boolean;
+        input?: string;
+        expected?: string;
+        actual?: string;
+      }>;
     }>(baseUrl, '/labs/quick-run', {
       method: 'POST',
       body: JSON.stringify({
@@ -701,6 +719,12 @@ if __name__ == "__main__":
     assert.equal(failRes.body.status, 'failed');
     assert.equal(failRes.body.passed, false);
     assert.equal(failRes.body.failedTests, 1);
+    assert.equal(failRes.body.testResults[0]?.passed, false);
+    assert.equal(failRes.body.testResults[0]?.input, 'GET /greet/Alice');
+    assert.equal(failRes.body.testResults[0]?.expected, '{"message": "Hello, Alice!"}');
+    assert.deepEqual(JSON.parse(failRes.body.testResults[0]?.actual ?? '{}'), {
+      message: 'Hello, {name}!',
+    });
 
     // 4. Syntax error maps to compilation_error with compilationError populated
     const syntaxRes = await reqJson<{

@@ -1,7 +1,10 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { synthesizeGuidedStarterCode } from '../starterCodeScaffold';
-import { extractAndNormalizeChallengeTask } from '../challengeContract';
+import {
+  extractAndNormalizeChallengeTask,
+  normalizeTodoStepNumbering,
+} from '../challengeContract';
 import {
   buildPracticeExerciseFromLessonExercise,
   isGenericPlaceholderExercise,
@@ -466,4 +469,22 @@ test('setup evaluator recovers setup_completed key, prompt mismatch is prevented
   });
   assert.equal(/\?\s*$/.test(builtMismatch.prompt), false);
   assert.deepEqual(builtMismatch.correctOptionIds, ['setup_completed']);
+});
+
+test('normalizeTodoStepNumbering renumbers mismatched TODO denominators to match actual TODO count', () => {
+  const sample = [
+    'class GreetingResponse(BaseModel):',
+    '    # TODO (Step 1/3): Define a message field',
+    '    pass',
+    '',
+    '@app.get("/greet/{name}")',
+    'def greet(name: str):',
+    '    # TODO (Step 2/3): Return greeting JSON',
+    '    pass',
+  ].join('\n');
+
+  const fixed = normalizeTodoStepNumbering(sample, 'python');
+  assert.ok(fixed.includes('# TODO (Step 1/2): Define a message field'));
+  assert.ok(fixed.includes('# TODO (Step 2/2): Return greeting JSON'));
+  assert.equal(fixed.includes('/3)'), false);
 });

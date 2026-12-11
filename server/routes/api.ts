@@ -4820,20 +4820,36 @@ def _sf_parse_struct(raw_text):
     except Exception:
         return txt
 
-def _sf_assert_expected(actual_val, expected_raw):
+class _SfCheckFailure(AssertionError):
+    def __init__(self, message, input_val=None, expected=None, actual=None):
+        super().__init__(message)
+        self.input = input_val
+        self.expected = expected
+        self.actual = actual
+
+def _sf_format_actual(actual_val):
+    norm_actual = _sf_normalize(actual_val)
+    try:
+        return json.dumps(norm_actual) if not isinstance(norm_actual, str) else norm_actual
+    except Exception:
+        return repr(norm_actual)
+
+def _sf_assert_expected(actual_val, expected_raw, input_expr=None):
     norm_actual = _sf_normalize(actual_val)
     parsed_exp = _sf_parse_struct(expected_raw)
+    actual_json = _sf_format_actual(actual_val)
     if isinstance(norm_actual, (dict, list, bool, int, float)) and norm_actual == parsed_exp:
-        return
-    try:
-        actual_json = json.dumps(norm_actual) if not isinstance(norm_actual, str) else norm_actual
-    except Exception:
-        actual_json = repr(norm_actual)
+        return actual_json
     exp_clean = str(expected_raw).strip().strip("'\\"")
     act_clean = str(actual_json).strip().strip("'\\"")
     if act_clean == exp_clean or repr(norm_actual).strip() == str(expected_raw).strip():
-        return
-    raise AssertionError(f"Expected {expected_raw}, got {actual_json}")
+        return actual_json
+    raise _SfCheckFailure(
+        f"Expected {expected_raw}, got {actual_json}",
+        input_val=input_expr,
+        expected=str(expected_raw),
+        actual=str(actual_json),
+    )
 
 def _sf_run_fixture(fx):
     expr = str(fx.get("input", "")).strip()
@@ -4842,7 +4858,12 @@ def _sf_run_fixture(fx):
     if http_match:
         app = _sf_find_fastapi_app(solution)
         if app is None:
-            raise AssertionError("No FastAPI \`app\` instance found in solution.py.")
+            raise _SfCheckFailure(
+                "No FastAPI \`app\` instance found in solution.py.",
+                input_val=expr,
+                expected=str(expected) if expected is not None else "HTTP 2xx",
+                actual="Missing app",
+            )
         from fastapi.testclient import TestClient
         method = http_match.group(1).upper()
         url_path = http_match.group(2)
@@ -4858,14 +4879,24 @@ def _sf_run_fixture(fx):
         resp = client.request(method, url_path, **req_kwargs)
         print(f"[HTTP] {method} {url_path} -> {resp.status_code} {resp.text}")
         if not (200 <= resp.status_code < 300):
-            raise AssertionError(f"Expected HTTP 2xx for {method} {url_path}, got {resp.status_code}: {resp.text}")
+            raise _SfCheckFailure(
+                f"Expected HTTP 2xx for {method} {url_path}, got {resp.status_code}: {resp.text}",
+                input_val=expr,
+                expected=str(expected) if expected is not None else "HTTP 2xx",
+                actual=f"HTTP {resp.status_code}: {resp.text}",
+            )
+        try:
+            actual_body = resp.json()
+        except Exception:
+            actual_body = resp.text
+        actual_str = _sf_format_actual(actual_body)
         if expected is not None:
-            try:
-                actual_body = resp.json()
-            except Exception:
-                actual_body = resp.text
-            _sf_assert_expected(actual_body, expected)
-        return
+            actual_str = _sf_assert_expected(actual_body, expected, expr)
+        return {
+            "input": expr,
+            "expected": str(expected) if expected is not None else "HTTP 2xx",
+            "actual": actual_str,
+        }
 
     node = ast.parse(expr, mode="eval")
     if not isinstance(node.body, ast.Call) or not isinstance(node.body.func, ast.Name):
@@ -4873,16 +4904,27 @@ def _sf_run_fixture(fx):
     fn_name = node.body.func.id
     fn = getattr(solution, fn_name, None)
     if fn is None or not callable(fn):
-        raise AssertionError(f"Function '{fn_name}' is not defined or not callable in solution.py.")
+        raise _SfCheckFailure(
+            f"Function '{fn_name}' is not defined or not callable in solution.py.",
+            input_val=expr,
+            expected=str(expected) if expected is not None else None,
+            actual="Undefined",
+        )
     call_args = [ast.literal_eval(a) for a in node.body.args]
     call_kwargs = {kw.arg: ast.literal_eval(kw.value) for kw in node.body.keywords if kw.arg is not None}
     out = fn(*call_args, **call_kwargs)
     if inspect.isawaitable(out):
         out = asyncio.run(out)
     norm_out = _sf_normalize(out)
-    print(f"[CALL] {expr} -> {json.dumps(norm_out) if not isinstance(norm_out, str) else norm_out}")
+    actual_str = _sf_format_actual(norm_out)
+    print(f"[CALL] {expr} -> {actual_str}")
     if expected is not None:
-        _sf_assert_expected(norm_out, expected)
+        actual_str = _sf_assert_expected(norm_out, expected, expr)
+    return {
+        "input": expr,
+        **({"expected": str(expected)} if expected is not None else {}),
+        "actual": actual_str,
+    }
 
 def _sf_smoke():
     assert solution is not None

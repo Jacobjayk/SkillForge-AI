@@ -21,6 +21,7 @@ import type {
 import { defaultSubjectAdapterRegistry } from './subjectAdapters';
 import {
   extractAndNormalizeChallengeTask,
+  normalizeTodoStepNumbering,
   validateAndPrepareStarterCode,
 } from './challengeContract';
 import {
@@ -1144,7 +1145,7 @@ export function sanitizeExerciseForLearner(
     : null;
   const hydratedStarterCode =
     starterPrep && starterPrep.ok && starterPrep.code.trim().length > 0
-      ? starterPrep.code
+      ? normalizeTodoStepNumbering(starterPrep.code, exercise.codeLanguage ?? 'python')
       : undefined;
 
   return {

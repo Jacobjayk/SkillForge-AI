@@ -41,6 +41,7 @@ export interface ExecutionTestCaseResult {
   name: string;
   passed: boolean;
   status: 'passed' | 'failed' | 'error';
+  input?: string;
   expected?: string;
   actual?: string;
   message?: string;
@@ -178,6 +179,9 @@ export function toCodeExecutionResultFromLabResult(params: {
     name: t.name,
     passed: t.passed,
     status: t.passed ? 'passed' : mappedStatus === 'runtime_error' ? 'error' : 'failed',
+    ...(t.input !== undefined ? { input: t.input } : {}),
+    ...(t.expected !== undefined ? { expected: t.expected } : {}),
+    ...(t.actual !== undefined ? { actual: t.actual } : {}),
     ...(t.message ? { message: t.message } : {}),
     durationMs: t.durationMs,
   }));

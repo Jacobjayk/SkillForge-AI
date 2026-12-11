@@ -10,6 +10,7 @@ import {
   History,
   Lightbulb,
   Loader2,
+  Lock,
   Play,
   RefreshCw,
   Send,
@@ -471,27 +472,43 @@ export function LessonChallengeSection({
     return hasPartial ? 'in_progress' : 'attempted';
   })();
 
-  const showLessonNavigation =
-    (challengeStatus === 'passed' || Boolean(lessonCompleted)) &&
-    Boolean(onNavigatePreviousLesson || onNavigateNextLesson || onOpenModuleQuiz);
+  const hasNavigationCallbacks = Boolean(
+    onNavigatePreviousLesson || onNavigateNextLesson || onOpenModuleQuiz
+  );
+  const isNextLessonUnlocked =
+    challengeStatus === 'passed' || Boolean(lessonCompleted);
 
   const renderLessonNavigationBar = (compact = false) => {
-    if (!showLessonNavigation) return null;
+    if (!hasNavigationCallbacks) return null;
     return (
       <div
         data-testid="challenge-lesson-navigation"
         className={
           compact
-            ? 'px-3.5 py-2.5 border-t border-emerald-500/25 bg-emerald-500/8 flex flex-wrap items-center justify-between gap-2.5 shrink-0'
-            : 'p-3.5 rounded-xl border border-emerald-500/25 bg-emerald-500/8 flex flex-wrap items-center justify-between gap-3'
+            ? isNextLessonUnlocked
+              ? 'px-3.5 py-2.5 border-t border-emerald-500/25 bg-emerald-500/8 flex flex-wrap items-center justify-between gap-2.5 shrink-0'
+              : 'px-3.5 py-2 border-t border-white/10 bg-[#0B0F19] flex flex-wrap items-center justify-between gap-2.5 shrink-0'
+            : isNextLessonUnlocked
+              ? 'p-3.5 rounded-xl border border-emerald-500/25 bg-emerald-500/8 flex flex-wrap items-center justify-between gap-3'
+              : 'p-3.5 rounded-xl border border-white/10 bg-[#0B0F19] flex flex-wrap items-center justify-between gap-3'
         }
       >
-        <div className="flex items-center gap-2 text-xs text-emerald-200 font-medium min-w-0">
-          <CheckCircle2 className="w-4 h-4 text-emerald-400 shrink-0" />
+        <div
+          className={`flex items-center gap-2 text-xs font-medium min-w-0 ${
+            isNextLessonUnlocked ? 'text-emerald-200' : 'text-slate-400'
+          }`}
+        >
+          {isNextLessonUnlocked ? (
+            <CheckCircle2 className="w-4 h-4 text-emerald-400 shrink-0" />
+          ) : (
+            <Lock className="w-3.5 h-3.5 text-slate-500 shrink-0" />
+          )}
           <span className="truncate">
             {lessonCompleted
               ? 'Lesson completed — continue navigating:'
-              : 'Challenge passed — move to another lesson:'}
+              : challengeStatus === 'passed'
+                ? 'Challenge passed — Next Lesson unlocked!'
+                : 'Pass this challenge to activate Next Lesson'}
           </span>
         </div>
         <div className="flex flex-wrap items-center gap-2 shrink-0">
@@ -510,10 +527,22 @@ export function LessonChallengeSection({
             <button
               type="button"
               data-testid="challenge-next-lesson-btn"
-              onClick={() => onNavigateNextLesson()}
-              title={`Next: ${nextLesson.title}`}
-              className="inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-500 text-xs font-semibold text-white transition-colors"
+              disabled={!isNextLessonUnlocked}
+              onClick={() => {
+                if (isNextLessonUnlocked) onNavigateNextLesson();
+              }}
+              title={
+                isNextLessonUnlocked
+                  ? `Next: ${nextLesson.title}`
+                  : 'Complete the challenge to unlock the next lesson'
+              }
+              className={
+                isNextLessonUnlocked
+                  ? 'inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-500 text-xs font-semibold text-white transition-colors'
+                  : 'inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-lg border border-white/12 bg-white/5 text-xs font-semibold text-slate-400 opacity-60 cursor-not-allowed transition-colors'
+              }
             >
+              {!isNextLessonUnlocked && <Lock className="w-3.5 h-3.5" />}
               <span>Next Lesson</span>
               <ArrowRight className="w-3.5 h-3.5" />
             </button>
@@ -521,9 +550,17 @@ export function LessonChallengeSection({
             <button
               type="button"
               data-testid="challenge-module-quiz-btn"
-              onClick={() => onOpenModuleQuiz()}
-              className="inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-500 text-xs font-semibold text-white transition-colors"
+              disabled={!isNextLessonUnlocked}
+              onClick={() => {
+                if (isNextLessonUnlocked) onOpenModuleQuiz();
+              }}
+              className={
+                isNextLessonUnlocked
+                  ? 'inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-500 text-xs font-semibold text-white transition-colors'
+                  : 'inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-lg border border-white/12 bg-white/5 text-xs font-semibold text-slate-400 opacity-60 cursor-not-allowed transition-colors'
+              }
             >
+              {!isNextLessonUnlocked && <Lock className="w-3.5 h-3.5" />}
               <FileCheck2 className="w-3.5 h-3.5" />
               <span>Take Module Quiz</span>
             </button>

@@ -7,7 +7,7 @@ import {
   isSetupConfirmationLesson,
   sanitizeExerciseForLearner,
 } from '../practiceSelector';
-import { enrichLessonContent } from '../../ai/services/lessonService';
+import { enrichLessonContent, EnrichedLessonSchema } from '../../ai/services/lessonService';
 import type {
   LearningPath,
   Lesson,
@@ -282,4 +282,83 @@ test('enrichLessonContent converts setup lessons to real MCQs and replaces gener
   assert.equal(enrichedSetup.exercises[0]?.starterCode, undefined);
   assert.equal(enrichedSetup.exercises[0]?.options?.length, 4);
   assert.deepEqual(enrichedSetup.exercises[0]?.correctOptionIds, ['b']);
+});
+
+test('scaffolding classification, Pass A stub detection, targetSignature preservation, and EnrichedLessonSchema drift normalization', () => {
+  assert.equal(
+    isSetupConfirmationLesson(
+      'Scaffold project structure',
+      '',
+      'Create a clean package layout with app/__init__.py and main.py'
+    ),
+    true
+  );
+
+  assert.equal(
+    isGenericPlaceholderExercise({
+      prompt: 'Create a clean package layout. Complete the deliverable so it satisfies: Working verified output demonstrating Scaffold project structure',
+      starterCode: 'def apply_scaffold_project_structure(data):\n    pass',
+    }),
+    true
+  );
+
+  const code = synthesizeGuidedStarterCode({
+    language: 'python',
+    title: 'Format LLM Prompt Payload',
+    prompt: 'Build the prompt formatting helper.',
+    targetSignature: 'def format_prompt(system: str, user: str) -> dict',
+    instructions: [
+      'Include a "messages" list with system and user roles',
+      'Strip whitespace from user content',
+    ],
+    subject: 'FastAPI for AI',
+  });
+  assert.match(code, /def format_prompt\(system: str, user: str\) -> dict:/);
+  assert.equal(code.includes('def apply_'), false);
+
+  const parsedDrifted = EnrichedLessonSchema.parse({
+    motivation: 'Think of organizing folders like labeling drawers in a toolbox.',
+    problemSolved: 'Without clear folders, imports break as your API grows.',
+    relationToPrevious: 'Follows installing FastAPI and uvicorn in your environment.',
+    conceptualExplanation: 'Keeping routes and schemas in dedicated modules separates concerns.',
+    internalMechanics: '1. Python treats folders with __init__.py as packages. 2. main.py imports routes.',
+    whenToUse: 'Use whenever starting a multi-file Python service.',
+    commonMistakes: 'Putting every route and helper inside a single 500-line file.',
+    practicalApplications: ['FastAPI backend microservices'],
+    tradeoffsAndAlternatives: [
+      {
+        approach: 'Package per domain',
+        pros: 'Easy to scale cleanly',
+        cons: 'Slightly more files initially',
+        whenToUse: 'Any API with 3+ endpoints',
+      },
+    ],
+    diagram: {
+      title: 'Project Layout',
+      nodes: [
+        { id: 'n1', label: 'app/', role: 'Package root' },
+        { id: 'n2', label: 'main.py', role: 'FastAPI entrypoint' },
+      ],
+      edges: [{ from: 'n1', to: 'n2', label: 'contains' }],
+    },
+    codeExamples: [],
+    practicalDemonstration: 'Run mkdir app and add __init__.py and main.py.',
+    exercises: [
+      {
+        name: 'Package marker check',
+        type: 'multiple_choice',
+        question: 'Which file marks the app directory as an importable Python package in standard layouts?',
+        options: ['app.lock', '__init__.py', 'package.json', 'requirements.txt'],
+        correctAnswer: '__init__.py',
+      },
+    ],
+    keyTakeaway: 'Separating app code under an importable package keeps imports clean and predictable.',
+  });
+
+  assert.equal(parsedDrifted.exercises[0].type, 'guided');
+  assert.equal(parsedDrifted.exercises[0].starterCode, '');
+  assert.equal(parsedDrifted.exercises[0].options?.length, 4);
+  assert.deepEqual(parsedDrifted.exercises[0].correctOptionIds, ['b']);
+  assert.match(parsedDrifted.summary, /importable package/);
+  assert.ok(parsedDrifted.acceptanceCriteria.length >= 1);
 });

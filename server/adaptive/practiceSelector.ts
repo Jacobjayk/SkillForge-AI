@@ -90,7 +90,7 @@ export function isSetupConfirmationLesson(
     return false;
   }
 
-  return /\b(create\s+(?:a\s+|an\s+)?[\w.-]+\s+account|sign\s*up|auth\s+login|authenticate\s+.*cli|install\s+(?:the\s+)?(?:python|git|vs\s*code|vscode|node|docker|poetry|pipenv|conda|uv|pyenv|nvm|virtualenv|fastapi|uvicorn|pydantic|pytest|cli|sdk|flyctl|aws\s+cli|gcloud|kubectl|terraform|packages|dependencies|[\w.-]+\s+cli)|add\s+(?:fastapi(?:\s*(?:&|and)\s*uvicorn)?|uvicorn|[\w.-]+\s+to\s+(?:project\s+)?dependencies)\b|pip\s+install|npm\s+install|pnpm\s+add|poetry\s+(?:install|add|init|env)|uv\s+(?:add|venv)|install\s+dependencies|create\s+(?:a\s+|an\s+)?(?:virtual\s+env(?:ironment)?|venv|poetry\s+env(?:ironment)?|conda\s+env(?:ironment)?)|set\s*up\s+(?:a\s+|an\s+)?(?:virtual\s+env(?:ironment)?|venv|local\s+env(?:ironment)?|dev(?:elopment)?\s+env(?:ironment)?))\b/i.test(
+  return /\b(create\s+(?:a\s+|an\s+)?[\w.-]+\s+account|sign\s*up|auth\s+login|authenticate\s+.*cli|install\s+(?:the\s+)?(?:python|git|vs\s*code|vscode|node|docker|poetry|pipenv|conda|uv|pyenv|nvm|virtualenv|fastapi|uvicorn|pydantic|pytest|cli|sdk|flyctl|aws\s+cli|gcloud|kubectl|terraform|packages|dependencies|[\w.-]+\s+cli)|add\s+(?:fastapi(?:\s*(?:&|and)\s*uvicorn)?|uvicorn|[\w.-]+\s+to\s+(?:project\s+)?dependencies)\b|pip\s+install|npm\s+install|pnpm\s+add|poetry\s+(?:install|add|init|env)|uv\s+(?:add|venv)|install\s+dependencies|create\s+(?:a\s+|an\s+)?(?:virtual\s+env(?:ironment)?|venv|poetry\s+env(?:ironment)?|conda\s+env(?:ironment)?)|set\s*up\s+(?:a\s+|an\s+)?(?:virtual\s+env(?:ironment)?|venv|local\s+env(?:ironment)?|dev(?:elopment)?\s+env(?:ironment)?)|scaffold\s+(?:a\s+|the\s+)?(?:project|folder|directory|app)\s+(?:structure|layout)|(?:project|directory|folder|package)\s+(?:structure|layout))\b/i.test(
     combined
   );
 }
@@ -121,7 +121,10 @@ export function isGenericPlaceholderExercise(exe?: {
     corpus.includes('Solution meets all functional and validation requirements') ||
     corpus.includes('Implement a focused solution applying ') ||
     corpus.includes('Start by reviewing the core contract in ') ||
-    /\bdef practice_[a-z0-9_]+\(/i.test(exe.starterCode ?? '')
+    corpus.includes('Working verified output demonstrating ') ||
+    corpus.includes('Correctly applies ') ||
+    corpus.includes('Complete the deliverable so it satisfies:') ||
+    /\bdef (?:practice|apply)_[a-z0-9_]+\(/i.test(exe.starterCode ?? '')
   );
 }
 

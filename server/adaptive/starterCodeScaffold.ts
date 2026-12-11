@@ -138,13 +138,17 @@ function normalizeTodoSteps(
         ) &&
         !/solution meets all functional and validation requirements/i.test(s) &&
         !/^working verified output demonstrating\b/i.test(s) &&
-        !/^correctly applies\b/i.test(s)
+        !/^correctly applies\b/i.test(s) &&
+        !/^complete the deliverable so it satisfies\b/i.test(s)
     )
     .slice(0, 5);
 
   if (split.length >= 1) return split;
 
-  const singleLinePrompt = fallbackPrompt.replace(/\s+/g, ' ').trim();
+  const singleLinePrompt = fallbackPrompt
+    .replace(/\bComplete the deliverable so it satisfies:[\s\S]*$/i, '')
+    .replace(/\s+/g, ' ')
+    .trim();
   const isGenericPrompt =
     !singleLinePrompt ||
     /^implement a focused solution applying\b/i.test(singleLinePrompt);
@@ -156,7 +160,7 @@ function normalizeTodoSteps(
     return [shortPrompt];
   }
 
-  const subjectHint = fallbackTitle.replace(/^Practice:\s*/i, '').trim();
+  const subjectHint = fallbackTitle.replace(/^(?:Practice|Apply):\s*/i, '').trim();
   return [
     subjectHint
       ? `Implement the logic for "${subjectHint}" and return the expected result`
@@ -283,6 +287,37 @@ function buildPythonScaffold(input: GuidedStarterCodeInput): string {
       '',
       'if __name__ == "__main__":',
       '    print("Registered routes:", [getattr(r, "path", str(r)) for r in app.routes])',
+    ].join('\n');
+  }
+
+  const explicitSig = input.targetSignature?.trim();
+  if (explicitSig && /^(?:async\s+)?def\s+[a-zA-Z_][a-zA-Z0-9_]*\s*\(/.test(explicitSig)) {
+    const sigHeader = explicitSig.endsWith(':') ? explicitSig : `${explicitSig}:`;
+    const isSigAsync = /^async\s+def\b/.test(sigHeader);
+    const sigNameMatch = sigHeader.match(/(?:async\s+)?def\s+([a-zA-Z_][a-zA-Z0-9_]*)\s*\(/);
+    const sigFnName = sigNameMatch?.[1] ?? 'solve';
+    if (isSigAsync) {
+      return [
+        'import asyncio',
+        '',
+        '',
+        sigHeader,
+        todoBlock,
+        '    pass',
+        '',
+        '',
+        `if __name__ == "__main__":`,
+        `    print("${sigFnName} ready")`,
+      ].join('\n');
+    }
+    return [
+      sigHeader,
+      todoBlock,
+      '    pass',
+      '',
+      '',
+      'if __name__ == "__main__":',
+      `    print("${sigFnName} ready")`,
     ].join('\n');
   }
 

@@ -17,7 +17,197 @@ import { getGeminiClient, withGeminiRetry } from '../client';
 import { getModelForRole } from '../modelConfig';
 import { executeWithZodValidation, type GeminiClientLike } from '../validation';
 
-export const EnrichedLessonSchema = z.object({
+function coerceStringArrayLoose(val: unknown): string[] {
+  if (Array.isArray(val)) {
+    return val
+      .map((item) => (typeof item === 'string' ? item.trim() : ''))
+      .filter(Boolean);
+  }
+  if (typeof val === 'string' && val.trim()) {
+    return val
+      .split(/\r?\n/)
+      .map((line) => line.replace(/^[-*•]\s+/, '').trim())
+      .filter(Boolean);
+  }
+  return [];
+}
+
+function normalizeExerciseType(raw: unknown): 'guided' | 'independent' | 'debugging' | 'design' {
+  const s = typeof raw === 'string' ? raw.trim().toLowerCase() : '';
+  if (s === 'debugging' || s === 'debug' || s === 'bugfix') return 'debugging';
+  if (s === 'design' || s === 'architecture') return 'design';
+  if (s === 'independent') return 'independent';
+  return 'guided';
+}
+
+function preprocessEnrichedLesson(raw: unknown): unknown {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return raw;
+  const obj = { ...(raw as Record<string, unknown>) };
+
+  const commonMistakes = coerceStringArrayLoose(obj.commonMistakes);
+  if (commonMistakes.length > 0) obj.commonMistakes = commonMistakes;
+
+  const practicalApplications = coerceStringArrayLoose(obj.practicalApplications);
+  if (practicalApplications.length > 0) obj.practicalApplications = practicalApplications;
+
+  // Tolerate single `exercise` object drift as a 1-element `exercises` array
+  const rawExercises = Array.isArray(obj.exercises)
+    ? obj.exercises
+    : obj.exercise && typeof obj.exercise === 'object'
+      ? [obj.exercise]
+      : [];
+
+  const normalizedExercises = rawExercises.map((item) => {
+    if (!item || typeof item !== 'object' || Array.isArray(item)) return item;
+    const ex = { ...(item as Record<string, unknown>) };
+
+    const rawTitle =
+      typeof ex.title === 'string' && ex.title.trim()
+        ? ex.title.trim()
+        : typeof ex.name === 'string' && ex.name.trim()
+          ? ex.name.trim()
+          : typeof ex.heading === 'string' && ex.heading.trim()
+            ? ex.heading.trim()
+            : 'Lesson Challenge';
+    ex.title = rawTitle;
+    ex.type = normalizeExerciseType(ex.type);
+
+    const rawPrompt =
+      typeof ex.prompt === 'string' && ex.prompt.trim()
+        ? ex.prompt.trim()
+        : typeof ex.question === 'string' && ex.question.trim()
+          ? ex.question.trim()
+          : typeof ex.task === 'string' && ex.task.trim()
+            ? ex.task.trim()
+            : typeof ex.description === 'string' && ex.description.trim()
+              ? ex.description.trim()
+              : Array.isArray(ex.instructions)
+                ? ex.instructions
+                    .filter((v): v is string => typeof v === 'string' && v.trim().length > 0)
+                    .join('\n')
+                : '';
+    if (rawPrompt) ex.prompt = rawPrompt;
+
+    ex.starterCode = typeof ex.starterCode === 'string' ? ex.starterCode : '';
+    ex.language = typeof ex.language === 'string' ? ex.language : '';
+
+    // Normalize MCQ options from strings or alternate object keys
+    if (Array.isArray(ex.options)) {
+      const optionLetters = ['a', 'b', 'c', 'd', 'e', 'f'];
+      const cleanOpts = ex.options
+        .map((opt, idx) => {
+          if (typeof opt === 'string' && opt.trim()) {
+            return { id: optionLetters[idx] ?? `opt-${idx + 1}`, label: opt.trim() };
+          }
+          if (opt && typeof opt === 'object') {
+            const o = opt as Record<string, unknown>;
+            const id =
+              typeof o.id === 'string' && o.id.trim()
+                ? o.id.trim()
+                : typeof o.key === 'string' && o.key.trim()
+                  ? o.key.trim()
+                  : optionLetters[idx] ?? `opt-${idx + 1}`;
+            const label =
+              typeof o.label === 'string' && o.label.trim()
+                ? o.label.trim()
+                : typeof o.text === 'string' && o.text.trim()
+                  ? o.text.trim()
+                  : typeof o.value === 'string' && o.value.trim()
+                    ? o.value.trim()
+                    : '';
+            if (label) return { id, label };
+          }
+          return null;
+        })
+        .filter((v): v is { id: string; label: string } => v !== null);
+      if (cleanOpts.length >= 2) {
+        ex.options = cleanOpts;
+      } else {
+        delete ex.options;
+      }
+    }
+
+    const rawCorrect = Array.isArray(ex.correctOptionIds)
+      ? ex.correctOptionIds.filter((v): v is string => typeof v === 'string' && v.trim().length > 0)
+      : typeof ex.correctOptionIds === 'string' && ex.correctOptionIds.trim()
+        ? [ex.correctOptionIds.trim()]
+        : typeof ex.correctOptionId === 'string' && ex.correctOptionId.trim()
+          ? [ex.correctOptionId.trim()]
+          : typeof ex.correctAnswer === 'string' && ex.correctAnswer.trim()
+            ? [ex.correctAnswer.trim()]
+            : typeof ex.answer === 'string' && ex.answer.trim()
+              ? [ex.answer.trim()]
+              : undefined;
+    if (rawCorrect && rawCorrect.length > 0) {
+      if (Array.isArray(ex.options)) {
+        const opts = ex.options as Array<{ id: string; label: string }>;
+        ex.correctOptionIds = rawCorrect.map((cid) => {
+          const direct = opts.find((o) => o.id.toLowerCase() === cid.toLowerCase());
+          if (direct) return direct.id;
+          const byLabel = opts.find((o) => o.label.toLowerCase() === cid.toLowerCase());
+          return byLabel ? byLabel.id : cid;
+        });
+      } else {
+        ex.correctOptionIds = rawCorrect;
+      }
+    }
+
+    const exHints = coerceStringArrayLoose(ex.hints).filter((h) => h.length >= 4);
+    ex.hints =
+      exHints.length > 0
+        ? exHints.slice(0, 6)
+        : ['Review the worked examples in this lesson and verify each requirement step by step.'];
+
+    const exCrit = coerceStringArrayLoose(ex.acceptanceCriteria).filter((c) => c.length >= 4);
+    const topCrit = coerceStringArrayLoose(obj.acceptanceCriteria).filter((c) => c.length >= 4);
+    ex.acceptanceCriteria =
+      exCrit.length > 0
+        ? exCrit.slice(0, 8)
+        : topCrit.length > 0
+          ? topCrit.slice(0, 8)
+          : ['Matches the expected behavior and verification criteria for this lesson.'];
+
+    return ex;
+  });
+
+  if (normalizedExercises.length > 0) {
+    obj.exercises = normalizedExercises;
+  }
+
+  const rawSummary =
+    typeof obj.summary === 'string' && obj.summary.trim()
+      ? obj.summary.trim()
+      : typeof obj.keyTakeaway === 'string' && obj.keyTakeaway.trim()
+        ? obj.keyTakeaway.trim()
+        : typeof obj.takeaway === 'string' && obj.takeaway.trim()
+          ? obj.takeaway.trim()
+          : typeof obj.conclusion === 'string' && obj.conclusion.trim()
+            ? obj.conclusion.trim()
+            : typeof obj.motivation === 'string' && obj.motivation.trim().length >= 10
+              ? obj.motivation.trim()
+              : '';
+  if (rawSummary) obj.summary = rawSummary;
+
+  const topCrit = coerceStringArrayLoose(obj.acceptanceCriteria).filter((c) => c.length >= 4);
+  if (topCrit.length > 0) {
+    obj.acceptanceCriteria = topCrit.slice(0, 8);
+  } else if (
+    Array.isArray(obj.exercises) &&
+    obj.exercises[0] &&
+    typeof obj.exercises[0] === 'object'
+  ) {
+    const firstCrit = coerceStringArrayLoose(
+      (obj.exercises[0] as Record<string, unknown>).acceptanceCriteria
+    ).filter((c) => c.length >= 4);
+    if (firstCrit.length > 0) {
+      obj.acceptanceCriteria = firstCrit.slice(0, 8);
+    }
+  }
+
+  return obj;
+}
+
+const RawEnrichedLessonSchema = z.object({
   motivation: z.string().trim().min(10).max(2000),
   problemSolved: z.string().trim().min(10).max(2000),
   relationToPrevious: z.string().trim().min(5).max(1500),
@@ -117,6 +307,11 @@ export const EnrichedLessonSchema = z.object({
   acceptanceCriteria: z.array(z.string().trim().min(4).max(400)).min(1).max(8),
 });
 
+export const EnrichedLessonSchema = z.preprocess(
+  preprocessEnrichedLesson,
+  RawEnrichedLessonSchema
+);
+
 export async function enrichLessonContent(params: {
   learningPath: LearningPath;
   module: Module;
@@ -157,7 +352,9 @@ STRICT ANTI-JARGON & HUMAN-TEACHER RULES (CRITICAL):
 - NEVER paste starter code inside \`exercise.prompt\` — put starter code ONLY in \`starterCode\`.
 - LESSON-SPECIFIC & CLEAN STARTER CODE RULES:
   * Every coding exercise MUST be specific to THIS lesson's title — zero unrelated imports (do NOT import unused HTTPException/BaseModel/Field), classes, or generic placeholder TODOs like "Solution meets all functional and validation requirements".
-  * Follow DomeTrain-style clean starter code: place focused inline comments directly above/inside the target function or class specifying exact inputs, return shape, and edge-case handling (do NOT wrap starter files in noisy multi-line triple-quoted docstrings like \`"""Practice: ..."""\`).
+  * Follow DomeTrain-style clean starter code: place each \`# TODO: ...\` or \`// TODO: ...\` comment **directly on the exact indented line inside the specific function, method, class, or route body where the learner writes that code** — never put one vague comment at the top of a stub function like \`def apply_...(data):\`.
+  * Example of DomeTrain exact-line TODO placement in \`starterCode\`:
+    from pydantic import BaseModel\\n\\nclass ItemPayload(BaseModel):\\n    # TODO: Add required name: str field\\n    # TODO: Add optional tags: list[str] defaulting to []\\n    pass
   * Every TODO inside \`starterCode\` MUST be a valid single-line language comment (\`# TODO: ...\` or \`// TODO: ...\`). NEVER place raw multiline prose or \`- \` bullet lines outside comments!
   * Starter code MUST parse/compile cleanly with valid indentation and exact function/route/class signatures matching the task.
   * Use modern \`datetime.now(timezone.utc)\` in Python (never deprecated \`datetime.utcnow()\`).
@@ -191,16 +388,16 @@ Pedagogical & Domain Standards:
 4. Practical-First Exercises (CRITICAL):
    - ${
      isSetupLesson
-       ? 'This is a SETUP / INSTALLATION lesson — NEVER force a dummy Python/JS coding stub! Instead, make exercises[0] a crisp, practical 4-option MULTIPLE-CHOICE quiz (`options`: [{id:"a",label:"..."},{id:"b",label:"..."},{id:"c",label:"..."},{id:"d",label:"..."}], `correctOptionIds`: ["<correctId>"]) verifying that the learner understands the exact commands, venv activation, or package behavior taught in this lesson (e.g., why `python -m venv venv` isolates packages or which tool serves FastAPI via ASGI). Set `starterCode: ""`.'
+       ? 'This is a SETUP / INSTALLATION / PROJECT-STRUCTURE lesson — NEVER force a dummy Python/JS coding stub! Instead, make exercises[0] a crisp, practical 4-option MULTIPLE-CHOICE quiz (`type: "guided"`, `options`: [{id:"a",label:"..."},{id:"b",label:"..."},{id:"c",label:"..."},{id:"d",label:"..."}], `correctOptionIds`: ["<correctId>"]) verifying that the learner understands the exact commands, folder layout, or tool purpose taught in this lesson. Set `starterCode: ""` and `language: "bash"`.'
        : isCliLesson
-         ? 'This is a hands-on CLI COMMAND challenge where the learner writes the exact shell commands (e.g. `git init && git add ...` or `curl -i ...`). Set clear acceptanceCriteria and leave starterCode empty ("").'
+         ? 'This is a hands-on CLI COMMAND challenge where the learner writes the exact shell commands (e.g. `git init && git add ...` or `curl -i ...`). Set `type: "guided"`, clear `acceptanceCriteria`, and `starterCode: ""`.'
          : !nonCodeFormat
-         ? 'Because this is a practical coding lesson, model DomeTrain-style hands-on "guided" or "debugging" challenges: clean, minimal starterCode with inline comments right where the learner codes naming exact inputs, types, formatting, and edge cases (NEVER generic filler like "Solution meets all functional and validation requirements"), explicit targetSignature, 2-3 callable expectedExamples, and a runnable self-check block.'
+         ? 'Because this is a practical coding lesson, model DomeTrain-style hands-on "guided" or "debugging" challenges: crystal-clear "Your Task" steps naming exact classes/functions/parameters/return values, clean minimal `starterCode` with `# TODO:` comments placed on the EXACT indented lines where each field/statement belongs, explicit `targetSignature`, 2-3 callable `expectedExamples`, and a runnable self-check block.'
          : subjectIsPractical
            ? 'This is a practical infrastructure/CLI/architecture lesson — make exercises hands-on configuration, CLI command, or design deliverables with concrete templates rather than essay questions.'
            : 'Provide focused theoretical/analytical exercises appropriate to the discipline.'
    }
-   - Include 2 distinct exercises (1 matching the lesson goal, 1 follow-up) with explicit measurable acceptanceCriteria and 2+ progressive hints.`;
+   - Include EXACTLY 1 focused, high-craft exercise (\`exercises\` array of length 1) with explicit measurable \`acceptanceCriteria\` and 2+ progressive \`hints\` — always include top-level \`summary\` and \`acceptanceCriteria\` as required.`;
 
   const prevContext =
     params.previousLessonTitles && params.previousLessonTitles.length > 0
@@ -244,6 +441,7 @@ Pedagogical & Domain Standards:
             contents: `${correctionHint ? `CORRECTION REQUIRED: ${correctionHint}\n\n` : ''}${prompt}`,
             config: {
           systemInstruction,
+          maxOutputTokens: 8192,
           thinkingConfig: { thinkingLevel: ThinkingLevel.MEDIUM },
           responseMimeType: 'application/json',
           responseSchema: {
@@ -374,15 +572,18 @@ Pedagogical & Domain Standards:
                     referenceSolution: { type: Type.STRING },
                     sandboxTestCode: { type: Type.STRING },
                   },
-                  required: [
-                    'title',
-                    'type',
-                    'prompt',
-                    'starterCode',
-                    'language',
-                    'acceptanceCriteria',
-                    'hints',
-                  ],
+                  required:
+                    isSetupLesson || nonCodeFormat
+                      ? ['title', 'type', 'prompt', 'acceptanceCriteria', 'hints']
+                      : [
+                          'title',
+                          'type',
+                          'prompt',
+                          'starterCode',
+                          'language',
+                          'acceptanceCriteria',
+                          'hints',
+                        ],
                 },
               },
               summary: { type: Type.STRING },

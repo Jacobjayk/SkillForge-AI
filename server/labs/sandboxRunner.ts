@@ -906,6 +906,43 @@ export function normalizeSandboxHarnessCode(
   return out;
 }
 
+function hasTopLevelPythonAssertion(code: string): boolean {
+  const lines = code.split(/\r?\n/);
+  let inMainBlock = false;
+  for (const rawLine of lines) {
+    const trimmed = rawLine.trim();
+    if (!trimmed || trimmed.startsWith('#')) continue;
+    const indent = rawLine.length - rawLine.trimStart().length;
+    if (indent === 0) {
+      inMainBlock = /^if\s+__name__\s*==\s*['"]__main__['"]\s*:/.test(trimmed);
+      if (
+        /^assert\b/.test(trimmed) ||
+        /^if\s+__name__\s*==\s*['"]__main__['"]\s*:\s*assert\b/.test(trimmed)
+      ) {
+        return true;
+      }
+      continue;
+    }
+    if (inMainBlock && /^assert\b/.test(trimmed)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+function hasTopLevelJsAssertion(code: string): boolean {
+  const lines = code.split(/\r?\n/);
+  for (const rawLine of lines) {
+    const trimmed = rawLine.trim();
+    if (!trimmed || trimmed.startsWith('//')) continue;
+    const indent = rawLine.length - rawLine.trimStart().length;
+    if (indent === 0 && /^assert(?:\.[a-zA-Z0-9_]+)?\s*\(/.test(trimmed)) {
+      return true;
+    }
+  }
+  return false;
+}
+
 /**
  * Executes an adaptive practice coding submission against a provided test harness
  * inside the same hardened sandbox isolation boundary used by Practical Labs.
@@ -1035,10 +1072,12 @@ export async function executePracticeCodeInSandbox(params: {
     let args: string[] = [];
 
     if (params.language === 'javascript') {
+      const hasTopLevelJsAssert = hasTopLevelJsAssertion(normalizedHarnessCode);
       const driverCode = `
 ${normalizedHarnessCode}
 const results = [];
-for (const t of (typeof tests !== 'undefined' ? tests : [])) {
+const _sfTests = (typeof tests !== 'undefined' && Array.isArray(tests)) ? tests : [];
+for (const t of _sfTests) {
   const t0 = Date.now();
   try {
     const meta = t.fn();
@@ -1064,6 +1103,9 @@ for (const t of (typeof tests !== 'undefined' ? tests : [])) {
     results.push(entry);
   }
 }
+if (results.length === 0 && ${hasTopLevelJsAssert ? 'true' : 'false'}) {
+  results.push({ name: 'Verification assertions', passed: true, durationMs: 0 });
+}
 console.log('${RESULT_MARKER}' + JSON.stringify(results));
 if (results.length === 0 || results.some((r) => !r.passed)) process.exitCode = 1;
 `;
@@ -1075,10 +1117,13 @@ if (results.length === 0 || results.some((r) => !r.passed)) process.exitCode = 1
         '__harness__.cjs',
       ];
     } else if (params.language === 'typescript') {
+      const hasTopLevelTsAssert = hasTopLevelJsAssertion(normalizedHarnessCode);
       const driverCode = `
 ${normalizedHarnessCode}
 const results: Array<{ name: string; passed: boolean; message?: string; input?: string; expected?: string; actual?: string; durationMs: number }> = [];
-for (const t of tests) {
+const _sfTests: Array<{ name: string; fn: () => unknown }> =
+  typeof tests !== 'undefined' && Array.isArray(tests) ? tests : [];
+for (const t of _sfTests) {
   const t0 = Date.now();
   try {
     const meta: unknown = t.fn();
@@ -1110,6 +1155,9 @@ for (const t of tests) {
     results.push(entry);
   }
 }
+if (results.length === 0 && ${hasTopLevelTsAssert ? 'true' : 'false'}) {
+  results.push({ name: 'Verification assertions', passed: true, durationMs: 0 });
+}
 console.log('${RESULT_MARKER}' + JSON.stringify(results));
 if (results.length === 0 || results.some((r) => !r.passed)) process.exitCode = 1;
 `;
@@ -1122,8 +1170,9 @@ if (results.length === 0 || results.some((r) => !r.passed)) process.exitCode = 1
         '__harness__.ts',
       ];
     } else if (params.language === 'python') {
+      const hasTopLevelPyAssert = hasTopLevelPythonAssertion(normalizedHarnessCode);
       const driverCode = `
-import json, sys, time
+import json, sys, time, unittest
 
 sys.path.insert(0, ".")
 
@@ -1140,14 +1189,34 @@ for _sf_alias in ("student_code", "submission", "user_code", "learner_code", "ma
     if _sf_alias not in sys.modules and importlib.util.find_spec(_sf_alias) is None:
         sys.modules[_sf_alias] = _sf_sol
 
+# Prevent unittest.main() inside generated harnesses from exiting before structured results print
+unittest.main = lambda *a, **kw: None
+
 ${normalizedHarnessCode}
 
-if "TESTS" not in globals():
-    TESTS = [
+if "TESTS" not in globals() or not TESTS:
+    _sf_collected = [
         (name.replace("_", " ").strip(), obj)
         for name, obj in list(globals().items())
         if name.startswith("test_") and callable(obj)
     ]
+    for _sf_cls_name, _sf_cls in list(globals().items()):
+        if isinstance(_sf_cls, type) and issubclass(_sf_cls, unittest.TestCase) and _sf_cls is not unittest.TestCase:
+            for _sf_m_name in sorted(dir(_sf_cls)):
+                if _sf_m_name.startswith("test_") and callable(getattr(_sf_cls, _sf_m_name, None)):
+                    def _make_tc_runner(cls=_sf_cls, m_name=_sf_m_name):
+                        def _run_tc():
+                            inst = cls(methodName=m_name)
+                            inst.setUp()
+                            try:
+                                getattr(inst, m_name)()
+                            finally:
+                                inst.tearDown()
+                        return _run_tc
+                    _sf_collected.append((f"{_sf_cls_name}.{_sf_m_name}", _make_tc_runner()))
+    if not _sf_collected and ${hasTopLevelPyAssert ? 'True' : 'False'}:
+        _sf_collected = [("Verification assertions", lambda: None)]
+    TESTS = _sf_collected
 
 results = []
 for name, fn in TESTS:

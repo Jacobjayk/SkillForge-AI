@@ -430,3 +430,62 @@ test('sandboxRunner aliases common learner module names like student_code to sol
     assert.equal(res.totalTests, 1);
   }
 });
+
+test('sandboxRunner executes unittest.TestCase and top-level assert harnesses while rejecting assertion-free harnesses', async () => {
+  const { detectRuntimeCapabilities } = await import('./exercises');
+  if (!detectRuntimeCapabilities().python.supported) return;
+
+  // 1. Top-level assert script importing student_code (no TESTS list and no def test_*)
+  const assertPass = await executePracticeCodeInSandbox({
+    submissionId: 'sub-py-toplevel-pass',
+    language: 'python',
+    learnerCode: 'def hello():\n    return {"message": "Hello, World!"}\n',
+    harnessCode:
+      'import student_code\nassert student_code.hello() == {"message": "Hello, World!"}\n',
+    allowDevSubprocessInTest: true,
+  });
+  assert.equal(assertPass.passed, true);
+  assert.equal(assertPass.passedTests, 1);
+  assert.equal(assertPass.totalTests, 1);
+
+  const assertFail = await executePracticeCodeInSandbox({
+    submissionId: 'sub-py-toplevel-fail',
+    language: 'python',
+    learnerCode: 'def hello():\n    return {"message": "Wrong"}\n',
+    harnessCode:
+      'import student_code\nassert student_code.hello() == {"message": "Hello, World!"}\n',
+    allowDevSubprocessInTest: true,
+  });
+  assert.equal(assertFail.passed, false);
+
+  // 2. unittest.TestCase class with unittest.main() call
+  const unittestPass = await executePracticeCodeInSandbox({
+    submissionId: 'sub-py-unittest',
+    language: 'python',
+    learnerCode: 'def hello():\n    return {"message": "Hello, World!"}\n',
+    harnessCode: [
+      'import unittest',
+      'from student_code import hello',
+      'class TestHello(unittest.TestCase):',
+      '    def test_greeting(self):',
+      '        self.assertEqual(hello(), {"message": "Hello, World!"})',
+      'if __name__ == "__main__":',
+      '    unittest.main()',
+    ].join('\n'),
+    allowDevSubprocessInTest: true,
+  });
+  assert.equal(unittestPass.passed, true);
+  assert.equal(unittestPass.passedTests, 1);
+  assert.equal(unittestPass.totalTests, 1);
+
+  // 3. Assertion-free harness must NEVER produce a false pass
+  const emptyHarness = await executePracticeCodeInSandbox({
+    submissionId: 'sub-py-empty-harness',
+    language: 'python',
+    learnerCode: 'def hello():\n    return {"message": "Hello, World!"}\n',
+    harnessCode: 'import student_code\nx = 1\n',
+    allowDevSubprocessInTest: true,
+  });
+  assert.equal(emptyHarness.passed, false);
+  assert.equal(emptyHarness.totalTests, 0);
+});

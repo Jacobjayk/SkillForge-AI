@@ -47,8 +47,8 @@ import {
   loadAutoAdvancePreference,
   resolveChallengeEditorState,
   saveAutoAdvancePreference,
+  evaluatePassCelebrationTransition,
   shouldDiscardExecutionResult,
-  shouldTriggerPassCelebration,
   splitStructuredCriteria,
 } from '../../utils/adaptivePracticeUi';
 import {
@@ -97,7 +97,9 @@ interface LessonChallengeSectionProps {
   error: string | null;
   conflictError: boolean;
   onStartLessonChallenge: () => void;
-  onSubmitAnswer: (payload: PracticeSubmissionPayload) => Promise<boolean>;
+  onSubmitAnswer: (
+    payload: PracticeSubmissionPayload
+  ) => Promise<PracticeAttemptRecord | null>;
   onRequestHint: (requestWorkedSolution?: boolean) => void;
   onRetryChallenge: () => void;
   onNextAdaptiveChallenge: () => void;
@@ -212,20 +214,19 @@ export function LessonChallengeSection({
   }, [lessonId, currentSessionId]);
 
   useEffect(() => {
-    if (
-      shouldTriggerPassCelebration({
-        previousAttemptIds: knownAttemptIdsRef.current,
-        latestAttempt: latestSessionAttempt,
-        didJustSubmit: submittedJustNowRef.current,
-      }) &&
-      latestSessionAttempt
-    ) {
-      knownAttemptIdsRef.current.add(latestSessionAttempt.id);
+    const transition = evaluatePassCelebrationTransition({
+      previousAttemptIds: knownAttemptIdsRef.current,
+      latestAttempt: latestSessionAttempt,
+      didJustSubmit: submittedJustNowRef.current,
+    });
+    if (transition.recordAttemptId) {
+      knownAttemptIdsRef.current.add(transition.recordAttemptId);
+    }
+    if (transition.shouldClearPendingSubmit) {
       submittedJustNowRef.current = false;
+    }
+    if (transition.shouldCelebrate && latestSessionAttempt) {
       setCelebrateAttempt(latestSessionAttempt);
-    } else if (submittedJustNowRef.current && latestSessionAttempt) {
-      knownAttemptIdsRef.current.add(latestSessionAttempt.id);
-      submittedJustNowRef.current = false;
     }
   }, [latestSessionAttempt, session?.attempts.length]);
 
@@ -573,11 +574,21 @@ export function LessonChallengeSection({
       (session?.attempts ?? []).map((a) => a.id)
     );
     submittedJustNowRef.current = true;
-    const ok = await onSubmitAnswer(payload);
-    if (ok && draftKey) {
-      clearDraft(draftKey);
-    }
-    if (!ok) {
+    const submittedAttempt = await onSubmitAnswer(payload);
+    if (submittedAttempt) {
+      if (draftKey) {
+        clearDraft(draftKey);
+      }
+      if (!knownAttemptIdsRef.current.has(submittedAttempt.id)) {
+        knownAttemptIdsRef.current.add(submittedAttempt.id);
+        submittedJustNowRef.current = false;
+        if (submittedAttempt.evaluation.outcome === 'correct') {
+          setCelebrateAttempt(submittedAttempt);
+        }
+      } else {
+        submittedJustNowRef.current = false;
+      }
+    } else {
       submittedJustNowRef.current = false;
     }
   };

@@ -16,6 +16,7 @@ import {
   makePracticeClientRequestId,
   pickPreferredPracticeSession,
   resolveChallengeEditorState,
+  evaluatePassCelebrationTransition,
   shouldDiscardExecutionResult,
   shouldTriggerPassCelebration,
 } from './adaptivePracticeUi';
@@ -581,5 +582,125 @@ test('shouldTriggerPassCelebration fires only on newly submitted correct attempt
       didJustSubmit: true,
     }),
     false
+  );
+});
+
+test('evaluatePassCelebrationTransition preserves pending submit across retry-unlock intermediate renders', () => {
+  const failedAttempt = {
+    id: 'att-fail-1',
+    exerciseId: 'ex-1',
+    exerciseTitle: 'Hello',
+    mode: 'guided' as const,
+    difficulty: 'Beginner' as const,
+    format: 'code_writing' as const,
+    targetCompetencyId: 'c1',
+    promptSummary: 'Prompt',
+    patternFingerprint: 'fp',
+    submission: { codeResponse: 'def hello(): return {}' },
+    assistanceLevel: 'independent' as const,
+    hintsUsedCount: 0,
+    workedSolutionViewedBeforeSubmit: false,
+    evaluation: {
+      outcome: 'incorrect' as const,
+      scorePercent: 0,
+      passed: false,
+      verificationMethod: 'sandbox_execution' as const,
+      feedbackSummary: 'Failed',
+      criterionResults: [],
+      reasoningGaps: [],
+      detectedMisconceptions: [],
+      suggestedNextSteps: [],
+      explanation: 'Exp',
+      referenceSolution: 'Ref',
+      evaluatedAt: '2026-12-14T12:00:00Z',
+    },
+    evidenceRecorded: true,
+    evidenceReason: 'Recorded',
+    misconceptionIdsRecorded: [],
+    submittedAt: '2026-12-14T12:00:00Z',
+  };
+
+  const passAttempt = {
+    ...failedAttempt,
+    id: 'att-2',
+    submission: { codeResponse: 'def hello(): return {"message": "Hello, World!"}' },
+    evaluation: {
+      ...failedAttempt.evaluation,
+      outcome: 'correct' as const,
+      scorePercent: 100,
+      passed: true,
+      feedbackSummary: 'All passed',
+    },
+  };
+
+  // 1. Intermediate retry-unlock render still has the previously known failed attempt ID:
+  //    must NOT clear the pending submit flag and must NOT celebrate yet.
+  assert.deepEqual(
+    evaluatePassCelebrationTransition({
+      previousAttemptIds: new Set(['att-fail-1']),
+      latestAttempt: { ...failedAttempt },
+      didJustSubmit: true,
+    }),
+    {
+      shouldCelebrate: false,
+      shouldClearPendingSubmit: false,
+      recordAttemptId: null,
+    }
+  );
+
+  // 2. Subsequent new passing attempt arrives -> celebrate and clear pending submit.
+  assert.deepEqual(
+    evaluatePassCelebrationTransition({
+      previousAttemptIds: new Set(['att-fail-1']),
+      latestAttempt: passAttempt,
+      didJustSubmit: true,
+    }),
+    {
+      shouldCelebrate: true,
+      shouldClearPendingSubmit: true,
+      recordAttemptId: 'att-2',
+    }
+  );
+
+  // 3. New failed attempt arrives -> clear pending submit without celebrating.
+  assert.deepEqual(
+    evaluatePassCelebrationTransition({
+      previousAttemptIds: new Set(['att-fail-1']),
+      latestAttempt: { ...failedAttempt, id: 'att-fail-2' },
+      didJustSubmit: true,
+    }),
+    {
+      shouldCelebrate: false,
+      shouldClearPendingSubmit: true,
+      recordAttemptId: 'att-fail-2',
+    }
+  );
+
+  // 4. Re-submitting an already-passed lesson produces a brand-new passing attempt ID -> celebrate.
+  assert.deepEqual(
+    evaluatePassCelebrationTransition({
+      previousAttemptIds: new Set(['att-fail-1', 'att-2']),
+      latestAttempt: { ...passAttempt, id: 'att-3' },
+      didJustSubmit: true,
+    }),
+    {
+      shouldCelebrate: true,
+      shouldClearPendingSubmit: true,
+      recordAttemptId: 'att-3',
+    }
+  );
+
+  // 5. Revisiting a passed lesson without clicking Submit -> never celebrate.
+  assert.deepEqual(
+    evaluatePassCelebrationTransition({
+      previousAttemptIds: new Set(),
+      latestAttempt: passAttempt,
+      didJustSubmit: false,
+    }),
+    {
+      shouldCelebrate: false,
+      shouldClearPendingSubmit: false,
+      recordAttemptId: null,
+    }
   );
 });

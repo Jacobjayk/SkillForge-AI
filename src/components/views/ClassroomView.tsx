@@ -27,6 +27,7 @@ import type {
   ExplanationRequestMode,
   Lesson,
   OrchestratorRecommendation,
+  PracticeAttemptRecord,
   PracticeMode,
   PracticeSessionPublic,
   PracticeSubmissionPayload,
@@ -971,11 +972,12 @@ export function ClassroomView({
 
   const handleSubmitPracticeAnswer = async (
     submission: PracticeSubmissionPayload
-  ): Promise<boolean> => {
-    if (!practiceSession || practiceBusyAction) return false;
+  ): Promise<PracticeAttemptRecord | null> => {
+    if (!practiceSession || practiceBusyAction) return null;
     setPracticeBusyAction('submit');
     setPracticeError(null);
     setPracticeConflictError(false);
+    let unlockedSession: PracticeSessionPublic | null = null;
     try {
       let targetSession = practiceSession;
       if (targetSession.currentExerciseSubmitted) {
@@ -985,7 +987,7 @@ export function ClassroomView({
           clientRequestId: makePracticeClientRequestId('pretry'),
         });
         targetSession = unlocked.session;
-        upsertPracticeSessionState(targetSession);
+        unlockedSession = targetSession;
       }
 
       const result = await apiClient.submitPracticeAnswer(targetSession.id, {
@@ -994,9 +996,9 @@ export function ClassroomView({
         clientRequestId: makePracticeClientRequestId('psubmit'),
       });
       upsertPracticeSessionState(result.session);
-      const passedNow =
-        result.session.attempts[result.session.attempts.length - 1]?.evaluation
-          .outcome === 'correct';
+      const latestAttempt =
+        result.session.attempts[result.session.attempts.length - 1] ?? null;
+      const passedNow = latestAttempt?.evaluation.outcome === 'correct';
       if (passedNow && !isCompleted) {
         await apiClient
           .toggleLessonProgress({
@@ -1010,13 +1012,16 @@ export function ClassroomView({
       if (passedNow || result.evidenceRecorded || result.updatedKnowledgeNode) {
         await onWorkspaceRefresh().catch(() => undefined);
       }
-      return true;
+      return latestAttempt;
     } catch (err) {
+      if (unlockedSession) {
+        upsertPracticeSessionState(unlockedSession);
+      }
       applyPracticeMutationError(
         err,
         'Failed to evaluate your practice submission.'
       );
-      return false;
+      return null;
     } finally {
       setPracticeBusyAction(null);
     }

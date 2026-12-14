@@ -36,20 +36,36 @@
 @keyframes sf-confetti-pop {
   0% {
     opacity: 0;
-    transform: translate(0, 0) scale(0.4) rotate(0deg);
+    transform: translate(-50%, -50%) scale(0.35) rotate(0deg);
   }
-  25% {
+  18% {
     opacity: 1;
-    transform: translate(calc(var(--tx, 0px) * 0.45), calc(var(--ty, -40px) * 0.65)) scale(1.05) rotate(90deg);
+    transform: translate(
+        calc(-50% + var(--tx, 0px) * 0.55),
+        calc(-50% + var(--ty, -60px) * 0.65)
+      )
+      scale(1.1) rotate(calc(var(--rot, 180deg) * 0.35));
+  }
+  65% {
+    opacity: 0.95;
+    transform: translate(
+        calc(-50% + var(--tx, 0px)),
+        calc(-50% + var(--ty, -60px))
+      )
+      scale(1) rotate(calc(var(--rot, 180deg) * 0.78));
   }
   100% {
     opacity: 0;
-    transform: translate(var(--tx, 0px), var(--ty, -70px)) scale(0.75) rotate(240deg);
+    transform: translate(
+        calc(-50% + var(--tx, 0px) * 1.06),
+        calc(-50% + var(--ty, -60px) + 38px)
+      )
+      scale(0.8) rotate(var(--rot, 240deg));
   }
 }
 
 .sf-confetti-piece {
-  animation: sf-confetti-pop 950ms cubic-bezier(0.2, 0.8, 0.2, 1) forwards;
+  animation: sf-confetti-pop 1550ms cubic-bezier(0.16, 0.84, 0.32, 1) forwards;
 }
 
 /* Subtle, accessible focus ring */

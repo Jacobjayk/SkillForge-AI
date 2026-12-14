@@ -586,14 +586,44 @@ export function saveAutoAdvancePreference(enabled: boolean): void {
   }
 }
 
+export function evaluatePassCelebrationTransition(params: {
+  previousAttemptIds: ReadonlySet<string>;
+  latestAttempt: PracticeAttemptRecord | null | undefined;
+  didJustSubmit: boolean;
+}): {
+  shouldCelebrate: boolean;
+  shouldClearPendingSubmit: boolean;
+  recordAttemptId: string | null;
+} {
+  if (!params.didJustSubmit || !params.latestAttempt) {
+    return {
+      shouldCelebrate: false,
+      shouldClearPendingSubmit: false,
+      recordAttemptId: null,
+    };
+  }
+  if (params.previousAttemptIds.has(params.latestAttempt.id)) {
+    // An intermediate session update (such as retry unlock) still shows a prior attempt.
+    // Keep the pending submit flag active until the new attempt actually arrives.
+    return {
+      shouldCelebrate: false,
+      shouldClearPendingSubmit: false,
+      recordAttemptId: null,
+    };
+  }
+  return {
+    shouldCelebrate: params.latestAttempt.evaluation.outcome === 'correct',
+    shouldClearPendingSubmit: true,
+    recordAttemptId: params.latestAttempt.id,
+  };
+}
+
 export function shouldTriggerPassCelebration(params: {
   previousAttemptIds: ReadonlySet<string>;
   latestAttempt: PracticeAttemptRecord | null | undefined;
   didJustSubmit: boolean;
 }): boolean {
-  if (!params.didJustSubmit || !params.latestAttempt) return false;
-  if (params.latestAttempt.evaluation.outcome !== 'correct') return false;
-  return !params.previousAttemptIds.has(params.latestAttempt.id);
+  return evaluatePassCelebrationTransition(params).shouldCelebrate;
 }
 
 export { extractStarterCodeAndCleanPrompt, splitStructuredCriteria };

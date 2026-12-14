@@ -372,3 +372,83 @@ test('sandbox code evaluation propagates sanitized input/expected/actual and omi
   assert.equal(res.criterionResults[1].expected, 'hidden expectation');
   assert.equal(res.criterionResults[1].actual, 'ok');
 });
+
+test('evaluatePracticeSubmission falls back to AI static review when private __harness__ itself fails syntax compilation with 0 tests run', async () => {
+  const pyEx = makeBaseExercise({
+    format: 'code_writing',
+    codeLanguage: 'python',
+    sandboxTestCode: 'import solution\\nassert 1 == 1',
+    rubricCriteria: [
+      {
+        id: 'c-code',
+        description: 'Defines GET /hello returning {"message": "Hello, World!"}',
+        weight: 100,
+        requiredForFullCredit: true,
+      },
+    ],
+  });
+
+  const mockAi: PracticeGeminiClientLike = {
+    models: {
+      generateContent: async () => ({
+        text: JSON.stringify({
+          outcome: 'correct',
+          scorePercent: 100,
+          feedbackSummary: 'Your /hello FastAPI route returns the expected JSON payload.',
+          criterionResults: [
+            {
+              criterionId: 'c-code',
+              description: 'Defines GET /hello returning {"message": "Hello, World!"}',
+              met: 'full',
+              scorePercent: 100,
+              feedback: 'Route and dict return match requirements.',
+            },
+          ],
+          reasoningGaps: [],
+          detectedMisconceptions: [],
+          suggestedNextSteps: ['Proceed to the next lesson.'],
+        }),
+      }),
+    },
+  };
+
+  const res = await evaluatePracticeSubmission({
+    exercise: pyEx,
+    submission: {
+      codeResponse: 'from fastapi import FastAPI\napp = FastAPI()\n@app.get("/hello")\ndef hello():\n    return {"message": "Hello, World!"}',
+    },
+    subject: 'FastAPI',
+    attemptId: 'att-broken-harness',
+    client: mockAi,
+    sandboxRunner: async () => ({
+      id: 'exec-broken-harness',
+      submissionId: 'att-broken-harness',
+      language: 'python',
+      status: 'compile_error',
+      passed: false,
+      totalTests: 0,
+      passedTests: 0,
+      durationMs: 12,
+      timedOut: false,
+      stdout: '',
+      stderr: '  File "__harness__.py", line 12\n    import solution\\n\nSyntaxError: unexpected character after line continuation character',
+      testResults: [],
+      sandboxIsolation: {
+        mode: 'dev_subprocess',
+        productionMultiTenantSafe: false,
+        separateProcess: true,
+        strippedEnv: true,
+        ephemeralWorkspaceCleaned: true,
+        networkGuardApplied: false,
+        timeoutMs: 5000,
+        maxOutputBytes: 65536,
+      },
+      executedAt: '2026-04-01T10:00:00.000Z',
+    }),
+  });
+
+  assert.equal(res.verificationMethod, 'ai_advisory_unexecuted');
+  assert.equal(res.outcome, 'correct');
+  assert.equal(res.sandboxSummary?.executed, false);
+  assert.equal(res.sandboxSummary?.stderr, '');
+});

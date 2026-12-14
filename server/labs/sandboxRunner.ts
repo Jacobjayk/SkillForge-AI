@@ -741,6 +741,163 @@ if any(not r["passed"] for r in results):
   }
 }
 
+function stripCodeFences(raw: string): string {
+  const trimmed = raw.trim();
+  const fenced = trimmed.match(
+    /^```[a-zA-Z0-9_+-]*\r?\n([\s\S]*?)\r?\n?```\s*$/
+  );
+  return fenced ? fenced[1].trim() : trimmed;
+}
+
+function scanUnquotedEscapes(
+  code: string,
+  language: LabLanguage
+): {
+  hasUnquotedNewline: boolean;
+  hasUnquotedTab: boolean;
+  hasUnquotedDoubleQuote: boolean;
+  hasUnquotedSingleQuote: boolean;
+} {
+  let hasUnquotedNewline = false;
+  let hasUnquotedTab = false;
+  let hasUnquotedDoubleQuote = false;
+  let hasUnquotedSingleQuote = false;
+  let i = 0;
+
+  while (i < code.length) {
+    const ch = code[i];
+
+    // Comments
+    if (language === 'python' && ch === '#') {
+      const nl = code.indexOf('\n', i);
+      if (nl === -1) break;
+      i = nl + 1;
+      continue;
+    }
+    if (
+      language !== 'python' &&
+      ch === '/' &&
+      (code[i + 1] === '/' || code[i + 1] === '*')
+    ) {
+      if (code[i + 1] === '/') {
+        const nl = code.indexOf('\n', i);
+        if (nl === -1) break;
+        i = nl + 1;
+      } else {
+        const end = code.indexOf('*/', i + 2);
+        if (end === -1) break;
+        i = end + 2;
+      }
+      continue;
+    }
+
+    // String literals
+    const isTriple =
+      language === 'python' &&
+      (ch === '"' || ch === "'") &&
+      code[i + 1] === ch &&
+      code[i + 2] === ch;
+    if (
+      isTriple ||
+      ch === '"' ||
+      ch === "'" ||
+      (language !== 'python' && ch === '`')
+    ) {
+      const delim = isTriple ? ch.repeat(3) : ch;
+      i += delim.length;
+      while (i < code.length) {
+        if (code[i] === '\\' && i + 1 < code.length) {
+          i += 2;
+          continue;
+        }
+        if (code.startsWith(delim, i)) {
+          i += delim.length;
+          break;
+        }
+        if (!isTriple && delim !== '`' && code[i] === '\n') {
+          break;
+        }
+        i += 1;
+      }
+      continue;
+    }
+
+    // Outside strings and comments: check for illegal literal backslash sequences
+    if (ch === '\\' && i + 1 < code.length) {
+      const next = code[i + 1];
+      if (next === 'n' || (next === 'r' && code[i + 2] === '\\' && code[i + 3] === 'n')) {
+        hasUnquotedNewline = true;
+      } else if (next === 't') {
+        hasUnquotedTab = true;
+      } else if (next === '"') {
+        hasUnquotedDoubleQuote = true;
+      } else if (next === "'") {
+        hasUnquotedSingleQuote = true;
+      }
+      i += 2;
+      continue;
+    }
+
+    i += 1;
+  }
+
+  return {
+    hasUnquotedNewline,
+    hasUnquotedTab,
+    hasUnquotedDoubleQuote,
+    hasUnquotedSingleQuote,
+  };
+}
+
+/**
+ * Normalizes AI-generated private test harnesses before writing them to disk:
+ * strips markdown fences and expands double-escaped JSON literal sequences
+ * (`\n`, `\t`, `\"`, `\'`) when detected outside valid string literals/comments.
+ * Valid code whose escape sequences live strictly inside strings stays untouched.
+ */
+export function normalizeSandboxHarnessCode(
+  raw: string,
+  language: LabLanguage
+): string {
+  let out = stripCodeFences(raw).replace(/\r\n/g, '\n');
+  if (!out) return '';
+
+  // Single-line double-escaped JSON block (e.g. `import solution\nTESTS = ...`)
+  if (!out.includes('\n') && (out.includes('\\n') || out.includes('\\r\\n'))) {
+    out = out
+      .replace(/\\r\\n/g, '\n')
+      .replace(/\\n/g, '\n')
+      .replace(/\\t/g, '    ');
+  }
+
+  // Up to 2 passes: newline expansion can reveal multiline unquoted escapes (e.g. `\"`)
+  for (let pass = 0; pass < 2; pass++) {
+    const flags = scanUnquotedEscapes(out, language);
+    if (
+      !flags.hasUnquotedNewline &&
+      !flags.hasUnquotedTab &&
+      !flags.hasUnquotedDoubleQuote &&
+      !flags.hasUnquotedSingleQuote
+    ) {
+      break;
+    }
+    if (flags.hasUnquotedNewline) {
+      out = out.replace(/\\r\\n/g, '\n').replace(/\\n/g, '\n');
+    }
+    if (flags.hasUnquotedTab) {
+      out = out.replace(/\\t/g, '    ');
+    }
+    if (flags.hasUnquotedDoubleQuote) {
+      out = out.replace(/\\"/g, '"');
+    }
+    if (flags.hasUnquotedSingleQuote) {
+      out = out.replace(/\\'/g, "'");
+    }
+  }
+
+  return out;
+}
+
 /**
  * Executes an adaptive practice coding submission against a provided test harness
  * inside the same hardened sandbox isolation boundary used by Practical Labs.
@@ -808,6 +965,11 @@ export async function executePracticeCodeInSandbox(params: {
     };
   }
 
+  const normalizedHarnessCode = normalizeSandboxHarnessCode(
+    params.harnessCode,
+    params.language
+  );
+
   const entryFileName =
     params.language === 'python'
       ? 'solution.py'
@@ -817,7 +979,7 @@ export async function executePracticeCodeInSandbox(params: {
 
   const filesToScan: LabFile[] = [
     { name: entryFileName, language: params.language, content: params.learnerCode },
-    { name: 'harness.txt', language: params.language, content: params.harnessCode },
+    { name: 'harness.txt', language: params.language, content: normalizedHarnessCode },
   ];
 
   const securityViolation = scanFilesForSecurityViolations(
@@ -866,7 +1028,7 @@ export async function executePracticeCodeInSandbox(params: {
 
     if (params.language === 'javascript') {
       const driverCode = `
-${params.harnessCode}
+${normalizedHarnessCode}
 const results = [];
 for (const t of (typeof tests !== 'undefined' ? tests : [])) {
   const t0 = Date.now();
@@ -906,7 +1068,7 @@ if (results.length === 0 || results.some((r) => !r.passed)) process.exitCode = 1
       ];
     } else if (params.language === 'typescript') {
       const driverCode = `
-${params.harnessCode}
+${normalizedHarnessCode}
 const results: Array<{ name: string; passed: boolean; message?: string; input?: string; expected?: string; actual?: string; durationMs: number }> = [];
 for (const t of tests) {
   const t0 = Date.now();
@@ -964,7 +1126,14 @@ try:
 except Exception:
     pass
 
-${params.harnessCode}
+${normalizedHarnessCode}
+
+if "TESTS" not in globals():
+    TESTS = [
+        (name.replace("_", " ").strip(), obj)
+        for name, obj in list(globals().items())
+        if name.startswith("test_") and callable(obj)
+    ]
 
 results = []
 for name, fn in TESTS:

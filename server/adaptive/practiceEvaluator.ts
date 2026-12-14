@@ -540,8 +540,16 @@ export async function evaluatePracticeSubmission(params: {
         allowDevSubprocessInTest: process.env.NODE_ENV === 'test',
       });
 
-      // If runtime is available and ran (even if failed/timed out/security_blocked), return real sandbox results
-      if (execResult.status !== 'unavailable_runtime') {
+      // If runtime is available and executed cleanly (or learner code itself errored), return real sandbox results.
+      // Only if the server's private __harness__ itself failed to compile with 0 tests run do we fall back
+      // to AI advisory static review so a malformed test harness never scores a valid solution 0%.
+      const isBrokenPrivateHarness =
+        execResult.testResults.length === 0 &&
+        /__harness__/i.test(execResult.stderr) &&
+        !/\bsolution\.(?:py|js|ts)\b/i.test(execResult.stderr) &&
+        /\b(?:SyntaxError|IndentationError|TabError)\b/.test(execResult.stderr);
+
+      if (execResult.status !== 'unavailable_runtime' && !isBrokenPrivateHarness) {
         return buildSandboxEvaluationResult({
           exercise,
           execResult,
@@ -550,26 +558,32 @@ export async function evaluatePracticeSubmission(params: {
         });
       }
 
-      // Runtime unavailable -> fall back honestly to AI advisory unexecuted review
+      const fallbackReason = isBrokenPrivateHarness
+        ? 'Automated test harness could not be compiled; evaluated via AI static code review instead.'
+        : execResult.stderr;
+
+      // Runtime unavailable (or broken private harness) -> fall back honestly to AI advisory unexecuted review
       const advisory = await evaluateWrittenPracticeResponse({
         exercise,
         submission: { codeResponse: learnerCode },
         subject: params.subject,
         isUnexecutedCodeAdvisory: true,
-        sandboxUnavailabilityReason: execResult.stderr,
+        sandboxUnavailabilityReason: fallbackReason,
         client: params.client,
         nowIso,
       });
       advisory.sandboxSummary = {
         executed: false,
         language,
-        status: 'unavailable_runtime',
+        status: isBrokenPrivateHarness ? 'compile_error' : 'unavailable_runtime',
         passedTests: 0,
         totalTests: 0,
         stdout: '',
-        stderr: execResult.stderr,
+        stderr: isBrokenPrivateHarness ? '' : execResult.stderr,
         durationMs: 0,
-        note: `Runtime for ${language} is unavailable on this server; evaluated via AI static code review only (NOT executed).`,
+        note: isBrokenPrivateHarness
+          ? `Private test harness had a syntax error for ${language}; evaluated via AI static code review only (NOT executed).`
+          : `Runtime for ${language} is unavailable on this server; evaluated via AI static code review only (NOT executed).`,
       };
       return advisory;
     }

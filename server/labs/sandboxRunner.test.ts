@@ -3,7 +3,12 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
 import { findExerciseById } from './exercises';
-import { executeLabInSandbox, scanFilesForSecurityViolations } from './sandboxRunner';
+import {
+  executeLabInSandbox,
+  executePracticeCodeInSandbox,
+  normalizeSandboxHarnessCode,
+  scanFilesForSecurityViolations,
+} from './sandboxRunner';
 
 function countMatchingTmpDirs(tag: string): string[] {
   return fs
@@ -343,5 +348,54 @@ test('detectRuntimeCapabilities explicitly probes all 5 runtimes and sandboxRunn
       if (prevFlag === undefined) delete process.env.REQUIRE_CONTAINER_SANDBOX;
       else process.env.REQUIRE_CONTAINER_SANDBOX = prevFlag;
     }
+  }
+});
+
+test('normalizeSandboxHarnessCode fixes double-escaped AI harnesses without altering valid string literals', async () => {
+  // 1. Single-line double-escaped FastAPI harness (escaped \n + escaped \")
+  const doubleEscaped =
+    'import solution\\nfrom fastapi.testclient import TestClient\\n\\ndef test_hello():\\n\\tclient = TestClient(solution.app)\\n\\tassert client.get(\\"/hello\\").json() == {\\"message\\": \\"Hello, World!\\"}';
+  const normalized = normalizeSandboxHarnessCode(doubleEscaped, 'python');
+  assert.ok(normalized.includes('\n'));
+  assert.ok(!normalized.includes('\\"'));
+  assert.ok(normalized.includes('client.get("/hello").json() == {"message": "Hello, World!"}'));
+
+  // 2. Multiline fenced harness with over-escaped quotes
+  const fencedOverEscaped = [
+    '```python',
+    'import solution',
+    'def check():',
+    '    assert solution.hello() == {\\"message\\": \\"Hello, World!\\"}',
+    '```',
+  ].join('\n');
+  const normalizedFenced = normalizeSandboxHarnessCode(fencedOverEscaped, 'python');
+  assert.ok(!normalizedFenced.startsWith('```'));
+  assert.ok(!normalizedFenced.endsWith('```'));
+  assert.ok(normalizedFenced.includes('{"message": "Hello, World!"}'));
+
+  // 3. Valid Python harness containing valid string escapes stays untouched
+  const alreadyValid = [
+    'import solution',
+    'def check():',
+    '    msg = "line1\\nline2 \\"quoted\\""',
+    '    assert "\\n" in msg',
+    'TESTS = [("valid escapes preserved", check)]',
+  ].join('\n');
+  assert.equal(normalizeSandboxHarnessCode(alreadyValid, 'python'), alreadyValid);
+
+  // 4. End-to-end sandbox execution with double-escaped Python harness & test_* auto-discovery
+  const { detectRuntimeCapabilities } = await import('./exercises');
+  if (detectRuntimeCapabilities().python.supported) {
+    const res = await executePracticeCodeInSandbox({
+      submissionId: 'sub-py-norm',
+      language: 'python',
+      learnerCode: 'def hello():\n    return {"message": "Hello, World!"}\n',
+      harnessCode:
+        'import solution\\n\\ndef test_hello():\\n    assert solution.hello() == {\\"message\\": \\"Hello, World!\\"}',
+      allowDevSubprocessInTest: true,
+    });
+    assert.equal(res.passed, true);
+    assert.equal(res.passedTests, 1);
+    assert.equal(res.totalTests, 1);
   }
 });

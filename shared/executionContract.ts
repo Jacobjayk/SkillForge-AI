@@ -225,15 +225,14 @@ export function toCodeExecutionResultFromLabResult(params: {
     failedTests,
     totalTests,
     durationMs: result.durationMs ?? 0,
-    ...(resolvedStatus === 'executed_no_tests' && !result.sandboxIsolation?.containerUnavailableReason
+    ...(resolvedStatus === 'executed_no_tests'
       ? {
           limitationNote:
             'Execution completed cleanly with no runnable assertion fixtures. Empty tests never count as a challenge pass.',
         }
-      : {}),
-    ...(result.sandboxIsolation?.containerUnavailableReason
-      ? { limitationNote: result.sandboxIsolation.containerUnavailableReason }
-      : {}),
+      : !genuinelyExecuted && result.sandboxIsolation?.containerUnavailableReason
+        ? { limitationNote: result.sandboxIsolation.containerUnavailableReason }
+        : {}),
     ...(result.blockedReason ? { unsupportedReason: result.blockedReason } : {}),
   };
 }

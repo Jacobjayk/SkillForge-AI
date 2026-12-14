@@ -74,12 +74,24 @@ test('toCodeExecutionResultFromLabResult maps unavailable_runtime and security_b
       passedTests: 0,
       totalTests: 0,
       durationMs: 2,
+      sandboxIsolation: {
+        mode: 'container_sandbox',
+        productionMultiTenantSafe: true,
+        containerUnavailableReason: 'No container daemon or Linux sandbox binary available.',
+        separateProcess: false,
+        strippedEnv: true,
+        ephemeralWorkspaceCleaned: true,
+        networkGuardApplied: true,
+        timeoutMs: 5000,
+        maxOutputBytes: 32768,
+      },
     }),
   });
   assert.equal(unavail.executed, false);
   assert.equal(unavail.passed, false);
   assert.equal(unavail.status, 'unavailable_runtime');
   assert.equal(unavail.runtimeId, 'unavailable');
+  assert.equal(unavail.limitationNote, 'No container daemon or Linux sandbox binary available.');
 
   const blocked = toCodeExecutionResultFromLabResult({
     executionId: 'srv-2',
@@ -113,6 +125,17 @@ test('toCodeExecutionResultFromLabResult maps unavailable_runtime and security_b
       passedTests: 1,
       totalTests: 1,
       durationMs: 14,
+      sandboxIsolation: {
+        mode: 'dev_subprocess',
+        productionMultiTenantSafe: false,
+        containerUnavailableReason: 'No container daemon or Linux sandbox binary available.',
+        separateProcess: true,
+        strippedEnv: true,
+        ephemeralWorkspaceCleaned: true,
+        networkGuardApplied: true,
+        timeoutMs: 5000,
+        maxOutputBytes: 32768,
+      },
     }),
   });
   assert.equal(passed.executed, true);
@@ -120,6 +143,7 @@ test('toCodeExecutionResultFromLabResult maps unavailable_runtime and security_b
   assert.equal(passed.status, 'passed');
   assert.equal(passed.passedTests, 1);
   assert.equal(passed.totalTests, 1);
+  assert.equal(passed.limitationNote, undefined);
 
   const emptySuite = toCodeExecutionResultFromLabResult({
     executionId: 'srv-4',
@@ -133,6 +157,17 @@ test('toCodeExecutionResultFromLabResult maps unavailable_runtime and security_b
       passedTests: 0,
       totalTests: 0,
       durationMs: 9,
+      sandboxIsolation: {
+        mode: 'dev_subprocess',
+        productionMultiTenantSafe: false,
+        containerUnavailableReason: 'No container daemon or Linux sandbox binary available.',
+        separateProcess: true,
+        strippedEnv: true,
+        ephemeralWorkspaceCleaned: true,
+        networkGuardApplied: true,
+        timeoutMs: 5000,
+        maxOutputBytes: 32768,
+      },
     }),
   });
   assert.equal(emptySuite.executed, true);

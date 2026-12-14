@@ -827,6 +827,7 @@ def hello():
       totalTests: number;
       stderr: string;
       unavailableReason?: string;
+      limitationNote?: string;
       testResults: Array<{
         passed: boolean;
         input?: string;
@@ -859,6 +860,7 @@ def hello():
     assert.equal(helloPassRes.body.status, 'passed');
     assert.equal(helloPassRes.body.passed, true);
     assert.equal(helloPassRes.body.unavailableReason, undefined);
+    assert.equal(helloPassRes.body.limitationNote, undefined);
     assert.equal(helloPassRes.body.stderr.trim(), '');
     assert.equal(helloPassRes.body.passedTests, 2);
     assert.equal(helloPassRes.body.totalTests, 2);

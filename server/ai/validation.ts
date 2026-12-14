@@ -57,6 +57,19 @@ export function normalizeCamelCaseKeys(value: unknown): unknown {
   return out;
 }
 
+function unwrapSingleItemArrayEnvelope(value: unknown): unknown | null {
+  if (
+    Array.isArray(value) &&
+    value.length === 1 &&
+    value[0] &&
+    typeof value[0] === 'object' &&
+    !Array.isArray(value[0])
+  ) {
+    return value[0];
+  }
+  return null;
+}
+
 function unwrapSingleKeyEnvelope(value: unknown): unknown | null {
   if (!value || typeof value !== 'object' || Array.isArray(value)) return null;
   const keys = Object.keys(value as Record<string, unknown>);
@@ -65,7 +78,7 @@ function unwrapSingleKeyEnvelope(value: unknown): unknown | null {
   if (inner && typeof inner === 'object' && !Array.isArray(inner)) {
     return inner;
   }
-  return null;
+  return unwrapSingleItemArrayEnvelope(inner);
 }
 
 /**
@@ -107,7 +120,9 @@ export async function executeWithZodValidation<T>(params: {
     const normalized = normalizeCamelCaseKeys(rawJson);
     let parsed = params.schema.safeParse(normalized);
     if (!parsed.success) {
-      const unwrapped = unwrapSingleKeyEnvelope(rawJson);
+      const unwrapped =
+        unwrapSingleKeyEnvelope(rawJson) ??
+        unwrapSingleItemArrayEnvelope(rawJson);
       if (unwrapped) {
         const retryUnwrapped = params.schema.safeParse(
           normalizeCamelCaseKeys(unwrapped)
@@ -119,7 +134,10 @@ export async function executeWithZodValidation<T>(params: {
     }
     if (!parsed.success) {
       lastReason = formatZodValidationErrors(parsed.error);
-      correctionHint = `Previous JSON failed schema validation (${lastReason}). Return a flat JSON object using the exact camelCase property names from the schema and fix every listed field.`;
+      const shapeHint = Array.isArray(rawJson)
+        ? 'Previous JSON was a top-level array [...]. Return ONE single JSON OBJECT starting with { and ending with } using the exact camelCase property names from the schema.'
+        : 'Return a flat JSON object using the exact camelCase property names from the schema and fix every listed field.';
+      correctionHint = `Previous JSON failed schema validation (${lastReason}). ${shapeHint}`;
       if (attempt === maxAttempts) {
         throw new GeminiServiceError(
           `${params.operationName} returned invalid structured output: ${lastReason}`,

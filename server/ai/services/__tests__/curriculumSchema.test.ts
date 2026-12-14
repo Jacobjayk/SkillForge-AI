@@ -798,3 +798,131 @@ test('generateCurriculumOutline rejects undersized multi-week stubs, retries wit
   assert.deepEqual(firstMod.lessonOutlines[0].prerequisites, []);
   assert.deepEqual(firstMod.lessonOutlines[1].prerequisites, ['Lesson 1.1']);
 });
+
+test('safeJsonParse ignores leading bracketed tags before a JSON object while preserving genuine JSON arrays', () => {
+  const taggedObj = safeJsonParse<{ title: string }>(
+    '[1] {"title": "FastAPI Essentials"}',
+    'CurriculumOutlinePassA'
+  );
+  assert.equal(taggedObj.title, 'FastAPI Essentials');
+
+  const unclosedTag = safeJsonParse<{ title: string }>(
+    '[Pass A draft {"title": "FastAPI Essentials"}',
+    'CurriculumOutlinePassA'
+  );
+  assert.equal(unclosedTag.title, 'FastAPI Essentials');
+
+  const genuineArr = safeJsonParse<Array<{ a: number }>>(
+    '[{"a": 1}]',
+    'CurriculumOutlinePassA'
+  );
+  assert.deepEqual(genuineArr, [{ a: 1 }]);
+});
+
+test('executeWithZodValidation unwraps single-item object arrays and rejects empty or primitive arrays', async () => {
+  const SimpleSchema = z.object({ title: z.string(), count: z.number() });
+  const unwrapped = await executeWithZodValidation({
+    operationName: 'SingleArrayWrapTest',
+    schema: SimpleSchema,
+    maxAttempts: 1,
+    generate: async () => ({
+      text: JSON.stringify([{ title: 'FastAPI', count: 3 }]),
+    }),
+  });
+  assert.deepEqual(unwrapped, { title: 'FastAPI', count: 3 });
+
+  await assert.rejects(
+    () =>
+      executeWithZodValidation({
+        operationName: 'EmptyArrayTest',
+        schema: SimpleSchema,
+        maxAttempts: 1,
+        generate: async () => ({ text: '[]' }),
+      }),
+    /expected object, received array/
+  );
+
+  await assert.rejects(
+    () =>
+      executeWithZodValidation({
+        operationName: 'PrimitiveArrayTest',
+        schema: SimpleSchema,
+        maxAttempts: 1,
+        generate: async () => ({ text: '[1, 2]' }),
+      }),
+    /expected object, received array/
+  );
+});
+
+test('CurriculumOutlineSchema handles top-level outline/milestone/module arrays without fabricating invalid arrays', () => {
+  const sampleModule = {
+    moduleCode: 'MOD1',
+    title: 'FastAPI Foundations',
+    rationale: 'Build working FastAPI endpoints immediately.',
+    curriculumTier: 'essential',
+    prerequisiteModuleCodes: [],
+    estimatedMinutes: 30,
+    format: 'coding_and_debugging',
+    competencyCodes: ['FASTAPI-101'],
+    lessonOutlines: [
+      {
+        title: 'Create GET /hello route',
+        estimatedMinutes: 10,
+        focus: 'Build a FastAPI app returning JSON.',
+        format: 'coding_and_debugging',
+      },
+      {
+        title: 'Validate request payload',
+        estimatedMinutes: 10,
+        focus: 'Validate JSON payloads using Pydantic BaseModel.',
+        format: 'coding_and_debugging',
+      },
+    ],
+  };
+
+  // 1. Single-item outline array
+  const singleArrayParsed = CurriculumOutlineSchema.parse([
+    {
+      title: 'FastAPI Track',
+      subject: 'FastAPI',
+      overallObjective: 'Build and test FastAPI microservices cleanly.',
+      competencies: [
+        {
+          code: 'FASTAPI-101',
+          title: 'FastAPI Core',
+          description: 'Build routes and Pydantic models.',
+        },
+      ],
+      milestones: [
+        {
+          title: 'Core APIs',
+          outcome: 'Build and test GET/POST routes.',
+          modules: [sampleModule],
+        },
+      ],
+    },
+  ]);
+  assert.equal(singleArrayParsed.milestones.length, 1);
+  assert.equal(singleArrayParsed.milestones[0].modules[0].title, 'FastAPI Foundations');
+
+  // 2. Bare array of milestone objects
+  const milestoneArrayParsed = CurriculumOutlineSchema.parse([
+    {
+      title: 'Milestone 1',
+      outcome: 'Build FastAPI basics cleanly.',
+      modules: [sampleModule],
+    },
+  ]);
+  assert.equal(milestoneArrayParsed.milestones.length, 1);
+  assert.equal(milestoneArrayParsed.competencies[0].code, 'CORE-101');
+  assert.equal(milestoneArrayParsed.milestones[0].modules[0].title, 'FastAPI Foundations');
+
+  // 3. Bare array of module objects
+  const moduleArrayParsed = CurriculumOutlineSchema.parse([sampleModule]);
+  assert.equal(moduleArrayParsed.milestones.length, 1);
+  assert.equal(moduleArrayParsed.milestones[0].modules[0].moduleCode, 'MOD1');
+
+  // 4. Empty / primitive arrays must still fail schema validation
+  assert.equal(CurriculumOutlineSchema.safeParse([]).success, false);
+  assert.equal(CurriculumOutlineSchema.safeParse(['not-an-object']).success, false);
+});

@@ -148,21 +148,12 @@ export async function withGeminiRetry<T>(
   throw lastError;
 }
 
-function extractBalancedJsonCandidate(text: string): string | null {
-  const startObj = text.indexOf('{');
-  const startArr = text.indexOf('[');
-  let start = -1;
-  let openChar = '{';
-  let closeChar = '}';
-  if (startObj !== -1 && (startArr === -1 || startObj < startArr)) {
-    start = startObj;
-    openChar = '{';
-    closeChar = '}';
-  } else if (startArr !== -1) {
-    start = startArr;
-    openChar = '[';
-    closeChar = ']';
-  }
+function extractBalancedFrom(
+  text: string,
+  openChar: '{' | '[',
+  closeChar: '}' | ']'
+): { text: string; start: number; end: number } | null {
+  const start = text.indexOf(openChar);
   if (start === -1) return null;
 
   let depth = 0;
@@ -187,11 +178,22 @@ function extractBalancedJsonCandidate(text: string): string | null {
     } else if (ch === closeChar) {
       depth--;
       if (depth === 0) {
-        return text.slice(start, i + 1);
+        return { text: text.slice(start, i + 1), start, end: i };
       }
     }
   }
   return null;
+}
+
+function extractBalancedJsonCandidate(text: string): string | null {
+  const obj = extractBalancedFrom(text, '{', '}');
+  const arr = extractBalancedFrom(text, '[', ']');
+  if (obj && arr) {
+    // Only prefer the array if it genuinely encloses the object (e.g. `[{"title": ...}]`),
+    // ignoring leading bracketed citations/tags like `[1] {"title": ...}` or `[Draft] {...}`.
+    return arr.start < obj.start && arr.end > obj.start ? arr.text : obj.text;
+  }
+  return obj?.text ?? arr?.text ?? null;
 }
 
 /**

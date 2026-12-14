@@ -109,8 +109,58 @@ function ensureString(
 }
 
 function normalizeCurriculumOutlinePayload(raw: unknown): unknown {
-  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return raw;
-  let obj: Record<string, unknown> = { ...(raw as Record<string, unknown>) };
+  let workingRaw: unknown = raw;
+
+  if (Array.isArray(workingRaw)) {
+    if (workingRaw.length === 0) return workingRaw;
+    const objectItems = workingRaw.filter(
+      (item): item is Record<string, unknown> =>
+        Boolean(item) && typeof item === 'object' && !Array.isArray(item)
+    );
+    if (objectItems.length === 0) return workingRaw;
+
+    const first = objectItems[0];
+    if (
+      objectItems.length === 1 &&
+      ('milestones' in first ||
+        'phases' in first ||
+        'stages' in first ||
+        'weeks' in first ||
+        'competencies' in first ||
+        'overallObjective' in first ||
+        'overall_objective' in first)
+    ) {
+      workingRaw = first;
+    } else if (
+      objectItems.some(
+        (item) => 'modules' in item || 'units' in item || 'chapters' in item
+      )
+    ) {
+      workingRaw = { milestones: objectItems };
+    } else if (
+      objectItems.some(
+        (item) =>
+          'lessonOutlines' in item ||
+          'lesson_outlines' in item ||
+          'lessons' in item ||
+          'moduleCode' in item ||
+          'module_code' in item
+      )
+    ) {
+      workingRaw = {
+        milestones: [{ title: 'Milestone 1', modules: objectItems }],
+      };
+    } else {
+      return workingRaw;
+    }
+  }
+
+  if (!workingRaw || typeof workingRaw !== 'object' || Array.isArray(workingRaw)) {
+    return workingRaw;
+  }
+  let obj: Record<string, unknown> = {
+    ...(workingRaw as Record<string, unknown>),
+  };
 
   // Unwrap single-key envelopes like { curriculum: { ... } } or { outline: { ... } }
   const topKeys = Object.keys(obj);
@@ -1473,7 +1523,10 @@ Strict Pass-A Standards:
    - Keep each lesson \`focus\` to one crisp, action-oriented sentence starting with a concrete verb (e.g., Build, Implement, Validate, Configure, Debug, Stream, Test, Deploy — NEVER passive verbs like "Learn" or "Understand" in practical tracks).
    - Write every module rationale and milestone outcome in direct learner-facing language (e.g., "Build async FastAPI routes and return validated JSON"), never meta-teacher phrasing like "Introduce..." or "Teach how to...".
    - REAL-WORLD SETUP LESSONS: Local environment initialization, package/CLI installs, and cloud account/CLI auth steps are welcome when genuinely needed so the learner builds a real working setup; keep them concise (5-10m) and clearly describe the commands and expected verification output.
-   - LOGICAL DEPENDENCY ORDER: In testing modules, place mocking / dependency overrides BEFORE CI integration.`;
+   - LOGICAL DEPENDENCY ORDER: In testing modules, place mocking / dependency overrides BEFORE CI integration.
+4. Strict JSON Output Shape:
+   - Return ONE single top-level JSON object starting with '{' and ending with '}' containing title, subject, overallObjective, competencies, and milestones.
+   - NEVER return a top-level JSON array '[...]'.`;
 
   const prompt = `Architect the Pass-A Curriculum Outline for:
 - Subject: ${p.subject}

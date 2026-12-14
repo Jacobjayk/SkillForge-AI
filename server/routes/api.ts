@@ -4860,7 +4860,7 @@ def _sf_parse_http_input(expr):
     if not m:
         return None
     method = m.group(1).upper()
-    url_path = m.group(2).rstrip(".,;:'\\x22)\\]\`")
+    url_path = m.group(2).rstrip(".,;:'\\x22)]\`")
     rest = (m.group(3) or "").strip()
     body_raw = None
     if rest:

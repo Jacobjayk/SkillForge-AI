@@ -367,21 +367,43 @@ function buildSandboxEvaluationResult(params: {
     learnerCode
   );
 
+  const sanitizeOptionalIo = (value?: string): string | undefined => {
+    const trimmed = value?.trim();
+    if (!trimmed) return undefined;
+    const sanitized = sanitizeSandboxTextForLearner(
+      trimmed,
+      exercise.sandboxTestCode,
+      learnerCode
+    ).trim();
+    if (!sanitized || sanitized.includes('[private test harness redacted]')) {
+      return undefined;
+    }
+    return sanitized;
+  };
+
   const criterionResults: PracticeCriterionEvaluation[] =
     execResult.testResults.length > 0
-      ? execResult.testResults.map((t, idx) => ({
-          criterionId: `test-${idx + 1}`,
-          description: t.name,
-          met: t.passed ? 'full' : 'missed',
-          scorePercent: t.passed ? 100 : 0,
-          feedback: t.passed
-            ? `Passed in ${t.durationMs}ms.`
-            : sanitizeSandboxTextForLearner(
-                t.message || 'Assertion failed.',
-                exercise.sandboxTestCode,
-                learnerCode
-              ),
-        }))
+      ? execResult.testResults.map((t, idx) => {
+          const safeInput = sanitizeOptionalIo(t.input);
+          const safeExpected = sanitizeOptionalIo(t.expected);
+          const safeActual = sanitizeOptionalIo(t.actual);
+          return {
+            criterionId: `test-${idx + 1}`,
+            description: t.name,
+            met: t.passed ? 'full' : 'missed',
+            scorePercent: t.passed ? 100 : 0,
+            feedback: t.passed
+              ? `Passed in ${t.durationMs}ms.`
+              : sanitizeSandboxTextForLearner(
+                  t.message || 'Assertion failed.',
+                  exercise.sandboxTestCode,
+                  learnerCode
+                ),
+            ...(safeInput ? { input: safeInput } : {}),
+            ...(safeExpected ? { expected: safeExpected } : {}),
+            ...(safeActual ? { actual: safeActual } : {}),
+          };
+        })
       : exercise.rubricCriteria.map((c) => ({
           criterionId: c.id,
           description: c.description,

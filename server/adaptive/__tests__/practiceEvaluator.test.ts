@@ -295,3 +295,80 @@ test('evaluatePracticeSubmission honestly falls back to ai_advisory_unexecuted w
   assert.equal(res.sandboxSummary?.status, 'unavailable_runtime');
   assert.ok(res.feedbackSummary.toLowerCase().includes('not executed'));
 });
+
+test('sandbox code evaluation propagates sanitized input/expected/actual and omits private harness lines', async () => {
+  const secretToken = 'SECRET_PRIVATE_HARNESS_MARKER_991';
+  const pyEx = makeBaseExercise({
+    format: 'code_writing',
+    codeLanguage: 'python',
+    sandboxTestCode: `def check():\n    assert '${secretToken}' != ''\n`,
+    rubricCriteria: [
+      {
+        id: 'c-code',
+        description: 'Passes FastAPI tests',
+        weight: 100,
+        requiredForFullCredit: true,
+      },
+    ],
+  });
+
+  const res = await evaluatePracticeSubmission({
+    exercise: pyEx,
+    submission: { codeResponse: 'def greet(name: str):\n    return {"message": f"Hello, {name}!"}' },
+    subject: 'FastAPI',
+    attemptId: 'att-py-io',
+    sandboxRunner: async () => ({
+      id: 'exec-py-io',
+      submissionId: 'att-py-io',
+      language: 'python',
+      status: 'passed',
+      passed: true,
+      totalTests: 2,
+      passedTests: 2,
+      durationMs: 42,
+      timedOut: false,
+      stdout: '',
+      stderr: '',
+      testResults: [
+        {
+          name: 'Greet Alice',
+          passed: true,
+          durationMs: 20,
+          input: 'GET /greet/Alice',
+          expected: '{"message": "Hello, Alice!"}',
+          actual: '{"message": "Hello, Alice!"}',
+        },
+        {
+          name: 'Private check',
+          passed: true,
+          durationMs: 22,
+          input: `assert '${secretToken}' != ''`,
+          expected: 'hidden expectation',
+          actual: 'ok',
+        },
+      ],
+      sandboxIsolation: {
+        mode: 'dev_subprocess',
+        productionMultiTenantSafe: false,
+        separateProcess: true,
+        strippedEnv: true,
+        ephemeralWorkspaceCleaned: true,
+        networkGuardApplied: false,
+        timeoutMs: 5000,
+        maxOutputBytes: 65536,
+      },
+      executedAt: '2026-04-01T10:00:00.000Z',
+    }),
+  });
+
+  assert.equal(res.verificationMethod, 'sandbox_execution');
+  assert.equal(res.criterionResults.length, 2);
+  assert.equal(res.criterionResults[0].input, 'GET /greet/Alice');
+  assert.equal(res.criterionResults[0].expected, '{"message": "Hello, Alice!"}');
+  assert.equal(res.criterionResults[0].actual, '{"message": "Hello, Alice!"}');
+
+  // Private harness line in testResults[1].input must be omitted rather than leaked
+  assert.equal(res.criterionResults[1].input, undefined);
+  assert.equal(res.criterionResults[1].expected, 'hidden expectation');
+  assert.equal(res.criterionResults[1].actual, 'ok');
+});

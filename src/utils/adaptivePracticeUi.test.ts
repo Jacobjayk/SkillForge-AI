@@ -2,6 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import type { PracticeSessionPublic } from '../../shared/types';
 import {
+  buildSubmittedSandboxTestResults,
   formatPracticeAssistanceLabel,
   formatPracticeFormatLabel,
   formatPracticeModeLabel,
@@ -319,4 +320,123 @@ test('resolveChallengeEditorState handles initial entry, submitted lock + draft 
   assert.equal(state4.isLockedSubmitted, false);
   assert.equal(state4.isReadOnly, true);
   assert.ok(state4.initialCode.includes('"ts": "now"'));
+});
+
+test('buildSubmittedSandboxTestResults cross-links historical FastAPI checks and preserves explicit/failing I/O', () => {
+  // 1. Historical passing FastAPI attempt (only "Passed in Xms." saved) matches public checks
+  const passedResults = buildSubmittedSandboxTestResults({
+    criterionResults: [
+      {
+        criterionId: 'test-1',
+        description: 'Greet Alice',
+        met: 'full',
+        scorePercent: 100,
+        feedback: 'Passed in 56ms.',
+      },
+      {
+        criterionId: 'test-2',
+        description: 'Greet Bob',
+        met: 'full',
+        scorePercent: 100,
+        feedback: 'Passed in 3ms.',
+      },
+    ],
+    visibleChecks: [
+      {
+        id: 'vc-1',
+        label: 'GET /greet/Alice',
+        input: 'GET /greet/Alice',
+        expectedOutput: '{"message": "Hello, Alice!"}',
+      },
+      {
+        id: 'vc-2',
+        label: 'GET /greet/Bob',
+        input: 'GET /greet/Bob',
+        expectedOutput: '{"message": "Hello, Bob!"}',
+      },
+    ],
+  });
+  assert.equal(passedResults.length, 2);
+  assert.equal(passedResults[0].input, 'GET /greet/Alice');
+  assert.equal(passedResults[0].expected, '{"message": "Hello, Alice!"}');
+  assert.equal(passedResults[0].actual, '{"message": "Hello, Alice!"}');
+  assert.equal(passedResults[0].durationMs, 56);
+  assert.equal(passedResults[1].input, 'GET /greet/Bob');
+  assert.equal(passedResults[1].expected, '{"message": "Hello, Bob!"}');
+  assert.equal(passedResults[1].actual, '{"message": "Hello, Bob!"}');
+
+  // 2. Failing assertion extracts expected and actual from feedback
+  const failedResults = buildSubmittedSandboxTestResults({
+    criterionResults: [
+      {
+        criterionId: 'test-1',
+        description: 'Greet Alice',
+        met: 'missed',
+        scorePercent: 0,
+        feedback:
+          'AssertionError: Expected {"message": "Hello, Alice!"}, got {"message": "Hello, {name}!"}',
+      },
+    ],
+    visibleChecks: [
+      {
+        id: 'vc-1',
+        label: 'GET /greet/Alice',
+        input: 'GET /greet/Alice',
+        expectedOutput: '{"message": "Hello, Alice!"}',
+      },
+    ],
+  });
+  assert.equal(failedResults[0].passed, false);
+  assert.equal(failedResults[0].input, 'GET /greet/Alice');
+  assert.equal(failedResults[0].expected, '{"message": "Hello, Alice!"}');
+  assert.equal(failedResults[0].actual, '{"message": "Hello, {name}!"}');
+
+  // 3. Explicit server-provided fields override inferred values
+  const explicitResults = buildSubmittedSandboxTestResults({
+    criterionResults: [
+      {
+        criterionId: 'test-1',
+        description: 'Greet Alice',
+        met: 'full',
+        scorePercent: 100,
+        feedback: 'Passed in 12ms.',
+        input: 'GET /greet/Alice?v=2',
+        expected: '{"message": "Hello, Alice!", "v": 2}',
+        actual: '{"message": "Hello, Alice!", "v": 2}',
+      },
+    ],
+    visibleChecks: [
+      {
+        id: 'vc-1',
+        label: 'GET /greet/Alice',
+        input: 'GET /greet/Alice',
+        expectedOutput: '{"message": "Hello, Alice!"}',
+      },
+    ],
+  });
+  assert.equal(explicitResults[0].input, 'GET /greet/Alice?v=2');
+  assert.equal(
+    explicitResults[0].expected,
+    '{"message": "Hello, Alice!", "v": 2}'
+  );
+  assert.equal(
+    explicitResults[0].actual,
+    '{"message": "Hello, Alice!", "v": 2}'
+  );
+
+  // 4. Passing attempt with no matching public checks leaves I/O undefined
+  const unlinkedResults = buildSubmittedSandboxTestResults({
+    criterionResults: [
+      {
+        criterionId: 'test-1',
+        description: 'Handles custom edge case',
+        met: 'full',
+        scorePercent: 100,
+        feedback: 'Passed in 4ms.',
+      },
+    ],
+  });
+  assert.equal(unlinkedResults[0].input, undefined);
+  assert.equal(unlinkedResults[0].expected, undefined);
+  assert.equal(unlinkedResults[0].actual, undefined);
 });

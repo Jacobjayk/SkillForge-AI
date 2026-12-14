@@ -34,6 +34,7 @@ import type {
   PracticeSubmissionPayload,
 } from '../../../shared/types';
 import {
+  buildSubmittedSandboxTestResults,
   extractStarterCodeAndCleanPrompt,
   formatPracticeAssistanceLabel,
   formatPracticeFormatLabel,
@@ -349,7 +350,12 @@ export function LessonChallengeSection({
       return existing;
     }
     if (activeEditorLanguage === 'python') {
-      const inferred = inferPublicFastApiHttpFixtures(exercise, activeEditorCode);
+      const sourceForInference =
+        activeEditorCode ||
+        viewedAttempt?.submission.codeResponse ||
+        exercise.starterCode ||
+        '';
+      const inferred = inferPublicFastApiHttpFixtures(exercise, sourceForInference);
       if (inferred.length > 0) {
         return inferred.map((fx) => ({
           id: fx.id,
@@ -365,16 +371,10 @@ export function LessonChallengeSection({
   const submittedTestResults: ExecutionTestCaseResult[] =
     viewedAttempt?.evaluation.verificationMethod === 'sandbox_execution' &&
     viewedAttempt.evaluation.criterionResults.length > 0
-      ? viewedAttempt.evaluation.criterionResults.map((cr) => {
-          const msMatch = cr.feedback.match(/\b(\d+)\s*ms\b/i);
-          return {
-            id: cr.criterionId,
-            name: cr.description,
-            passed: cr.met === 'full',
-            status: cr.met === 'full' ? 'passed' : 'failed',
-            ...(cr.feedback ? { message: cr.feedback } : {}),
-            durationMs: msMatch ? Number(msMatch[1]) : 0,
-          };
+      ? buildSubmittedSandboxTestResults({
+          criterionResults: viewedAttempt.evaluation.criterionResults,
+          visibleChecks: displayVisibleChecks,
+          publicExamples: exercise?.publicExamples,
         })
       : [];
 

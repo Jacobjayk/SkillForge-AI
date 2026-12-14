@@ -1749,6 +1749,9 @@ export interface PracticeCriterionEvaluation {
   met: 'full' | 'partial' | 'missed';
   scorePercent: number;
   feedback: string;
+  input?: string;
+  expected?: string;
+  actual?: string;
 }
 
 export interface PracticeDetectedMisconception {

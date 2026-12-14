@@ -1,11 +1,15 @@
 import type {
+  ChallengeExpectedExample,
+  ChallengeVisibleCheck,
   PracticeAssistanceLevel,
+  PracticeCriterionEvaluation,
   PracticeExerciseFormat,
   PracticeMode,
   PracticeOutcome,
   PracticeSessionPublic,
   PracticeVerificationMethod,
 } from '../../shared/types';
+import type { ExecutionTestCaseResult } from '../../shared/executionContract';
 import {
   extractStarterCodeAndCleanPrompt,
   splitStructuredCriteria,
@@ -355,6 +359,202 @@ export function resolveChallengeEditorState(params: {
     latestOutcome: latestSameChallengeAttempt?.evaluation.outcome ?? null,
     primaryActionLabel: 'Submit',
   };
+}
+
+interface PublicRefCheck {
+  label: string;
+  input?: string;
+  expectedOutput?: string;
+}
+
+const GENERIC_CHECK_TOKENS = new Set([
+  'test',
+  'get',
+  'post',
+  'put',
+  'delete',
+  'patch',
+  'check',
+  'case',
+  'returns',
+  'return',
+  'endpoint',
+  'route',
+  'function',
+  'valid',
+  'invalid',
+  'with',
+  'for',
+  'the',
+  'and',
+  'should',
+  'pass',
+  'passes',
+  'passed',
+  'status',
+  'response',
+  'http',
+  'json',
+  'call',
+]);
+
+function extractDistinctiveTokens(text: string): string[] {
+  return (text.toLowerCase().match(/[a-z0-9_]+/g) ?? []).filter(
+    (tok) => tok.length >= 2 && !GENERIC_CHECK_TOKENS.has(tok)
+  );
+}
+
+function parseActualAndExpectedFromFeedback(feedback: string): {
+  actual?: string;
+  expected?: string;
+} {
+  const trimmed = feedback.trim();
+  if (!trimmed) return {};
+
+  const expectedGot = trimmed.match(
+    /expected\s+(.+?)(?:,\s*|\s+but\s+)got\s+(.+?)(?:\.?$)/i
+  );
+  if (expectedGot) {
+    return {
+      expected: expectedGot[1]?.trim() || undefined,
+      actual: expectedGot[2]?.trim() || undefined,
+    };
+  }
+
+  const assertionNeq = trimmed.match(
+    /AssertionError:\s*(.+?)\s*!=\s*(.+?)(?:\.?$)/i
+  );
+  if (assertionNeq) {
+    return {
+      actual: assertionNeq[1]?.trim() || undefined,
+      expected: assertionNeq[2]?.trim() || undefined,
+    };
+  }
+
+  const gotOnly = trimmed.match(/\b(?:got|actual)\s*[:=]?\s*(.+?)(?:\.?$)/i);
+  if (gotOnly) {
+    return {
+      actual: gotOnly[1]?.trim() || undefined,
+    };
+  }
+
+  return {};
+}
+
+/**
+ * Maps persisted sandbox criterion evaluations onto `ExecutionTestCaseResult`
+ * cards, cross-linking missing `input`, `expected`, and `actual` fields against
+ * learner-visible checks/examples without ever touching private assertions.
+ */
+export function buildSubmittedSandboxTestResults(params: {
+  criterionResults: PracticeCriterionEvaluation[];
+  visibleChecks?: ChallengeVisibleCheck[];
+  publicExamples?: ChallengeExpectedExample[];
+}): ExecutionTestCaseResult[] {
+  const { criterionResults, visibleChecks = [], publicExamples = [] } = params;
+  if (criterionResults.length === 0) return [];
+
+  const fromVisible: PublicRefCheck[] = visibleChecks
+    .filter((vc) => Boolean(vc.input?.trim() || vc.expectedOutput?.trim()))
+    .map((vc) => ({
+      label: vc.label?.trim() || vc.input?.trim() || '',
+      input: vc.input?.trim() || undefined,
+      expectedOutput: vc.expectedOutput?.trim() || undefined,
+    }));
+
+  const refChecks: PublicRefCheck[] =
+    fromVisible.length > 0
+      ? fromVisible
+      : publicExamples
+          .filter((ex) => Boolean(ex.input?.trim() || ex.output?.trim()))
+          .map((ex) => ({
+            label: ex.input?.trim() || ex.output?.trim() || '',
+            input: ex.input?.trim() || undefined,
+            expectedOutput: ex.output?.trim() || undefined,
+          }));
+
+  const usedRefIndices = new Set<number>();
+
+  return criterionResults.map((cr, idx) => {
+    const msMatch = cr.feedback.match(/\b(\d+)\s*ms\b/i);
+    const passed = cr.met === 'full';
+    const descNorm = cr.description.trim().toLowerCase();
+    const descTokens = new Set(extractDistinctiveTokens(cr.description));
+
+    let matchedIdx = -1;
+
+    // Priority 1: exact normalized label/input match
+    if (descNorm.length > 0) {
+      matchedIdx = refChecks.findIndex((ref, rIdx) => {
+        if (usedRefIndices.has(rIdx)) return false;
+        const labelNorm = ref.label.trim().toLowerCase();
+        const inputNorm = (ref.input ?? '').trim().toLowerCase();
+        return descNorm === labelNorm || (inputNorm.length > 0 && descNorm === inputNorm);
+      });
+    }
+
+    // Priority 2: highest distinctive-token overlap (e.g. "Greet Alice" <-> "GET /greet/Alice")
+    if (matchedIdx === -1 && descTokens.size > 0) {
+      let bestScore = 0;
+      refChecks.forEach((ref, rIdx) => {
+        if (usedRefIndices.has(rIdx)) return;
+        const refTokens = new Set(
+          extractDistinctiveTokens(
+            `${ref.label} ${ref.input ?? ''} ${ref.expectedOutput ?? ''}`
+          )
+        );
+        let overlap = 0;
+        descTokens.forEach((tok) => {
+          if (refTokens.has(tok)) overlap += 1;
+        });
+        if (overlap > bestScore) {
+          bestScore = overlap;
+          matchedIdx = rIdx;
+        }
+      });
+    }
+
+    // Priority 3: 1:1 positional match when counts align
+    if (
+      matchedIdx === -1 &&
+      criterionResults.length === refChecks.length &&
+      !usedRefIndices.has(idx)
+    ) {
+      matchedIdx = idx;
+    }
+
+    if (matchedIdx >= 0) {
+      usedRefIndices.add(matchedIdx);
+    }
+    const matchedRef = matchedIdx >= 0 ? refChecks[matchedIdx] : undefined;
+
+    const feedbackIo = !passed
+      ? parseActualAndExpectedFromFeedback(cr.feedback)
+      : {};
+
+    const input = cr.input?.trim() || matchedRef?.input || undefined;
+    const expected =
+      cr.expected?.trim() ||
+      matchedRef?.expectedOutput ||
+      feedbackIo.expected ||
+      undefined;
+    const actual =
+      cr.actual?.trim() ||
+      feedbackIo.actual ||
+      (passed && expected !== undefined ? expected : undefined);
+
+    return {
+      id: cr.criterionId,
+      name: cr.description,
+      passed,
+      status: passed ? 'passed' : 'failed',
+      ...(input !== undefined ? { input } : {}),
+      ...(expected !== undefined ? { expected } : {}),
+      ...(actual !== undefined ? { actual } : {}),
+      ...(cr.feedback ? { message: cr.feedback } : {}),
+      durationMs: msMatch ? Number(msMatch[1]) : 0,
+    };
+  });
 }
 
 export { extractStarterCodeAndCleanPrompt, splitStructuredCriteria };

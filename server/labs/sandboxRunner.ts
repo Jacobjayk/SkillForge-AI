@@ -871,15 +871,27 @@ const results = [];
 for (const t of (typeof tests !== 'undefined' ? tests : [])) {
   const t0 = Date.now();
   try {
-    t.fn();
-    results.push({ name: t.name, passed: true, durationMs: Date.now() - t0 });
+    const meta = t.fn();
+    const entry = { name: t.name, passed: true, durationMs: Date.now() - t0 };
+    if (meta && typeof meta === 'object' && !Array.isArray(meta)) {
+      for (const k of ['input', 'expected', 'actual']) {
+        if (meta[k] !== undefined && meta[k] !== null) entry[k] = String(meta[k]);
+      }
+    }
+    results.push(entry);
   } catch (err) {
-    results.push({
+    const entry = {
       name: t.name,
       passed: false,
       message: err && err.message ? err.message : String(err),
       durationMs: Date.now() - t0,
-    });
+    };
+    if (err && typeof err === 'object') {
+      for (const k of ['input', 'expected', 'actual']) {
+        if (err[k] !== undefined && err[k] !== null) entry[k] = String(err[k]);
+      }
+    }
+    results.push(entry);
   }
 }
 console.log('${RESULT_MARKER}' + JSON.stringify(results));
@@ -895,19 +907,37 @@ if (results.length === 0 || results.some((r) => !r.passed)) process.exitCode = 1
     } else if (params.language === 'typescript') {
       const driverCode = `
 ${params.harnessCode}
-const results: Array<{ name: string; passed: boolean; message?: string; durationMs: number }> = [];
+const results: Array<{ name: string; passed: boolean; message?: string; input?: string; expected?: string; actual?: string; durationMs: number }> = [];
 for (const t of tests) {
   const t0 = Date.now();
   try {
-    t.fn();
-    results.push({ name: t.name, passed: true, durationMs: Date.now() - t0 });
+    const meta: unknown = t.fn();
+    const entry: { name: string; passed: boolean; input?: string; expected?: string; actual?: string; durationMs: number } = {
+      name: t.name,
+      passed: true,
+      durationMs: Date.now() - t0,
+    };
+    if (meta && typeof meta === 'object' && !Array.isArray(meta)) {
+      const record = meta as Record<string, unknown>;
+      for (const k of ['input', 'expected', 'actual'] as const) {
+        if (record[k] !== undefined && record[k] !== null) entry[k] = String(record[k]);
+      }
+    }
+    results.push(entry);
   } catch (err) {
-    results.push({
+    const entry: { name: string; passed: boolean; message?: string; input?: string; expected?: string; actual?: string; durationMs: number } = {
       name: t.name,
       passed: false,
       message: err instanceof Error ? err.message : String(err),
       durationMs: Date.now() - t0,
-    });
+    };
+    if (err && typeof err === 'object') {
+      const record = err as Record<string, unknown>;
+      for (const k of ['input', 'expected', 'actual'] as const) {
+        if (record[k] !== undefined && record[k] !== null) entry[k] = String(record[k]);
+      }
+    }
+    results.push(entry);
   }
 }
 console.log('${RESULT_MARKER}' + JSON.stringify(results));

@@ -30,18 +30,36 @@ import {
   type ClassroomOrchestratorIntent,
   resolveLessonTargetForRecommendation,
 } from './utils/orchestratorUi';
+import {
+  buildNavigationUrl,
+  clearNavigationStateStorage,
+  loadInitialNavigationState,
+  parseNavigationStateFromSearch,
+  sanitizeNavigationStateForWorkspace,
+  saveNavigationStateToStorage,
+} from './utils/navigationState';
 import { classifyScheduleStatus } from './utils/retention';
 
 export default function App() {
   const { firebaseUser, authReady, signOut } = useAuth();
   const prevUidRef = useRef<string | null | undefined>(undefined);
+  const initialNavRef = useRef<ReturnType<typeof loadInitialNavigationState> | null>(
+    null
+  );
+  if (initialNavRef.current === null) {
+    initialNavRef.current = loadInitialNavigationState();
+  }
+  const initialNav = initialNavRef.current;
+
+  const isPopstateSyncRef = useRef(false);
+  const hasMountedNavRef = useRef(false);
 
   const [workspace, setWorkspace] = useState<WorkspaceSnapshot | null>(null);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
   const [actionError, setActionError] = useState<string | null>(null);
 
-  const [activeSection, setActiveSection] = useState<NavSection>('dashboard');
+  const [activeSection, setActiveSection] = useState<NavSection>(initialNav.section);
   const [architectOpen, setArchitectOpen] = useState(false);
   const [architectPrompt, setArchitectPrompt] = useState('');
   const [architectDraftPath, setArchitectDraftPath] = useState<LearningPath | null>(null);
@@ -51,9 +69,13 @@ export default function App() {
     null
   );
 
-  const [selectedPathId, setSelectedPathId] = useState<string | null>(null);
-  const [selectedModuleId, setSelectedModuleId] = useState<string | null>(null);
-  const [selectedLessonId, setSelectedLessonId] = useState<string | null>(null);
+  const [selectedPathId, setSelectedPathId] = useState<string | null>(initialNav.pathId);
+  const [selectedModuleId, setSelectedModuleId] = useState<string | null>(
+    initialNav.moduleId
+  );
+  const [selectedLessonId, setSelectedLessonId] = useState<string | null>(
+    initialNav.lessonId
+  );
   const [assessmentPreset, setAssessmentPreset] =
     useState<AssessmentLaunchPreset | null>(null);
   const [classroomIntent, setClassroomIntent] =
@@ -90,9 +112,85 @@ export default function App() {
     }
     if (prevUidRef.current !== currentUid) {
       prevUidRef.current = currentUid;
+      if (currentUid === null) {
+        clearNavigationStateStorage();
+      }
       loadWorkspace();
     }
   }, [authReady, firebaseUser?.uid, loadWorkspace]);
+
+  // Restore navigation state on browser Back/Forward
+  useEffect(() => {
+    const handlePopState = () => {
+      const parsed = parseNavigationStateFromSearch(window.location.search) ?? {
+        section: 'dashboard' as NavSection,
+        pathId: null,
+        moduleId: null,
+        lessonId: null,
+      };
+      isPopstateSyncRef.current = true;
+      setActiveSection(parsed.section);
+      setSelectedPathId(parsed.pathId);
+      setSelectedModuleId(parsed.moduleId);
+      setSelectedLessonId(parsed.lessonId);
+    };
+    window.addEventListener('popstate', handlePopState);
+    return () => window.removeEventListener('popstate', handlePopState);
+  }, []);
+
+  // Keep URL query parameters and localStorage synchronized with active view/lesson
+  useEffect(() => {
+    const nextState = {
+      section: activeSection,
+      pathId: selectedPathId,
+      moduleId: selectedModuleId,
+      lessonId: selectedLessonId,
+    };
+    saveNavigationStateToStorage(nextState);
+
+    const nextUrl = buildNavigationUrl(nextState, window.location.pathname);
+    const currentUrl = `${window.location.pathname}${window.location.search}`;
+
+    if (isPopstateSyncRef.current) {
+      isPopstateSyncRef.current = false;
+      return;
+    }
+
+    if (!hasMountedNavRef.current) {
+      hasMountedNavRef.current = true;
+      if (nextUrl !== currentUrl) {
+        window.history.replaceState(null, '', nextUrl);
+      }
+      return;
+    }
+
+    if (nextUrl !== currentUrl) {
+      window.history.pushState(null, '', nextUrl);
+    }
+  }, [activeSection, selectedPathId, selectedModuleId, selectedLessonId]);
+
+  // Drop stale path/module/lesson selections if they no longer exist in workspace
+  useEffect(() => {
+    if (!workspace) return;
+    const sanitized = sanitizeNavigationStateForWorkspace(
+      {
+        section: activeSection,
+        pathId: selectedPathId,
+        moduleId: selectedModuleId,
+        lessonId: selectedLessonId,
+      },
+      workspace
+    );
+    if (sanitized.pathId !== selectedPathId) {
+      setSelectedPathId(sanitized.pathId);
+    }
+    if (sanitized.moduleId !== selectedModuleId) {
+      setSelectedModuleId(sanitized.moduleId);
+    }
+    if (sanitized.lessonId !== selectedLessonId) {
+      setSelectedLessonId(sanitized.lessonId);
+    }
+  }, [workspace, activeSection, selectedPathId, selectedModuleId, selectedLessonId]);
 
   const canAccessReviews = Boolean(
     workspace?.capabilities?.isReviewer || workspace?.capabilities?.isAdmin

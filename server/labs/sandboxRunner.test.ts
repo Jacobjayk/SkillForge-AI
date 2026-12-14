@@ -399,3 +399,34 @@ test('normalizeSandboxHarnessCode fixes double-escaped AI harnesses without alte
     assert.equal(res.totalTests, 1);
   }
 });
+
+test('sandboxRunner aliases common learner module names like student_code to solution', async () => {
+  // JS/TS alias rewriting
+  const jsRewritten = normalizeSandboxHarnessCode(
+    `const mod = require('./student_code');\nconst tests = [{ name: 'ok', fn: () => {} }];`,
+    'javascript'
+  );
+  assert.ok(jsRewritten.includes(`require('./solution')`));
+
+  const tsRewritten = normalizeSandboxHarnessCode(
+    `import { greet } from './user_code.ts';`,
+    'typescript'
+  );
+  assert.ok(tsRewritten.includes(`from './solution.ts'`));
+
+  // Python `import student_code` / `from student_code import ...` alias
+  const { detectRuntimeCapabilities } = await import('./exercises');
+  if (detectRuntimeCapabilities().python.supported) {
+    const res = await executePracticeCodeInSandbox({
+      submissionId: 'sub-py-alias',
+      language: 'python',
+      learnerCode: 'def hello():\n    return {"message": "Hello, World!"}\n',
+      harnessCode:
+        'import student_code\nfrom student_code import hello\n\nTESTS = [("uses student_code alias", lambda: None if student_code.hello() == {"message": "Hello, World!"} and hello()["message"] == "Hello, World!" else (_ for _ in ()).throw(AssertionError("mismatch")))]',
+      allowDevSubprocessInTest: true,
+    });
+    assert.equal(res.passed, true);
+    assert.equal(res.passedTests, 1);
+    assert.equal(res.totalTests, 1);
+  }
+});

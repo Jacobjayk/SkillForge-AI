@@ -243,13 +243,14 @@ export interface ResolvedChallengeEditorState {
   initialOptions: string[];
   attemptNumber: number;
   latestOutcome: PracticeOutcome | null;
-  primaryActionLabel: 'Submit' | 'Edit & Retry';
+  primaryActionLabel: 'Submit';
 }
 
 /**
  * Resolves the authoritative editor lock, initial draft content, and action label
- * for a lesson challenge across initial entry, submission lock, Edit & Retry,
+ * for a lesson challenge across initial entry, resubmission edits,
  * browser refresh, and navigating away/returning.
+ * Submitted challenges remain directly editable without requiring an Edit & Retry unlock click.
  */
 export function resolveChallengeEditorState(params: {
   session: PracticeSessionPublic | null;
@@ -287,70 +288,46 @@ export function resolveChallengeEditorState(params: {
     matchingAttempts[matchingAttempts.length - 1] ??
     null;
 
-  const isLockedSubmitted = Boolean(session.currentExerciseSubmitted);
-  const isReadOnly = isLockedSubmitted || busy;
-  const isRetryAttempt = /-retry-\d+$/.test(exercise.id);
+  const isLockedSubmitted = false;
+  const isReadOnly = busy;
+  const hasSubmittedAttempt = Boolean(
+    session.currentExerciseSubmitted || latestSameChallengeAttempt
+  );
 
   const starter = exercise.starterCode ?? '';
-
-  if (isLockedSubmitted) {
-    return {
-      isLockedSubmitted: true,
-      isReadOnly,
-      initialCode:
-        latestSameChallengeAttempt?.submission.codeResponse ??
-        (savedDraft?.code && savedDraft.code.trim().length > 0
-          ? savedDraft.code
-          : starter),
-      initialText:
-        latestSameChallengeAttempt?.submission.textResponse ??
-        savedDraft?.text ??
-        '',
-      initialNumeric:
-        latestSameChallengeAttempt?.submission.numericResponse ??
-        savedDraft?.numeric ??
-        '',
-      initialOptions:
-        latestSameChallengeAttempt?.submission.selectedOptionIds ??
-        savedDraft?.options ??
-        [],
-      attemptNumber: Math.max(1, matchingAttempts.length || session.attempts.length),
-      latestOutcome: latestSameChallengeAttempt?.evaluation.outcome ?? null,
-      primaryActionLabel: 'Edit & Retry',
-    };
-  }
 
   const restoredCode =
     savedDraft?.code && savedDraft.code.trim().length > 0
       ? savedDraft.code
-      : isRetryAttempt && latestSameChallengeAttempt?.submission.codeResponse
+      : hasSubmittedAttempt && latestSameChallengeAttempt?.submission.codeResponse
         ? latestSameChallengeAttempt.submission.codeResponse
         : starter;
 
   const restoredText =
     savedDraft?.text && savedDraft.text.trim().length > 0
       ? savedDraft.text
-      : isRetryAttempt && latestSameChallengeAttempt?.submission.textResponse
+      : hasSubmittedAttempt && latestSameChallengeAttempt?.submission.textResponse
         ? latestSameChallengeAttempt.submission.textResponse
         : '';
 
   const restoredNumeric =
     savedDraft?.numeric && savedDraft.numeric.trim().length > 0
       ? savedDraft.numeric
-      : isRetryAttempt && latestSameChallengeAttempt?.submission.numericResponse
+      : hasSubmittedAttempt &&
+          latestSameChallengeAttempt?.submission.numericResponse
         ? latestSameChallengeAttempt.submission.numericResponse
         : '';
 
   const restoredOptions =
     savedDraft?.options && savedDraft.options.length > 0
       ? savedDraft.options
-      : isRetryAttempt &&
+      : hasSubmittedAttempt &&
           latestSameChallengeAttempt?.submission.selectedOptionIds
         ? latestSameChallengeAttempt.submission.selectedOptionIds
         : [];
 
   return {
-    isLockedSubmitted: false,
+    isLockedSubmitted,
     isReadOnly,
     initialCode: restoredCode,
     initialText: restoredText,
@@ -556,6 +533,17 @@ export function buildSubmittedSandboxTestResults(params: {
       durationMs: msMatch ? Number(msMatch[1]) : 0,
     };
   });
+}
+
+export function formatReferenceCode(raw: string): string {
+  const trimmed = raw ?? '';
+  if (!trimmed.includes('\n') && (trimmed.includes('\\n') || trimmed.includes('\\r\\n'))) {
+    return trimmed
+      .replace(/\\r\\n/g, '\n')
+      .replace(/\\n/g, '\n')
+      .replace(/\\t/g, '    ');
+  }
+  return trimmed;
 }
 
 export function shouldDiscardExecutionResult(params: {

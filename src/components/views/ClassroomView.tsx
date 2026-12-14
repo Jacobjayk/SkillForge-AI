@@ -887,9 +887,20 @@ export function ClassroomView({
     setPracticeError(null);
     setPracticeConflictError(false);
     try {
-      const result = await apiClient.submitPracticeAnswer(practiceSession.id, {
+      let targetSession = practiceSession;
+      if (targetSession.currentExerciseSubmitted) {
+        const unlocked = await apiClient.nextPracticeExercise(targetSession.id, {
+          retryCurrent: true,
+          expectedVersion: targetSession.version,
+          clientRequestId: makePracticeClientRequestId('pretry'),
+        });
+        targetSession = unlocked.session;
+        upsertPracticeSessionState(targetSession);
+      }
+
+      const result = await apiClient.submitPracticeAnswer(targetSession.id, {
         submission,
-        expectedVersion: practiceSession.version,
+        expectedVersion: targetSession.version,
         clientRequestId: makePracticeClientRequestId('psubmit'),
       });
       upsertPracticeSessionState(result.session);

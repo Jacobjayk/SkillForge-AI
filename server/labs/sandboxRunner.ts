@@ -895,6 +895,14 @@ export function normalizeSandboxHarnessCode(
     }
   }
 
+  if (language === 'javascript' || language === 'typescript') {
+    const aliasPattern =
+      /(\bfrom\s+['"]|\brequire\s*\(\s*['"])\.\/(?:student_code|submission|user_code|learner_code|main|app|answer|exercise)(\.(?:[cm]?js|tsx?))?(['"])/g;
+    out = out.replace(aliasPattern, (_full, prefix, ext = '', quote) => {
+      return `${prefix}./solution${ext}${quote}`;
+    });
+  }
+
   return out;
 }
 
@@ -1125,6 +1133,12 @@ try:
     resource.setrlimit(resource.RLIMIT_FSIZE, (1024 * 1024, 1024 * 1024))
 except Exception:
     pass
+
+import importlib, importlib.util
+_sf_sol = importlib.import_module("solution")
+for _sf_alias in ("student_code", "submission", "user_code", "learner_code", "main", "app", "answer", "exercise"):
+    if _sf_alias not in sys.modules and importlib.util.find_spec(_sf_alias) is None:
+        sys.modules[_sf_alias] = _sf_sol
 
 ${normalizedHarnessCode}
 

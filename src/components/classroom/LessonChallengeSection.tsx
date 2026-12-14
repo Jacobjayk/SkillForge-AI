@@ -39,6 +39,7 @@ import {
   formatPracticeAssistanceLabel,
   formatPracticeFormatLabel,
   formatPracticeOutcomeLabel,
+  formatReferenceCode,
   formatVerificationMethodLabel,
   getPracticeActionState,
   isCodePracticeFormat,
@@ -295,7 +296,7 @@ export function LessonChallengeSection({
 
   // Persist draft automatically while editing
   useEffect(() => {
-    if (!draftKey || !exercise || session?.currentExerciseSubmitted) return;
+    if (!draftKey || !exercise) return;
     const hasContent =
       selectedOptionIds.length > 0 ||
       numericDraft.trim().length > 0 ||
@@ -312,7 +313,6 @@ export function LessonChallengeSection({
   }, [
     draftKey,
     exercise,
-    session?.currentExerciseSubmitted,
     selectedOptionIds,
     numericDraft,
     textDraft,
@@ -434,8 +434,10 @@ export function LessonChallengeSection({
         }
       : null;
 
+  const canEditSession = Boolean(exercise && session?.status === 'active' && !busy);
+
   const canSubmit = (() => {
-    if (!exercise || !actions.canSubmit || busy) return false;
+    if (!canEditSession || !exercise) return false;
     if (isObjectivePracticeFormat(exercise.format)) {
       return selectedOptionIds.length > 0;
     }
@@ -449,7 +451,7 @@ export function LessonChallengeSection({
   })();
 
   const handleToggleOption = (optionId: string) => {
-    if (!exercise || !actions.canSubmit || busy) return;
+    if (!exercise || !canEditSession) return;
     if (exercise.format === 'multiple_choice') {
       setSelectedOptionIds([optionId]);
     } else {
@@ -828,7 +830,7 @@ export function LessonChallengeSection({
             </summary>
             <div className="mt-2 space-y-2 text-xs text-slate-300">
               <pre className="p-2.5 rounded bg-[#0B0E14] border border-white/10 font-mono whitespace-pre-wrap overflow-x-auto">
-                {exercise.workedSolution.referenceSolution}
+                {formatReferenceCode(exercise.workedSolution.referenceSolution)}
               </pre>
               <p className="text-slate-400">
                 {exercise.workedSolution.explanation}
@@ -839,25 +841,7 @@ export function LessonChallengeSection({
       </div>
     ) : null;
 
-  const submissionBanner: CodeSubmissionBanner | null =
-    editorState.isLockedSubmitted && exercise
-      ? {
-          attemptNumber: editorState.attemptNumber,
-          outcomeLabel: editorState.latestOutcome
-            ? formatPracticeOutcomeLabel(editorState.latestOutcome)
-            : 'Submitted',
-          outcomeTone:
-            editorState.latestOutcome === 'correct'
-              ? 'success'
-              : editorState.latestOutcome === 'partially_correct'
-                ? 'warning'
-                : editorState.latestOutcome === 'ambiguous'
-                  ? 'info'
-                  : 'error',
-          onEditAndRetry: onRetryChallenge,
-          retrying: busyAction === 'next',
-        }
-      : null;
+  const submissionBanner = null;
 
   const cleanCriteria = exercise
     ? splitStructuredCriteria(
@@ -1004,16 +988,10 @@ export function LessonChallengeSection({
               setTerminalOutput(null);
               if (draftKey) clearDraft(draftKey);
             }}
-            onSubmitCode={() => {
-              if (actions.canSubmit) {
-                void handleSubmit();
-              } else if (session.currentExerciseSubmitted) {
-                onRetryChallenge();
-              }
-            }}
+            onSubmitCode={() => void handleSubmit()}
             submittingCode={busyAction === 'submit' || busyAction === 'next'}
-            submitDisabled={actions.canSubmit ? !canSubmit || busy : busy}
-            submitLabel={editorState.primaryActionLabel}
+            submitDisabled={!canSubmit || busy}
+            submitLabel="Submit"
             testCriteria={cleanCriteria}
             visibleChecks={displayVisibleChecks}
             expectedExamples={exercise.publicExamples ?? exercise.expectedExamples}
@@ -1255,28 +1233,6 @@ export function LessonChallengeSection({
             </div>
           )}
 
-          {submissionBanner && !isCodePracticeFormat(exercise.format) && !useCodeEditorForText && (
-            <div
-              data-testid="challenge-submission-banner"
-              className="p-3 rounded-lg border border-blue-500/30 bg-blue-500/8 flex flex-wrap items-center justify-between gap-2 text-xs text-slate-200"
-            >
-              <span>
-                <strong>
-                  Attempt #{submissionBanner.attemptNumber} submitted ({submissionBanner.outcomeLabel})
-                </strong>{' '}
-                — Inputs are locked to preserve your attempt history.
-              </span>
-              <button
-                type="button"
-                disabled={busy}
-                onClick={onRetryChallenge}
-                className="px-2.5 py-1 rounded-md bg-blue-600 hover:bg-blue-500 disabled:opacity-50 text-white text-[11px] font-semibold"
-              >
-                Edit &amp; Retry
-              </button>
-            </div>
-          )}
-
           {/* Format-Specific Answer Editor */}
           <div className="space-y-3">
             {isObjectivePracticeFormat(exercise.format) && exercise.options ? (
@@ -1316,7 +1272,7 @@ export function LessonChallengeSection({
                         type="button"
                         role={exercise.format === 'multiple_choice' ? 'radio' : 'checkbox'}
                         aria-checked={selected}
-                        disabled={!actions.canSubmit || busy}
+                        disabled={!canEditSession}
                         onClick={() => handleToggleOption(opt.id)}
                         className={`w-full text-left p-3 rounded-lg border text-xs transition-colors flex items-start gap-2.5 ${
                           selected
@@ -1373,7 +1329,7 @@ export function LessonChallengeSection({
                   type="text"
                   inputMode="decimal"
                   value={numericDraft}
-                  disabled={!actions.canSubmit || busy}
+                  disabled={!canEditSession}
                   onChange={(e) => setNumericDraft(e.target.value)}
                   placeholder="Enter numerical value..."
                   className="flex-1 rounded-lg bg-[#111622] border border-white/12 px-3 py-2 text-sm font-mono text-slate-100 placeholder:text-slate-500 focus:border-blue-500 focus:outline-none disabled:opacity-60"
@@ -1500,7 +1456,7 @@ export function LessonChallengeSection({
                         : 5
                     }
                     value={textDraft}
-                    disabled={!actions.canSubmit || busy}
+                    disabled={!canEditSession}
                     onChange={(e) => setTextDraft(e.target.value)}
                     placeholder={
                       exercise.format === 'configuration_analysis'
@@ -1538,7 +1494,7 @@ export function LessonChallengeSection({
           {/* Action Bar */}
           <div className="flex flex-wrap items-center justify-between gap-3 pt-1">
             <div className="flex flex-wrap items-center gap-2">
-              {actions.canSubmit && (
+              {session.status === 'active' && (
                 <button
                   type="button"
                   disabled={!canSubmit || busy}
@@ -1546,7 +1502,7 @@ export function LessonChallengeSection({
                   data-testid="submit-lesson-challenge-btn"
                   className="inline-flex items-center gap-2 px-4 py-2 rounded-lg bg-blue-600 hover:bg-blue-500 disabled:opacity-45 text-xs font-medium text-white transition-colors"
                 >
-                  {busyAction === 'submit' ? (
+                  {busyAction === 'submit' || busyAction === 'next' ? (
                     <>
                       <Loader2 className="w-3.5 h-3.5 animate-spin" />
                       <span>Evaluating...</span>
@@ -1554,7 +1510,7 @@ export function LessonChallengeSection({
                   ) : (
                     <>
                       <Send className="w-3.5 h-3.5" />
-                      <span>{isSetupConfirmation ? 'Confirm Status' : 'Check Answer'}</span>
+                      <span>{isSetupConfirmation ? 'Confirm Status' : 'Submit'}</span>
                     </>
                   )}
                 </button>
@@ -1580,32 +1536,15 @@ export function LessonChallengeSection({
               )}
 
               {session.currentExerciseSubmitted && (
-                <>
-                  <button
-                    type="button"
-                    disabled={busy}
-                    onClick={onRetryChallenge}
-                    data-testid="retry-lesson-challenge-btn"
-                    className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-lg bg-blue-600 hover:bg-blue-500 disabled:opacity-45 text-xs font-medium text-white"
-                  >
-                    {busyAction === 'next' ? (
-                      <Loader2 className="w-3.5 h-3.5 animate-spin" />
-                    ) : (
-                      <RefreshCw className="w-3.5 h-3.5" />
-                    )}
-                    <span>Edit &amp; Retry</span>
-                  </button>
-
-                  <button
-                    type="button"
-                    disabled={busy}
-                    onClick={onNextAdaptiveChallenge}
-                    className="inline-flex items-center gap-1.5 px-3 py-2 rounded-lg border border-white/12 bg-white/3 hover:bg-white/7 disabled:opacity-45 text-xs font-medium text-slate-200"
-                  >
-                    <Sparkles className="w-3.5 h-3.5 text-blue-400" />
-                    <span>Try Another Challenge</span>
-                  </button>
-                </>
+                <button
+                  type="button"
+                  disabled={busy}
+                  onClick={onNextAdaptiveChallenge}
+                  className="inline-flex items-center gap-1.5 px-3 py-2 rounded-lg border border-white/12 bg-white/3 hover:bg-white/7 disabled:opacity-45 text-xs font-medium text-slate-200"
+                >
+                  <Sparkles className="w-3.5 h-3.5 text-blue-400" />
+                  <span>Try Another Challenge</span>
+                </button>
               )}
             </div>
           </div>
@@ -1753,7 +1692,7 @@ export function LessonChallengeSection({
                   </summary>
                   <div className="mt-2 space-y-2 text-xs text-slate-300">
                     <pre className="p-2.5 rounded-lg bg-[#0B0E14] border border-white/10 font-mono whitespace-pre-wrap overflow-x-auto">
-                      {exercise.workedSolution.referenceSolution}
+                      {formatReferenceCode(exercise.workedSolution.referenceSolution)}
                     </pre>
                     <p className="text-slate-400">
                       {exercise.workedSolution.explanation}

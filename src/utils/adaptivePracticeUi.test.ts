@@ -8,6 +8,7 @@ import {
   formatPracticeModeLabel,
   formatPracticeOutcomeLabel,
   formatPracticeSessionMetadata,
+  formatReferenceCode,
   formatVerificationMethodLabel,
   getPracticeActionState,
   isCodePracticeFormat,
@@ -238,7 +239,7 @@ test('resolveChallengeEditorState handles initial entry, submitted lock + draft 
   assert.equal(state1.initialCode, starter);
   assert.equal(state1.primaryActionLabel, 'Submit');
 
-  // 2. After submission (and refresh where savedDraft was cleared): locked read-only AND displays submitted code
+  // 2. After submission (and refresh where savedDraft was cleared): stays editable, preserves submitted code, shows Submit
   const submittedSession = makePublicSession({
     ...initialSession,
     currentExerciseSubmitted: true,
@@ -285,43 +286,44 @@ test('resolveChallengeEditorState handles initial entry, submitted lock + draft 
     savedDraft: null,
     busy: false,
   });
-  assert.equal(state2.isLockedSubmitted, true);
-  assert.equal(state2.isReadOnly, true);
+  assert.equal(state2.isLockedSubmitted, false);
+  assert.equal(state2.isReadOnly, false);
   assert.equal(state2.initialCode, submittedCode);
   assert.equal(state2.attemptNumber, 1);
   assert.equal(state2.latestOutcome, 'partially_correct');
-  assert.equal(state2.primaryActionLabel, 'Edit & Retry');
+  assert.equal(state2.primaryActionLabel, 'Submit');
 
-  // 3. Clicking Edit & Retry -> backend sets id `-retry-2`, currentExerciseSubmitted=false
-  const retryingSession: PracticeSessionPublic = {
-    ...submittedSession,
-    currentExerciseSubmitted: false,
-    version: 3,
-    currentExercise: {
-      ...submittedSession.currentExercise!,
-      id: 'lesson-chal-1-retry-2',
-    },
-  };
-
+  // 3. New edits saved in draft after submission take precedence over previous submitted answer
+  const editedDraft = 'def health():\n    return {"status": "ok", "ts": "now"}';
   const state3 = resolveChallengeEditorState({
-    session: retryingSession,
-    savedDraft: null,
+    session: submittedSession,
+    savedDraft: { code: editedDraft },
     busy: false,
   });
   assert.equal(state3.isLockedSubmitted, false);
   assert.equal(state3.isReadOnly, false);
-  assert.equal(state3.initialCode, submittedCode);
+  assert.equal(state3.initialCode, editedDraft);
   assert.equal(state3.primaryActionLabel, 'Submit');
 
-  // 4. Busy in-flight state keeps editor temporarily read-only without showing submitted lock
+  // 4. Busy in-flight state keeps editor temporarily read-only
   const state4 = resolveChallengeEditorState({
-    session: retryingSession,
-    savedDraft: { code: 'def health():\n    return {"status": "ok", "ts": "now"}' },
+    session: submittedSession,
+    savedDraft: { code: editedDraft },
     busy: true,
   });
   assert.equal(state4.isLockedSubmitted, false);
   assert.equal(state4.isReadOnly, true);
   assert.ok(state4.initialCode.includes('"ts": "now"'));
+});
+
+test('formatReferenceCode expands literal single-line \\n sequences for display', () => {
+  const raw = 'from fastapi import FastAPI\\n\\napp = FastAPI()\\n\\n@app.get("/hello")\\ndef hello() -> dict:\\n    return {"message": "Hello, World!"}';
+  const formatted = formatReferenceCode(raw);
+  assert.ok(formatted.includes('\n\napp = FastAPI()\n'));
+  assert.ok(!formatted.includes('\\n'));
+
+  const alreadyMultiline = 'def f():\n    return "\\n"';
+  assert.equal(formatReferenceCode(alreadyMultiline), alreadyMultiline);
 });
 
 test('buildSubmittedSandboxTestResults cross-links historical FastAPI checks and preserves explicit/failing I/O', () => {

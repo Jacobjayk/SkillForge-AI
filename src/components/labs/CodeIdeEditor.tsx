@@ -1402,19 +1402,10 @@ export const CodeIdeEditor: React.FC<CodeIdeEditorProps> = ({
               </button>
             </div>
           )}
-          {readOnly && submissionBanner ? (
+          {onSubmitCode ? (
             <button
               type="button"
-              data-testid="ide-edit-retry-btn"
-              disabled={submissionBanner.retrying}
-              onClick={submissionBanner.onEditAndRetry}
-              className="inline-flex items-center gap-1 px-3 py-1 rounded-md bg-blue-600 hover:bg-blue-500 disabled:opacity-50 text-white text-xs font-medium transition-colors whitespace-nowrap"
-            >
-              <span>{submissionBanner.retrying ? 'Unlocking...' : 'Edit & Retry'}</span>
-            </button>
-          ) : onSubmitCode ? (
-            <button
-              type="button"
+              data-testid="ide-submit-button"
               disabled={submitDisabled || submittingCode}
               onClick={onSubmitCode}
               className="inline-flex items-center gap-1 px-3 py-1 rounded-md bg-blue-600 hover:bg-blue-500 disabled:opacity-45 text-white text-xs font-medium transition-colors whitespace-nowrap"
@@ -1424,35 +1415,6 @@ export const CodeIdeEditor: React.FC<CodeIdeEditorProps> = ({
           ) : null}
         </div>
       </div>
-
-      {/* Explicit Submitted Lock Banner (single-line status, CTA lives in top toolbar) */}
-      {readOnly && submissionBanner && (
-        <div
-          data-testid="ide-submission-banner"
-          className={`px-3.5 py-1.5 border-b flex items-center justify-between gap-2 text-[11px] transition-colors ${
-            bannerPulse
-              ? 'ring-2 ring-inset ring-blue-400/70 '
-              : ''
-          }${
-            submissionBanner.outcomeTone === 'success'
-              ? 'border-emerald-500/30 bg-emerald-500/8 text-emerald-100'
-              : submissionBanner.outcomeTone === 'warning'
-                ? 'border-amber-500/30 bg-amber-500/8 text-amber-100'
-                : submissionBanner.outcomeTone === 'info'
-                  ? 'border-blue-500/30 bg-blue-500/8 text-blue-100'
-                  : 'border-red-500/30 bg-red-500/8 text-red-100'
-          }`}
-        >
-          <div className="flex items-center gap-2 min-w-0">
-            <span className="font-semibold">
-              Attempt #{submissionBanner.attemptNumber} submitted ({submissionBanner.outcomeLabel})
-            </span>
-            <span className="text-slate-300/85 hidden sm:inline">
-              — Read-only submission history
-            </span>
-          </div>
-        </div>
-      )}
 
       {/* Main Code Canvas */}
       <div
@@ -1512,17 +1474,6 @@ export const CodeIdeEditor: React.FC<CodeIdeEditorProps> = ({
             id={id}
             value={value}
             readOnly={readOnly}
-            title={
-              readOnly && submissionBanner
-                ? 'Click Edit & Retry above to unlock the editor'
-                : undefined
-            }
-            onMouseDown={() => {
-              if (readOnly && submissionBanner) {
-                setBannerPulse(true);
-                window.setTimeout(() => setBannerPulse(false), 900);
-              }
-            }}
             onChange={(e) => {
               const nextVal = e.target.value;
               const nextPos = e.target.selectionStart ?? nextVal.length;

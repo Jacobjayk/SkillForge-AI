@@ -95,19 +95,14 @@ export default function App() {
     }
   }, []);
 
-  useEffect(() => {
-    loadWorkspace();
-  }, [loadWorkspace]);
-
-  // Refresh workspace seamlessly if Firebase auth identity changes after mount
+  // Wait for Firebase Auth initialization before loading workspace so we don't
+  // flash an anonymous empty state ("Classroom Ready") before authReady resolves.
   useEffect(() => {
     if (!authReady) return;
     const currentUid = firebaseUser?.uid ?? null;
     if (prevUidRef.current === undefined) {
       prevUidRef.current = currentUid;
-      if (currentUid !== null) {
-        loadWorkspace();
-      }
+      void loadWorkspace();
       return;
     }
     if (prevUidRef.current !== currentUid) {
@@ -115,7 +110,8 @@ export default function App() {
       if (currentUid === null) {
         clearNavigationStateStorage();
       }
-      loadWorkspace();
+      setLoading(true);
+      void loadWorkspace();
     }
   }, [authReady, firebaseUser?.uid, loadWorkspace]);
 
@@ -171,7 +167,7 @@ export default function App() {
 
   // Drop stale path/module/lesson selections if they no longer exist in workspace
   useEffect(() => {
-    if (!workspace) return;
+    if (!workspace || !authReady) return;
     const sanitized = sanitizeNavigationStateForWorkspace(
       {
         section: activeSection,
@@ -190,7 +186,7 @@ export default function App() {
     if (sanitized.lessonId !== selectedLessonId) {
       setSelectedLessonId(sanitized.lessonId);
     }
-  }, [workspace, activeSection, selectedPathId, selectedModuleId, selectedLessonId]);
+  }, [workspace, authReady, activeSection, selectedPathId, selectedModuleId, selectedLessonId]);
 
   const canAccessReviews = Boolean(
     workspace?.capabilities?.isReviewer || workspace?.capabilities?.isAdmin

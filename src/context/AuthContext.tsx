@@ -46,11 +46,19 @@ export function AuthProvider({ children }: { children: ReactNode }) {
       return auth.currentUser.getIdToken();
     });
 
+    const fallbackTimer = window.setTimeout(() => {
+      setAuthReady(true);
+    }, 2500);
+
     const unsub = onAuthStateChanged(auth, (user) => {
+      window.clearTimeout(fallbackTimer);
       setFirebaseUser(user);
       setAuthReady(true);
     });
-    return () => unsub();
+    return () => {
+      window.clearTimeout(fallbackTimer);
+      unsub();
+    };
   }, []);
 
   const syncUserProfileDocs = async (user: FirebaseUser) => {

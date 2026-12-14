@@ -17,6 +17,7 @@ import {
   pickPreferredPracticeSession,
   resolveChallengeEditorState,
   evaluatePassCelebrationTransition,
+  findMissingTargetSymbol,
   shouldDiscardExecutionResult,
   shouldTriggerPassCelebration,
 } from './adaptivePracticeUi';
@@ -702,5 +703,76 @@ test('evaluatePassCelebrationTransition preserves pending submit across retry-un
       shouldClearPendingSubmit: false,
       recordAttemptId: null,
     }
+  );
+});
+
+test('findMissingTargetSymbol detects stale code missing expected signature symbol', () => {
+  const starterPy =
+    'def get_curl_command() -> str:\n    # TODO: Return curl command\n    pass';
+
+  // 1. Stale stub code (@app.get("/items") def items(): ...) missing get_curl_command
+  assert.equal(
+    findMissingTargetSymbol({
+      targetSignature: 'def get_curl_command() -> str:',
+      starterCode: starterPy,
+      learnerCode:
+        'from fastapi import FastAPI\napp = FastAPI()\n@app.get("/items")\ndef items():\n    return "curl http://127.0.0.1:8000/hello"',
+    }),
+    'get_curl_command'
+  );
+
+  // 2. Valid solution defining get_curl_command returns null
+  assert.equal(
+    findMissingTargetSymbol({
+      targetSignature: 'def get_curl_command() -> str:',
+      starterCode: starterPy,
+      learnerCode:
+        'def get_curl_command() -> str:\n    return "curl http://127.0.0.1:8000/hello"',
+    }),
+    null
+  );
+
+  // 3. Supports JS/TS, Go, and C# target signatures when starterCode defines the symbol
+  assert.equal(
+    findMissingTargetSymbol({
+      targetSignature: 'function formatGreeting(name: string): string',
+      starterCode: 'export function formatGreeting(name: string): string {\n}',
+      learnerCode: 'function wrongName() { return "hi"; }',
+    }),
+    'formatGreeting'
+  );
+  assert.equal(
+    findMissingTargetSymbol({
+      targetSignature: 'func FormatGreeting(name string) string',
+      starterCode: 'package main\nfunc FormatGreeting(name string) string { return "" }',
+      learnerCode: 'package main\nfunc Other() {}',
+    }),
+    'FormatGreeting'
+  );
+  assert.equal(
+    findMissingTargetSymbol({
+      targetSignature: 'public static string GetAuthorInfo(Type type)',
+      starterCode: 'public static string GetAuthorInfo(Type type) { return ""; }',
+      learnerCode: 'public static void Main() {}',
+    }),
+    'GetAuthorInfo'
+  );
+
+  // 4. Returns null if starterCode lacks the symbol or learnerCode is blank
+  assert.equal(
+    findMissingTargetSymbol({
+      targetSignature: 'def get_curl_command() -> str:',
+      starterCode: 'def unrelated(): pass',
+      learnerCode: 'def items(): pass',
+    }),
+    null
+  );
+  assert.equal(
+    findMissingTargetSymbol({
+      targetSignature: 'def get_curl_command() -> str:',
+      starterCode: starterPy,
+      learnerCode: '   ',
+    }),
+    null
   );
 });

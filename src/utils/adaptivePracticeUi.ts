@@ -626,4 +626,40 @@ export function shouldTriggerPassCelebration(params: {
   return evaluatePassCelebrationTransition(params).shouldCelebrate;
 }
 
+export function findMissingTargetSymbol(params: {
+  targetSignature?: string;
+  starterCode?: string;
+  learnerCode: string;
+}): string | null {
+  const sig = params.targetSignature?.trim();
+  const starter = params.starterCode?.trim() ?? '';
+  const learner = params.learnerCode;
+  if (!sig || !starter || !learner.trim()) return null;
+
+  const patterns = [
+    /\b(?:async\s+)?def\s+([A-Za-z_][A-Za-z0-9_]*)\s*\(/,
+    /\bfunction\s+([A-Za-z_$][A-Za-z0-9_$]*)\s*\(/,
+    /\b(?:export\s+)?(?:const|let)\s+([A-Za-z_$][A-Za-z0-9_$]*)\s*=/,
+    /\bfunc\s+(?:\([^)]*\)\s*)?([A-Za-z_][A-Za-z0-9_]*)\s*\(/,
+    /\b(?:public|private|internal|protected)\s+(?:static\s+)?(?:async\s+)?[\w<>[\]?,\s]+\s+([A-Za-z_][A-Za-z0-9_]*)\s*\(/,
+    /\bclass\s+([A-Za-z_][A-Za-z0-9_]*)\b/,
+  ];
+
+  let symbol: string | null = null;
+  for (const rx of patterns) {
+    const m = sig.match(rx);
+    if (m?.[1]) {
+      symbol = m[1];
+      break;
+    }
+  }
+  if (!symbol) return null;
+
+  const escaped = symbol.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+  const wordRx = new RegExp(`\\b${escaped}\\b`);
+  if (!wordRx.test(starter)) return null;
+  if (wordRx.test(learner)) return null;
+  return symbol;
+}
+
 export { extractStarterCodeAndCleanPrompt, splitStructuredCriteria };

@@ -36,6 +36,7 @@ import type {
 import {
   buildSubmittedSandboxTestResults,
   extractStarterCodeAndCleanPrompt,
+  findMissingTargetSymbol,
   formatPracticeAssistanceLabel,
   formatPracticeFormatLabel,
   formatPracticeOutcomeLabel,
@@ -194,6 +195,7 @@ export function LessonChallengeSection({
   const [terminalOutput, setTerminalOutput] = useState<CodeTerminalOutput | null>(null);
   const [celebrateAttempt, setCelebrateAttempt] = useState<PracticeAttemptRecord | null>(null);
   const [autoAdvance, setAutoAdvance] = useState<boolean>(() => loadAutoAdvancePreference());
+  const [hydratedDraftKey, setHydratedDraftKey] = useState<string | null>(null);
   const activeExecutionIdRef = useRef<string | null>(null);
   const executionSeqRef = useRef<number>(0);
   const submittedJustNowRef = useRef(false);
@@ -275,6 +277,7 @@ export function LessonChallengeSection({
       setNumericDraft('');
       setTextDraft('');
       setCodeDraft('');
+      setHydratedDraftKey(null);
       return;
     }
     const nextState = resolveChallengeEditorState({
@@ -286,6 +289,7 @@ export function LessonChallengeSection({
     setNumericDraft(nextState.initialNumeric);
     setTextDraft(nextState.initialText);
     setCodeDraft(nextState.initialCode);
+    setHydratedDraftKey(draftKey);
   }, [
     draftKey,
     exercise?.id,
@@ -295,9 +299,9 @@ export function LessonChallengeSection({
     session?.attempts.length,
   ]);
 
-  // Persist draft automatically while editing
+  // Persist draft automatically while editing (only after current draftKey is hydrated)
   useEffect(() => {
-    if (!draftKey || !exercise) return;
+    if (!draftKey || !exercise || hydratedDraftKey !== draftKey) return;
     const hasContent =
       selectedOptionIds.length > 0 ||
       numericDraft.trim().length > 0 ||
@@ -313,6 +317,7 @@ export function LessonChallengeSection({
     }
   }, [
     draftKey,
+    hydratedDraftKey,
     exercise,
     selectedOptionIds,
     numericDraft,
@@ -475,6 +480,52 @@ export function LessonChallengeSection({
     !isObjectivePracticeFormat(exercise.format) &&
     exercise.format !== 'numerical' &&
     (isCodePracticeFormat(exercise.format) || useCodeEditorForText);
+
+  const missingTargetSymbol =
+    exercise && isCodeEditorVisible
+      ? findMissingTargetSymbol({
+          targetSignature: exercise.targetSignature,
+          starterCode: exercise.starterCode,
+          learnerCode: activeEditorCode,
+        })
+      : null;
+
+  const renderMissingSymbolBanner = (
+    onRestoreStarter: () => void,
+    compact = false
+  ) => {
+    if (!missingTargetSymbol) return null;
+    return (
+      <div
+        role="alert"
+        data-testid="missing-target-symbol-banner"
+        className={
+          compact
+            ? 'px-3.5 py-2 border-b border-amber-500/35 bg-amber-500/12 text-xs text-amber-100 flex items-center justify-between gap-3 shrink-0'
+            : 'p-2.5 rounded-lg border border-amber-500/35 bg-amber-500/12 text-xs text-amber-100 flex items-center justify-between gap-3'
+        }
+      >
+        <div className="flex items-center gap-2 min-w-0">
+          <AlertTriangle className="w-3.5 h-3.5 text-amber-300 shrink-0" />
+          <span>
+            Your editor is missing{' '}
+            <code className="px-1 py-0.5 rounded bg-black/30 font-mono text-amber-200">
+              {missingTargetSymbol}
+            </code>{' '}
+            expected by this challenge&apos;s signature.
+          </span>
+        </div>
+        <button
+          type="button"
+          data-testid="load-starter-code-btn"
+          onClick={onRestoreStarter}
+          className="px-2.5 py-1 rounded-md border border-amber-400/40 bg-amber-500/20 hover:bg-amber-500/30 text-[11px] font-semibold text-amber-100 whitespace-nowrap transition-colors"
+        >
+          Load Starter Code
+        </button>
+      </div>
+    );
+  };
 
   const handleCancelRun = () => {
     const currentId = activeExecutionIdRef.current;
@@ -971,6 +1022,13 @@ export function LessonChallengeSection({
           </div>
         )}
 
+        {renderMissingSymbolBanner(() => {
+          const starter = exercise.starterCode ?? '';
+          setActiveValue(starter);
+          setTerminalOutput(null);
+          if (draftKey) clearDraft(draftKey);
+        }, true)}
+
         <div className="flex-1 min-h-0">
           <CodeIdeEditor
             id="lesson-challenge-code-editor"
@@ -1362,6 +1420,12 @@ export function LessonChallengeSection({
                     Draft auto-saved
                   </span>
                 </div>
+                {renderMissingSymbolBanner(() => {
+                  const starter = exercise.starterCode ?? '';
+                  setCodeDraft(starter);
+                  setTerminalOutput(null);
+                  if (draftKey) clearDraft(draftKey);
+                })}
                 <CodeIdeEditor
                   id="lesson-challenge-code-editor"
                   fileName={fileNameForLanguage(exercise.codeLanguage ?? 'javascript')}
@@ -1423,7 +1487,14 @@ export function LessonChallengeSection({
                   </span>
                 </div>
                 {useCodeEditorForText ? (
-                  <CodeIdeEditor
+                  <>
+                    {renderMissingSymbolBanner(() => {
+                      const starter = exercise.starterCode ?? '';
+                      setTextDraft(starter);
+                      setTerminalOutput(null);
+                      if (draftKey) clearDraft(draftKey);
+                    })}
+                    <CodeIdeEditor
                     id="lesson-challenge-text-input"
                     fileName={fileNameForLanguage(inferredEditorLanguage)}
                     language={inferredEditorLanguage}
@@ -1456,6 +1527,7 @@ export function LessonChallengeSection({
                     }}
                     editorHeightClass="h-65"
                   />
+                  </>
                 ) : (
                   <textarea
                     id="lesson-challenge-text-input"

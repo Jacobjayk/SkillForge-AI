@@ -19,36 +19,33 @@ export interface ChallengeCompleteModalProps {
   onContinue: () => void;
 }
 
-const CONFETTI_SPECS = [
-  { tx: '-190px', ty: '-175px', rot: '260deg', color: 'bg-emerald-400', size: 'w-2 h-2 rounded-xs', delay: '0ms' },
-  { tx: '-145px', ty: '-210px', rot: '-210deg', color: 'bg-cyan-400', size: 'w-1.5 h-3.5 rounded-full', delay: '40ms' },
-  { tx: '-95px', ty: '-225px', rot: '310deg', color: 'bg-amber-300', size: 'w-2.5 h-1.5 rounded-xs', delay: '70ms' },
-  { tx: '-42px', ty: '-230px', rot: '-180deg', color: 'bg-violet-400', size: 'w-2 h-2 rounded-full', delay: '20ms' },
-  { tx: '18px', ty: '-235px', rot: '220deg', color: 'bg-rose-400', size: 'w-1.5 h-3 rounded-xs', delay: '55ms' },
-  { tx: '72px', ty: '-222px', rot: '-270deg', color: 'bg-sky-400', size: 'w-2.5 h-1.5 rounded-xs', delay: '90ms' },
-  { tx: '128px', ty: '-205px', rot: '295deg', color: 'bg-yellow-300', size: 'w-2 h-2 rounded-full', delay: '30ms' },
-  { tx: '184px', ty: '-172px', rot: '-240deg', color: 'bg-fuchsia-400', size: 'w-1.5 h-3.5 rounded-xs', delay: '65ms' },
-  { tx: '-230px', ty: '-108px', rot: '190deg', color: 'bg-cyan-300', size: 'w-2 h-1.5 rounded-xs', delay: '85ms' },
-  { tx: '-240px', ty: '-36px', rot: '-300deg', color: 'bg-rose-400', size: 'w-2 h-2 rounded-full', delay: '15ms' },
-  { tx: '-228px', ty: '42px', rot: '250deg', color: 'bg-amber-400', size: 'w-1.5 h-3 rounded-xs', delay: '110ms' },
-  { tx: '-205px', ty: '122px', rot: '-195deg', color: 'bg-emerald-300', size: 'w-2 h-2 rounded-xs', delay: '140ms' },
-  { tx: '228px', ty: '-112px', rot: '-220deg', color: 'bg-emerald-400', size: 'w-2 h-1.5 rounded-xs', delay: '50ms' },
-  { tx: '242px', ty: '-34px', rot: '285deg', color: 'bg-violet-400', size: 'w-2 h-2 rounded-full', delay: '95ms' },
-  { tx: '225px', ty: '46px', rot: '-260deg', color: 'bg-sky-300', size: 'w-1.5 h-3 rounded-xs', delay: '120ms' },
-  { tx: '202px', ty: '126px', rot: '205deg', color: 'bg-yellow-300', size: 'w-2 h-2 rounded-xs', delay: '150ms' },
-  { tx: '-156px', ty: '188px', rot: '275deg', color: 'bg-fuchsia-400', size: 'w-2 h-2 rounded-full', delay: '130ms' },
-  { tx: '-86px', ty: '210px', rot: '-235deg', color: 'bg-sky-400', size: 'w-1.5 h-3 rounded-xs', delay: '165ms' },
-  { tx: '88px', ty: '208px', rot: '240deg', color: 'bg-emerald-400', size: 'w-2.5 h-1.5 rounded-xs', delay: '175ms' },
-  { tx: '158px', ty: '186px', rot: '-290deg', color: 'bg-rose-300', size: 'w-2 h-2 rounded-full', delay: '145ms' },
-  { tx: '-118px', ty: '-132px', rot: '170deg', color: 'bg-yellow-300', size: 'w-1.5 h-2.5 rounded-xs', delay: '180ms' },
-  { tx: '120px', ty: '-134px', rot: '-175deg', color: 'bg-cyan-300', size: 'w-1.5 h-2.5 rounded-xs', delay: '190ms' },
-  { tx: '-168px', ty: '-68px', rot: '330deg', color: 'bg-violet-300', size: 'w-2 h-1.5 rounded-xs', delay: '205ms' },
-  { tx: '170px', ty: '-66px', rot: '-325deg', color: 'bg-amber-300', size: 'w-2 h-1.5 rounded-xs', delay: '215ms' },
-  { tx: '-164px', ty: '84px', rot: '215deg', color: 'bg-cyan-400', size: 'w-2 h-2 rounded-full', delay: '220ms' },
-  { tx: '166px', ty: '86px', rot: '-215deg', color: 'bg-emerald-300', size: 'w-2 h-2 rounded-full', delay: '230ms' },
-  { tx: '-58px', ty: '-185px', rot: '250deg', color: 'bg-emerald-300', size: 'w-2 h-1.5 rounded-xs', delay: '125ms' },
-  { tx: '58px', ty: '-182px', rot: '-250deg', color: 'bg-fuchsia-300', size: 'w-2 h-1.5 rounded-xs', delay: '135ms' },
-] as const;
+interface ConfettiParticle {
+  x: number;
+  y: number;
+  vx: number;
+  vy: number;
+  w: number;
+  h: number;
+  color: string;
+  shape: 'ribbon' | 'diamond' | 'spark';
+  rot: number;
+  vRot: number;
+  wobble: number;
+  wobbleSpeed: number;
+  gravity: number;
+  drag: number;
+  life: number;
+  maxLife: number;
+}
+
+const FORGE_PALETTE = [
+  '#34d399', // emerald
+  '#22d3ee', // cyan
+  '#fbbf24', // forge gold
+  '#38bdf8', // sky
+  '#a78bfa', // violet
+  '#fb7185', // coral
+];
 
 export function ChallengeCompleteModal({
   open,
@@ -69,6 +66,7 @@ export function ChallengeCompleteModal({
   const canAdvance = hasNextLesson || hasModuleQuiz;
   const [countdown, setCountdown] = useState<number | null>(null);
   const onContinueRef = useRef(onContinue);
+  const canvasRef = useRef<HTMLCanvasElement | null>(null);
   onContinueRef.current = onContinue;
 
   useEffect(() => {
@@ -102,6 +100,174 @@ export function ChallengeCompleteModal({
     return () => window.removeEventListener('keydown', onKeyDown);
   }, [open, onReviewSolution]);
 
+  // Foreground canvas forge celebration burst (renders in front of modal at z-30)
+  useEffect(() => {
+    if (!open || typeof window === 'undefined') return;
+    const reduceMotion =
+      typeof window.matchMedia === 'function' &&
+      window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+    if (reduceMotion) return;
+
+    const canvas = canvasRef.current;
+    if (!canvas) return;
+    const ctx = canvas.getContext('2d');
+    if (!ctx) return;
+
+    let width = window.innerWidth;
+    let height = window.innerHeight;
+    const syncSize = () => {
+      width = window.innerWidth;
+      height = window.innerHeight;
+      const dpr = Math.min(window.devicePixelRatio || 1, 2);
+      canvas.width = Math.floor(width * dpr);
+      canvas.height = Math.floor(height * dpr);
+      canvas.style.width = `${width}px`;
+      canvas.style.height = `${height}px`;
+      ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+    };
+    syncSize();
+    window.addEventListener('resize', syncSize);
+
+    const particles: ConfettiParticle[] = [];
+
+    const spawnCannon = (originX: number, originY: number, baseAngle: number, count: number) => {
+      for (let i = 0; i < count; i++) {
+        const spread = (Math.random() - 0.5) * 0.9;
+        const angle = baseAngle + spread;
+        const speed = 5.2 + Math.random() * 7.8;
+        const roll = Math.random();
+        const shape: ConfettiParticle['shape'] =
+          roll < 0.5 ? 'ribbon' : roll < 0.78 ? 'diamond' : 'spark';
+        particles.push({
+          x: originX,
+          y: originY,
+          vx: Math.cos(angle) * speed,
+          vy: Math.sin(angle) * speed,
+          w: shape === 'spark' ? 3.5 + Math.random() * 3 : 6 + Math.random() * 6,
+          h: shape === 'ribbon' ? 3 + Math.random() * 3.5 : 6 + Math.random() * 4,
+          color: FORGE_PALETTE[Math.floor(Math.random() * FORGE_PALETTE.length)],
+          shape,
+          rot: Math.random() * Math.PI * 2,
+          vRot: (Math.random() - 0.5) * 0.24,
+          wobble: Math.random() * Math.PI * 2,
+          wobbleSpeed: 0.08 + Math.random() * 0.08,
+          gravity: shape === 'spark' ? 0.14 : 0.17,
+          drag: 0.985,
+          life: 0,
+          maxLife: 135 + Math.floor(Math.random() * 55),
+        });
+      }
+    };
+
+    const spawnRadialCrown = (originX: number, originY: number, count: number) => {
+      for (let i = 0; i < count; i++) {
+        const angle = -Math.PI + Math.random() * Math.PI * 2;
+        const speed = 3 + Math.random() * 6.5;
+        const shape: ConfettiParticle['shape'] =
+          Math.random() < 0.45 ? 'spark' : 'ribbon';
+        particles.push({
+          x: originX,
+          y: originY,
+          vx: Math.cos(angle) * speed,
+          vy: Math.sin(angle) * speed - 2.2,
+          w: shape === 'spark' ? 3 + Math.random() * 2.8 : 5 + Math.random() * 5,
+          h: shape === 'spark' ? 3 : 2.8 + Math.random() * 2.5,
+          color: FORGE_PALETTE[Math.floor(Math.random() * FORGE_PALETTE.length)],
+          shape,
+          rot: Math.random() * Math.PI * 2,
+          vRot: (Math.random() - 0.5) * 0.22,
+          wobble: Math.random() * Math.PI * 2,
+          wobbleSpeed: 0.1,
+          gravity: 0.15,
+          drag: 0.982,
+          life: 0,
+          maxLife: 120 + Math.floor(Math.random() * 45),
+        });
+      }
+    };
+
+    const cardLeft = Math.max(40, width * 0.5 - 220);
+    const cardRight = Math.min(width - 40, width * 0.5 + 220);
+    const midY = height * 0.52;
+    const crownY = height * 0.34;
+
+    // Wave 1: Side cannons framing the modal + ember ring around check badge
+    spawnCannon(cardLeft, midY, -Math.PI * 0.32, 34);
+    spawnCannon(cardRight, midY, -Math.PI * 0.68, 34);
+    spawnRadialCrown(width * 0.5, crownY, 26);
+
+    // Wave 2: Secondary crown shimmer slightly delayed
+    const wave2Timer = window.setTimeout(() => {
+      spawnCannon(width * 0.5 - 90, crownY, -Math.PI * 0.58, 22);
+      spawnCannon(width * 0.5 + 90, crownY, -Math.PI * 0.42, 22);
+    }, 280);
+
+    let rafId = 0;
+    const renderFrame = () => {
+      ctx.clearRect(0, 0, width, height);
+      for (let i = particles.length - 1; i >= 0; i--) {
+        const p = particles[i];
+        p.life += 1;
+        if (p.life >= p.maxLife || p.y > height + 40) {
+          particles.splice(i, 1);
+          continue;
+        }
+        p.vx *= p.drag;
+        p.vy = p.vy * p.drag + p.gravity;
+        p.wobble += p.wobbleSpeed;
+        p.x += p.vx + Math.sin(p.wobble) * 0.45;
+        p.y += p.vy;
+        p.rot += p.vRot;
+
+        const progress = p.life / p.maxLife;
+        const alpha = progress < 0.72 ? 1 : Math.max(0, (1 - progress) / 0.28);
+
+        ctx.save();
+        ctx.globalAlpha = alpha;
+        ctx.translate(p.x, p.y);
+        ctx.rotate(p.rot);
+        ctx.fillStyle = p.color;
+
+        if (p.shape === 'spark') {
+          ctx.shadowColor = p.color;
+          ctx.shadowBlur = 10;
+          ctx.beginPath();
+          ctx.arc(0, 0, p.w * 0.5, 0, Math.PI * 2);
+          ctx.fill();
+        } else if (p.shape === 'diamond') {
+          const halfW = p.w * 0.5;
+          const halfH = p.h * 0.5;
+          ctx.beginPath();
+          ctx.moveTo(0, -halfH);
+          ctx.lineTo(halfW, 0);
+          ctx.lineTo(0, halfH);
+          ctx.lineTo(-halfW, 0);
+          ctx.closePath();
+          ctx.fill();
+        } else {
+          // Tumbling 3D ribbon simulated by cosine width scale
+          const flipScale = 0.35 + 0.65 * Math.abs(Math.cos(p.wobble * 1.4));
+          ctx.fillRect(-p.w * 0.5, -p.h * 0.5 * flipScale, p.w, p.h * flipScale);
+        }
+        ctx.restore();
+      }
+
+      if (particles.length > 0) {
+        rafId = window.requestAnimationFrame(renderFrame);
+      } else {
+        ctx.clearRect(0, 0, width, height);
+      }
+    };
+
+    rafId = window.requestAnimationFrame(renderFrame);
+    return () => {
+      window.clearTimeout(wave2Timer);
+      window.cancelAnimationFrame(rafId);
+      window.removeEventListener('resize', syncSize);
+      ctx.clearRect(0, 0, width, height);
+    };
+  }, [open]);
+
   if (!open) return null;
 
   const primaryLabel = hasNextLesson
@@ -120,33 +286,10 @@ export function ChallengeCompleteModal({
       onClick={onReviewSolution}
     >
       <div
-        className="relative w-full max-w-md"
+        className="sf-modal-enter relative z-20 w-full max-w-md"
         onClick={(e) => e.stopPropagation()}
       >
-        {/* Unclipped multi-color confetti burst radiating around the dialog */}
-        <div
-          aria-hidden="true"
-          className="pointer-events-none absolute inset-0 z-10 overflow-visible"
-        >
-          {CONFETTI_SPECS.map((piece, idx) => (
-            <span
-              key={idx}
-              style={
-                {
-                  top: '36%',
-                  left: '50%',
-                  '--tx': piece.tx,
-                  '--ty': piece.ty,
-                  '--rot': piece.rot,
-                  animationDelay: piece.delay,
-                } as React.CSSProperties
-              }
-              className={`sf-confetti-piece pointer-events-none absolute ${piece.size} ${piece.color}`}
-            />
-          ))}
-        </div>
-
-        <div className="relative z-20 rounded-2xl border border-emerald-400/30 bg-[#0D1324] shadow-[0_24px_80px_rgba(0,0,0,0.65)] overflow-hidden">
+        <div className="relative rounded-2xl border border-emerald-400/30 bg-[#0D1324] shadow-[0_24px_80px_rgba(0,0,0,0.65)] overflow-hidden">
           <div className="h-1 w-full bg-linear-to-r from-emerald-400 via-cyan-400 to-indigo-500" />
 
           <button
@@ -159,9 +302,19 @@ export function ChallengeCompleteModal({
           </button>
 
           <div className="px-6 pt-8 pb-6 text-center space-y-5">
-            {/* Vivid celebratory check badge */}
-            <div className="mx-auto w-16 h-16 rounded-full bg-emerald-400 text-slate-950 flex items-center justify-center shadow-[0_0_32px_rgba(52,211,153,0.45)]">
-              <Check className="w-9 h-9 stroke-[3]" />
+            {/* Vivid celebratory check badge with emerald/cyan pulse rings */}
+            <div className="relative mx-auto w-16 h-16 flex items-center justify-center">
+              <span
+                aria-hidden="true"
+                className="sf-badge-ring pointer-events-none absolute inset-0 rounded-full border border-emerald-400/55"
+              />
+              <span
+                aria-hidden="true"
+                className="sf-badge-ring-delayed pointer-events-none absolute inset-0 rounded-full border border-cyan-400/45"
+              />
+              <div className="relative w-16 h-16 rounded-full bg-emerald-400 text-slate-950 flex items-center justify-center shadow-[0_0_32px_rgba(52,211,153,0.45)]">
+                <Check className="w-9 h-9 stroke-[3]" />
+              </div>
             </div>
 
             <div className="space-y-1.5">
@@ -254,24 +407,32 @@ export function ChallengeCompleteModal({
               <button
                 type="button"
                 onClick={onReviewSolution}
-                className="flex-1 inline-flex items-center justify-center gap-1.5 px-3.5 py-2.5 rounded-xl border border-white/12 bg-white/4 hover:bg-white/8 text-xs font-medium text-slate-200 transition-colors"
+                className="flex-1 inline-flex items-center justify-center gap-1.5 px-3 py-2.5 rounded-xl border border-white/12 bg-white/4 hover:bg-white/8 text-xs font-medium text-slate-200 whitespace-nowrap transition-colors"
               >
-                <Eye className="w-3.5 h-3.5" />
+                <Eye className="w-3.5 h-3.5 shrink-0" />
                 <span>Review Solution</span>
               </button>
               <button
                 type="button"
                 data-testid="challenge-complete-continue-btn"
                 onClick={onContinue}
-                className="flex-1 inline-flex items-center justify-center gap-1.5 px-3.5 py-2.5 rounded-xl bg-linear-to-r from-emerald-600 to-cyan-600 hover:from-emerald-500 hover:to-cyan-500 text-xs font-semibold text-white shadow-lg shadow-emerald-950/40 transition-all"
+                className="flex-1 inline-flex items-center justify-center gap-1.5 px-3 py-2.5 rounded-xl bg-linear-to-r from-emerald-600 to-cyan-600 hover:from-emerald-500 hover:to-cyan-500 text-xs font-semibold text-white shadow-lg shadow-emerald-950/40 whitespace-nowrap transition-all"
               >
                 <span>{primaryLabel}</span>
-                {canAdvance && <ArrowRight className="w-3.5 h-3.5" />}
+                {canAdvance && <ArrowRight className="w-3.5 h-3.5 shrink-0" />}
               </button>
             </div>
           </div>
         </div>
       </div>
+
+      {/* Foreground confetti & forge sparks burst above the modal card */}
+      <canvas
+        ref={canvasRef}
+        aria-hidden="true"
+        data-testid="challenge-celebration-canvas"
+        className="pointer-events-none fixed inset-0 z-30"
+      />
     </div>
   );
 

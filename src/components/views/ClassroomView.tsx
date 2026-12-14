@@ -340,13 +340,26 @@ export function ClassroomView({
     return () => {
       cancelled = true;
     };
-  }, [activePath?.id, activeMod?.id, activeLesson?.id, adaptiveCompId, practiceReloadTick]);
+  }, [
+    activePath?.id,
+    activeMod?.id,
+    activeLesson?.id,
+    activeLesson?.generatedByModel,
+    adaptiveCompId,
+    practiceReloadTick,
+  ]);
 
   useEffect(() => {
     setMoreContextOpen(false);
     setHintsOpen(false);
     if (!activePath?.id || !activeMod?.id || !activeLesson?.id) {
       setPracticeSession(null);
+      return;
+    }
+
+    if (activeLesson.generatedByModel === 'outline_pending_expansion') {
+      setPracticeSession(null);
+      setPracticeLoadingList(true);
       return;
     }
 
@@ -413,7 +426,14 @@ export function ClassroomView({
     return () => {
       cancelled = true;
     };
-  }, [activePath?.id, activeMod?.id, activeLesson?.id, adaptiveCompId, practiceReloadTick]);
+  }, [
+    activePath?.id,
+    activeMod?.id,
+    activeLesson?.id,
+    activeLesson?.generatedByModel,
+    adaptiveCompId,
+    practiceReloadTick,
+  ]);
 
   useEffect(() => {
     if (!activePath?.id || !activeMod?.id || !activeLesson?.id) {

@@ -541,13 +541,18 @@ export async function evaluatePracticeSubmission(params: {
       });
 
       // If runtime is available and executed cleanly (or learner code itself errored), return real sandbox results.
-      // Only if the server's private __harness__ itself failed to compile with 0 tests run do we fall back
-      // to AI advisory static review so a malformed test harness never scores a valid solution 0%.
+      // Only if the server's private __harness__ itself failed to compile or triggered a [harness.txt]
+      // security rule with 0 tests run do we fall back to AI advisory static review so a malformed
+      // private test harness never scores a valid solution 0%.
+      const isPrivateHarnessSecurityBlock =
+        execResult.status === 'security_blocked' &&
+        Boolean(execResult.blockedReason?.startsWith('[harness.txt]'));
       const isBrokenPrivateHarness =
-        execResult.testResults.length === 0 &&
-        /__harness__/i.test(execResult.stderr) &&
-        !/\bsolution\.(?:py|js|ts)\b/i.test(execResult.stderr) &&
-        /\b(?:SyntaxError|IndentationError|TabError)\b/.test(execResult.stderr);
+        isPrivateHarnessSecurityBlock ||
+        (execResult.testResults.length === 0 &&
+          /__harness__/i.test(execResult.stderr) &&
+          !/\bsolution\.(?:py|js|ts)\b/i.test(execResult.stderr) &&
+          /\b(?:SyntaxError|IndentationError|TabError)\b/.test(execResult.stderr));
 
       if (execResult.status !== 'unavailable_runtime' && !isBrokenPrivateHarness) {
         return buildSandboxEvaluationResult({
@@ -558,9 +563,11 @@ export async function evaluatePracticeSubmission(params: {
         });
       }
 
-      const fallbackReason = isBrokenPrivateHarness
-        ? 'Automated test harness could not be compiled; evaluated via AI static code review instead.'
-        : execResult.stderr;
+      const fallbackReason = isPrivateHarnessSecurityBlock
+        ? 'Automated test harness used a restricted helper call and could not be executed safely; evaluated via AI static code review instead.'
+        : isBrokenPrivateHarness
+          ? 'Automated test harness could not be compiled; evaluated via AI static code review instead.'
+          : execResult.stderr;
 
       // Runtime unavailable (or broken private harness) -> fall back honestly to AI advisory unexecuted review
       const advisory = await evaluateWrittenPracticeResponse({
@@ -575,15 +582,21 @@ export async function evaluatePracticeSubmission(params: {
       advisory.sandboxSummary = {
         executed: false,
         language,
-        status: isBrokenPrivateHarness ? 'compile_error' : 'unavailable_runtime',
+        status: isPrivateHarnessSecurityBlock
+          ? 'security_blocked'
+          : isBrokenPrivateHarness
+            ? 'compile_error'
+            : 'unavailable_runtime',
         passedTests: 0,
         totalTests: 0,
         stdout: '',
         stderr: isBrokenPrivateHarness ? '' : execResult.stderr,
         durationMs: 0,
-        note: isBrokenPrivateHarness
-          ? `Private test harness had a syntax error for ${language}; evaluated via AI static code review only (NOT executed).`
-          : `Runtime for ${language} is unavailable on this server; evaluated via AI static code review only (NOT executed).`,
+        note: isPrivateHarnessSecurityBlock
+          ? `Private test harness failed sandbox security validation for ${language}; evaluated via AI static code review only (NOT executed).`
+          : isBrokenPrivateHarness
+            ? `Private test harness had a syntax error for ${language}; evaluated via AI static code review only (NOT executed).`
+            : `Runtime for ${language} is unavailable on this server; evaluated via AI static code review only (NOT executed).`,
       };
       return advisory;
     }

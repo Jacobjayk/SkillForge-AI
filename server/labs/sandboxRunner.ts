@@ -895,6 +895,38 @@ export function normalizeSandboxHarnessCode(
     }
   }
 
+const BLOCKED_HARNESS_IMPORTS = new Set([
+  'os',
+  'subprocess',
+  'socket',
+  'http',
+  'urllib',
+  'requests',
+  'ctypes',
+  'pty',
+  'shutil',
+  'importlib',
+  'webbrowser',
+  'multiprocessing',
+  'sys',
+  'builtins',
+  'posix',
+  'nt',
+]);
+
+  if (language === 'python') {
+    out = out.replace(
+      /\b__import__\s*\(\s*(['"])([a-zA-Z_][a-zA-Z0-9_.]*)\1\s*\)/g,
+      (full, quote: string, modName: string) => {
+        const rootPkg = modName.split('.')[0];
+        if (BLOCKED_HARNESS_IMPORTS.has(rootPkg)) {
+          return full;
+        }
+        return `_sf_import(${quote}${modName}${quote})`;
+      }
+    );
+  }
+
   if (language === 'javascript' || language === 'typescript') {
     const aliasPattern =
       /(\bfrom\s+['"]|\brequire\s*\(\s*['"])\.\/(?:student_code|submission|user_code|learner_code|main|app|answer|exercise)(\.(?:[cm]?js|tsx?))?(['"])/g;
@@ -1193,10 +1225,39 @@ globals().setdefault("solution", _sf_sol)
 _sf_reserved = {
     "json", "sys", "time", "unittest", "importlib", "resource",
     "TESTS", "results", "_sf_sol", "_sf_alias", "_sf_reserved", "_sf_sym", "_sf_val",
+    "_sf_import", "_sf_blocked_imports", "_sf_pytest_shim",
 }
 for _sf_sym, _sf_val in vars(_sf_sol).items():
     if not _sf_sym.startswith("_") and _sf_sym not in _sf_reserved:
         globals().setdefault(_sf_sym, _sf_val)
+
+_sf_blocked_imports = {
+    "os", "subprocess", "socket", "http", "urllib", "requests",
+    "ctypes", "pty", "shutil", "importlib", "webbrowser", "multiprocessing",
+    "sys", "builtins", "posix", "nt",
+}
+
+def _sf_import(_sf_mod_name):
+    if not isinstance(_sf_mod_name, str) or _sf_mod_name.split(".")[0] in _sf_blocked_imports:
+        raise ImportError(f"Blocked module import in sandbox harness: {_sf_mod_name}")
+    return importlib.import_module(_sf_mod_name)
+
+if "pytest" not in sys.modules and importlib.util.find_spec("pytest") is None:
+    import types as _sf_types
+    class _SfRaisesCtx:
+        def __init__(self, expected_exc):
+            self.expected_exc = expected_exc
+        def __enter__(self):
+            return self
+        def __exit__(self, exc_type, exc_val, exc_tb):
+            if exc_type is None:
+                raise AssertionError(f"DID NOT RAISE {self.expected_exc}")
+            return issubclass(exc_type, self.expected_exc)
+    _sf_pytest_shim = _sf_types.ModuleType("pytest")
+    _sf_pytest_shim.raises = lambda exc: _SfRaisesCtx(exc)
+    _sf_pytest_shim.fail = lambda msg="": (_ for _ in ()).throw(AssertionError(msg))
+    _sf_pytest_shim.mark = type("_SfMark", (), {"__getattr__": lambda _s, _n: (lambda fn: fn)})()
+    sys.modules["pytest"] = _sf_pytest_shim
 
 # Prevent unittest.main() inside generated harnesses from exiting before structured results print
 unittest.main = lambda *a, **kw: None

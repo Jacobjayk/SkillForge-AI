@@ -556,3 +556,101 @@ test('sandboxRunner exposes learner public symbols directly for importless harne
   assert.equal(learnerFakeTest.passed, false);
   assert.equal(learnerFakeTest.totalTests, 0);
 });
+
+test('sandboxRunner safely rewrites allowlisted __import__("pkg") in harnesses while blocking dangerous harness/learner imports', async () => {
+  const { detectRuntimeCapabilities, resolvePythonInterpreter } = await import('./exercises');
+  const { execFileSync } = await import('node:child_process');
+  const caps = detectRuntimeCapabilities();
+  if (!caps.python.supported) return;
+
+  // 1a. Generic Python package harness using __import__("json") always runs when Python is available
+  const jsonHarness = [
+    'import main',
+    'assert getattr(main, "title", None) == __import__("json").loads(\'"Text-Image Generator"\')',
+  ].join('\n');
+  const jsonPass = await executePracticeCodeInSandbox({
+    submissionId: 'sub-py-json-import',
+    language: 'python',
+    learnerCode: 'title = "Text-Image Generator"\n',
+    harnessCode: jsonHarness,
+    allowDevSubprocessInTest: true,
+  });
+  assert.equal(jsonPass.passed, true);
+
+  // 1b. Exact FastAPI harness using __import__('fastapi').FastAPI executes safely and passes valid solution
+  let hasFastApiAndHttpx = false;
+  try {
+    const py = resolvePythonInterpreter();
+    if (py.ok) {
+      execFileSync(py.cmd, [...py.prefixArgs, '-c', 'import fastapi, httpx'], {
+        stdio: 'ignore',
+      });
+      hasFastApiAndHttpx = true;
+    }
+  } catch {
+    hasFastApiAndHttpx = false;
+  }
+
+  if (hasFastApiAndHttpx) {
+    const fastapiHarness = [
+      'import pytest',
+      'import main',
+      'from fastapi.testclient import TestClient',
+      'tests = [',
+      '    (lambda: getattr(main, "app", None) is None, "ensure app exists"),',
+      '    (lambda: not isinstance(main.app, __import__("fastapi").FastAPI), "ensure FastAPI type"),',
+      '    (lambda: main.app.title != "Text-Image Generator", "ensure title"),',
+      ']',
+      'def test_app_initialization():',
+      '    for check, desc in tests:',
+      '        assert not check(), desc',
+      '    with TestClient(main.app) as client:',
+      '        response = client.get("/")',
+      '        assert response.status_code == 404',
+    ].join('\n');
+
+    const passRes = await executePracticeCodeInSandbox({
+      submissionId: 'sub-py-fastapi-import',
+      language: 'python',
+      learnerCode:
+        'from fastapi import FastAPI\napp = FastAPI(title="Text-Image Generator")\n',
+      harnessCode: fastapiHarness,
+      allowDevSubprocessInTest: true,
+    });
+    assert.equal(passRes.passed, true);
+    assert.equal(passRes.passedTests, 1);
+    assert.equal(passRes.totalTests, 1);
+
+    const failRes = await executePracticeCodeInSandbox({
+      submissionId: 'sub-py-fastapi-import-fail',
+      language: 'python',
+      learnerCode: 'from fastapi import FastAPI\napp = FastAPI(title="Wrong")\n',
+      harnessCode: fastapiHarness,
+      allowDevSubprocessInTest: true,
+    });
+    assert.equal(failRes.passed, false);
+    assert.equal(failRes.status, 'failed');
+  }
+
+  // 2. Dangerous __import__('os') inside harness is STILL security_blocked
+  const blockedHarness = await executePracticeCodeInSandbox({
+    submissionId: 'sub-py-blocked-harness-import',
+    language: 'python',
+    learnerCode: 'x = 1\n',
+    harnessCode: 'assert __import__("os").name\n',
+    allowDevSubprocessInTest: true,
+  });
+  assert.equal(blockedHarness.status, 'security_blocked');
+  assert.match(blockedHarness.blockedReason ?? '', /^\[harness\.txt\]/);
+
+  // 3. Learner code calling __import__('fastapi') is STILL security_blocked
+  const blockedLearner = await executePracticeCodeInSandbox({
+    submissionId: 'sub-py-blocked-learner-import',
+    language: 'python',
+    learnerCode: 'mod = __import__("fastapi")\n',
+    harnessCode: 'assert True\n',
+    allowDevSubprocessInTest: true,
+  });
+  assert.equal(blockedLearner.status, 'security_blocked');
+  assert.match(blockedLearner.blockedReason ?? '', /^\[solution\.py\]/);
+});

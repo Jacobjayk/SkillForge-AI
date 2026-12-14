@@ -394,6 +394,16 @@ function spawnIsolatedProcess(params: {
   });
 }
 
+function stripBenignLauncherWarnings(stderr: string): string {
+  if (!stderr) return '';
+  return stderr
+    .replace(
+      /^\[WARNING\]\s*Environment variable %AppData% was not found[\s\S]*?rely on them\.\s*/gim,
+      ''
+    )
+    .trim();
+}
+
 function parseMarkerResults(rawStdout: string): {
   cleanStdout: string;
   testResults: LabTestCaseResult[];
@@ -709,7 +719,7 @@ if any(not r["passed"] for r in results):
       stdout: cleanStdout,
       stderr: proc.timedOut
         ? `Execution aborted after exceeding ${timeoutMs}ms sandbox wall-clock timeout.`
-        : proc.stderr,
+        : stripBenignLauncherWarnings(proc.stderr),
       durationMs: proc.durationMs,
       timedOut: proc.timedOut,
       sandboxIsolation: {
@@ -1003,7 +1013,7 @@ if len(results) == 0 or any(not r["passed"] for r in results):
       stdout: cleanStdout,
       stderr: proc.timedOut
         ? `Execution aborted after exceeding ${timeoutMs}ms sandbox wall-clock timeout.`
-        : proc.stderr,
+        : stripBenignLauncherWarnings(proc.stderr),
       durationMs: proc.durationMs,
       timedOut: proc.timedOut,
       sandboxIsolation: {

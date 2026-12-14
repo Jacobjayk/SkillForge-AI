@@ -112,6 +112,22 @@ test('pickPreferredPracticeSession prioritizes active session for preferred comp
     's-other'
   );
   assert.equal(pickPreferredPracticeSession([], 'c1'), null);
+
+  const sZeroAttemptAbandoned = makePublicSession({
+    id: 's-abandoned-empty',
+    competencyId: 'c1',
+    status: 'abandoned',
+    attempts: [],
+    updatedAt: '2026-04-01T14:00:00.000Z',
+  });
+  assert.equal(
+    pickPreferredPracticeSession([sZeroAttemptAbandoned], 'c1'),
+    null
+  );
+  assert.equal(
+    pickPreferredPracticeSession([sZeroAttemptAbandoned, sActiveC1], 'c1')?.id,
+    's-c1'
+  );
 });
 
 test('getPracticeActionState enforces valid submit, hint, worked solution, next, pause/resume transitions', () => {

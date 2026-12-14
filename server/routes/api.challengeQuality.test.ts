@@ -596,6 +596,73 @@ test('Recursive serialization audit: NO forbidden answer/rubric/test fields or m
   });
 });
 
+test('POST /lessons/enrich abandoning an unsubmitted session does not leave GET /practice/sessions stuck on a 0-attempt abandoned stub', async () => {
+  await withTestServer(async (baseUrl) => {
+    const ws = await reqJson<WorkspaceSnapshot>(baseUrl, '/workspace');
+    const lp = ws.body.learningPaths[0];
+    const mod = lp.milestones[0].modules[0];
+    const les = mod.lessons[0];
+
+    const preSession = await reqJson<PracticeSessionActionResponse>(
+      baseUrl,
+      '/practice/sessions',
+      {
+        method: 'POST',
+        body: JSON.stringify({
+          learningPathId: lp.id,
+          moduleId: mod.id,
+          lessonId: les.id,
+          competencyId: mod.competencyIds[0],
+          source: 'lesson_challenge',
+          clientRequestId: 'pre-enrich-stub-1',
+        }),
+      }
+    );
+    assert.ok(preSession.status === 200 || preSession.status === 201);
+
+    const enriched = await reqJson<Lesson>(baseUrl, '/lessons/enrich', {
+      method: 'POST',
+      body: JSON.stringify({
+        pathId: lp.id,
+        moduleId: mod.id,
+        lessonId: les.id,
+      }),
+    });
+    assert.equal(enriched.status, 200);
+
+    const listAfter = await reqJson<{ sessions: PracticeSessionPublic[] }>(
+      baseUrl,
+      `/practice/sessions?learningPathId=${encodeURIComponent(lp.id)}&moduleId=${encodeURIComponent(mod.id)}&lessonId=${encodeURIComponent(les.id)}`
+    );
+    assert.equal(listAfter.status, 200);
+    assert.equal(
+      listAfter.body.sessions.some(
+        (s) => s.status === 'abandoned' && s.attempts.length === 0
+      ),
+      false
+    );
+
+    const restarted = await reqJson<PracticeSessionActionResponse>(
+      baseUrl,
+      '/practice/sessions',
+      {
+        method: 'POST',
+        body: JSON.stringify({
+          learningPathId: lp.id,
+          moduleId: mod.id,
+          lessonId: les.id,
+          competencyId: mod.competencyIds[0],
+          source: 'lesson_challenge',
+          clientRequestId: 'post-enrich-fresh-1',
+        }),
+      }
+    );
+    assert.ok(restarted.status === 200 || restarted.status === 201);
+    assert.equal(restarted.body.session.status, 'active');
+    assert.equal(restarted.body.session.currentExerciseSubmitted, false);
+  });
+});
+
 test('POST /labs/quick-run executes FastAPI code against public HTTP fixtures without hanging on __main__ uvicorn.run', async () => {
   await withTestServer(async (baseUrl) => {
     const runtimesRes = await reqJson<{

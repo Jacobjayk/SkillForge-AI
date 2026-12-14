@@ -771,20 +771,10 @@ export const CodeIdeEditor: React.FC<CodeIdeEditorProps> = ({
   const [consoleCollapsed, setConsoleCollapsed] = useState(false);
   const [bannerPulse, setBannerPulse] = useState(false);
 
-  // Auto-switch bottom workbench panel: live Console while running, Test Cases when
-  // structured test results arrive, or Console when errors/stdout-only finish.
+  // Always keep Test Cases tab active when running or when a run finishes
   React.useEffect(() => {
-    if (runningCode) {
-      setPanelTab('terminal');
-      setConsoleCollapsed(false);
-      return;
-    }
-    if (terminalOutput) {
-      if (terminalOutput.testResults && terminalOutput.testResults.length > 0) {
-        setPanelTab('cases');
-      } else {
-        setPanelTab('terminal');
-      }
+    if (runningCode || terminalOutput) {
+      setPanelTab('cases');
       setConsoleCollapsed(false);
     }
   }, [terminalOutput, runningCode]);
@@ -1408,7 +1398,7 @@ export const CodeIdeEditor: React.FC<CodeIdeEditorProps> = ({
         >
           <div className="h-9 px-3 border-b border-white/8 bg-[#0B0E15] flex items-center justify-between gap-2 shrink-0">
             <div className="flex items-center gap-1 overflow-x-auto" role="tablist">
-              {(effectiveChecksCount > 0 || activeTestResults.length > 0) && (
+              {(effectiveChecksCount > 0 || activeTestResults.length > 0 || Boolean(onRunCode)) && (
                 <button
                   type="button"
                   role="tab"
@@ -1588,7 +1578,36 @@ export const CodeIdeEditor: React.FC<CodeIdeEditorProps> = ({
           >
             {panelTab === 'cases' ? (
               <div className="space-y-2" data-testid="ide-test-cases-panel">
-                {terminalOutput ? (
+                {runningCode ? (
+                  <div
+                    data-testid="ide-run-loading-banner"
+                    aria-live="polite"
+                    className="flex flex-wrap items-center justify-between gap-2 px-3 py-2 rounded-lg border border-cyan-500/35 bg-cyan-500/10 text-[11px] font-medium text-cyan-200"
+                  >
+                    <span>
+                      Running test cases...{' '}
+                      <span className="font-mono opacity-85">
+                        {executionPhaseDetail ||
+                          (executionPhase === 'loading_runtime'
+                            ? 'Loading Python runtime...'
+                            : executionPhase === 'installing_packages'
+                              ? 'Installing packages...'
+                              : executionPhase === 'transpiling'
+                                ? 'Transpiling TypeScript...'
+                                : 'Executing...')}
+                      </span>
+                    </span>
+                    {onCancelRun && (
+                      <button
+                        type="button"
+                        onClick={onCancelRun}
+                        className="px-2 py-0.5 rounded bg-red-600/80 hover:bg-red-500 text-white text-[10px]"
+                      >
+                        Cancel
+                      </button>
+                    )}
+                  </div>
+                ) : terminalOutput ? (
                   <div
                     data-testid="ide-run-status-banner"
                     className={`flex flex-wrap items-center justify-between gap-2 px-3 py-2 rounded-lg border text-[11px] font-medium ${
@@ -1649,6 +1668,24 @@ export const CodeIdeEditor: React.FC<CodeIdeEditorProps> = ({
                     )}
                   </div>
                 ) : null}
+
+                {!runningCode &&
+                  terminalOutput &&
+                  (terminalOutput.compilationError || terminalOutput.runtimeError) && (
+                    <div
+                      data-testid="ide-cases-error-box"
+                      className="px-3 py-2 rounded-lg border border-red-500/35 bg-red-500/10 space-y-1 font-mono"
+                    >
+                      <div className="text-[10px] uppercase tracking-wider text-red-300 font-semibold">
+                        {terminalOutput.compilationError
+                          ? 'Compilation / Syntax Error'
+                          : 'Runtime Error / Traceback'}
+                      </div>
+                      <pre className="text-[11px] text-red-200 whitespace-pre-wrap overflow-x-auto">
+                        {terminalOutput.compilationError ?? terminalOutput.runtimeError}
+                      </pre>
+                    </div>
+                  )}
 
                 {activeTestResults.length > 0 ? (
                   <div className="space-y-1.5">

@@ -70,6 +70,16 @@ function fileNameForLanguage(language: LabLanguage): string {
   return 'solution.js';
 }
 
+function stripBenignLauncherWarnings(stderr?: string): string {
+  if (!stderr) return '';
+  return stderr
+    .replace(
+      /^\[WARNING\]\s*Environment variable %AppData% was not found[\s\S]*?rely on them\.\s*/gim,
+      ''
+    )
+    .trim();
+}
+
 interface LessonChallengeSectionProps {
   lessonId: string;
   lessonTitle: string;
@@ -718,9 +728,13 @@ export function LessonChallengeSection({
                 {viewedAttempt.evaluation.sandboxSummary.stdout}
               </pre>
             )}
-            {viewedAttempt.evaluation.sandboxSummary.stderr && (
+            {stripBenignLauncherWarnings(
+              viewedAttempt.evaluation.sandboxSummary.stderr
+            ) && (
               <pre className="overflow-x-auto whitespace-pre-wrap text-red-300">
-                {viewedAttempt.evaluation.sandboxSummary.stderr}
+                {stripBenignLauncherWarnings(
+                  viewedAttempt.evaluation.sandboxSummary.stderr
+                )}
               </pre>
             )}
           </div>
@@ -1127,6 +1141,25 @@ export function LessonChallengeSection({
               </div>
             )}
           </div>
+
+          {session.status !== 'active' && !session.currentExerciseSubmitted && (
+            <div
+              data-testid="challenge-inactive-session-banner"
+              className="p-3 rounded-lg border border-amber-500/30 bg-amber-500/10 flex flex-wrap items-center justify-between gap-2 text-xs text-amber-100"
+            >
+              <span>
+                This challenge session was paused or superseded by a lesson update.
+              </span>
+              <button
+                type="button"
+                disabled={busy}
+                onClick={onStartLessonChallenge}
+                className="px-2.5 py-1 rounded-md bg-blue-600 hover:bg-blue-500 disabled:opacity-50 text-white text-[11px] font-semibold"
+              >
+                Start Fresh Session
+              </button>
+            </div>
+          )}
 
           {submissionBanner && !isCodePracticeFormat(exercise.format) && !useCodeEditorForText && (
             <div
@@ -1592,9 +1625,13 @@ export function LessonChallengeSection({
                       {viewedAttempt.evaluation.sandboxSummary.stdout}
                     </pre>
                   )}
-                  {viewedAttempt.evaluation.sandboxSummary.stderr && (
+                  {stripBenignLauncherWarnings(
+                    viewedAttempt.evaluation.sandboxSummary.stderr
+                  ) && (
                     <pre className="overflow-x-auto whitespace-pre-wrap text-red-300">
-                      {viewedAttempt.evaluation.sandboxSummary.stderr}
+                      {stripBenignLauncherWarnings(
+                        viewedAttempt.evaluation.sandboxSummary.stderr
+                      )}
                     </pre>
                   )}
                 </div>

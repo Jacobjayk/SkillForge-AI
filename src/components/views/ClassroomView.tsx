@@ -338,6 +338,9 @@ export function ClassroomView({
       return;
     }
 
+    setPracticeSession((prev) =>
+      prev && prev.lessonId === activeLesson.id ? prev : null
+    );
     let cancelled = false;
     const loadSeq = ++practiceLoadSeqRef.current;
     setPracticeLoadingList(true);
@@ -353,7 +356,10 @@ export function ClassroomView({
           sessions,
           adaptiveCompId ?? activeMod.competencyIds[0]
         );
-        if (preferred) {
+        if (
+          preferred &&
+          !(preferred.status === 'abandoned' && preferred.attempts.length === 0)
+        ) {
           setPracticeSession(preferred);
           return;
         }

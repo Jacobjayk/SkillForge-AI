@@ -120,9 +120,12 @@ export function pickPreferredPracticeSession(
   sessions: PracticeSessionPublic[],
   preferredCompetencyId?: string
 ): PracticeSessionPublic | null {
-  if (sessions.length === 0) return null;
+  const usable = sessions.filter(
+    (s) => !(s.status === 'abandoned' && s.attempts.length === 0)
+  );
+  if (usable.length === 0) return null;
 
-  const sorted = [...sessions].sort(
+  const sorted = [...usable].sort(
     (a, b) => new Date(b.updatedAt).getTime() - new Date(a.updatedAt).getTime()
   );
 

@@ -5583,7 +5583,10 @@ apiRouter.get(
           : 20,
     });
 
-    let validSessions = sessions;
+    let validSessions =
+      validStatus === 'abandoned'
+        ? sessions
+        : sessions.filter((s) => !(s.status === 'abandoned' && s.attempts.length === 0));
     const queryPathId =
       typeof req.query.learningPathId === 'string' ? req.query.learningPathId : undefined;
     const queryLessonId =
@@ -5597,7 +5600,7 @@ apiRouter.get(
         .find((l) => l.id === queryLessonId);
       if (targetLesson) {
         const filtered: typeof sessions = [];
-        for (const s of sessions) {
+        for (const s of validSessions) {
           if (isPracticeSessionStaleForLesson(s, targetLesson)) {
             await repo
               .updatePracticeSession(

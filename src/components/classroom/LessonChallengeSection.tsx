@@ -44,6 +44,7 @@ import {
   isCodePracticeFormat,
   isObjectivePracticeFormat,
   resolveChallengeEditorState,
+  shouldDiscardExecutionResult,
   splitStructuredCriteria,
 } from '../../utils/adaptivePracticeUi';
 import {
@@ -248,7 +249,7 @@ export function LessonChallengeSection({
     exercise?.id,
     exercise?.starterCode,
     session?.currentExerciseSubmitted,
-    session?.version,
+    session?.status,
     session?.attempts.length,
   ]);
 
@@ -475,10 +476,16 @@ export function LessonChallengeSection({
         },
       });
       if (
-        out.stale ||
-        activeExecutionIdRef.current !== executionId ||
-        (typeof Worker !== 'undefined' &&
-          !getSharedBrowserExecutionManager().isScopeCurrent(scopeKey, executionId))
+        shouldDiscardExecutionResult({
+          stale: out.stale,
+          mode: out.mode,
+          runtimeId: out.runtimeId,
+          activeExecutionId: activeExecutionIdRef.current,
+          executionId,
+          isBrowserScopeCurrent:
+            typeof Worker === 'undefined' ||
+            getSharedBrowserExecutionManager().isScopeCurrent(scopeKey, executionId),
+        })
       ) {
         return;
       }

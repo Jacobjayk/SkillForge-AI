@@ -17,7 +17,74 @@ import {
 } from './browserRuntimeManager';
 
 const CALLABLE_EXPRESSION_RE = /^[A-Za-z_$][\w$.]*\s*\([\s\S]*\)$/;
-const HTTP_FIXTURE_RE = /^(GET|POST|PUT|DELETE|PATCH)\s+\/\S*(?:\s+[\s\S]+)?$/i;
+const PROSE_HTTP_FIXTURE_RE =
+  /^(?:send\s+(?:a\s+)?)?(GET|POST|PUT|DELETE|PATCH)\b(?:\s+(?:request|call))?(?:\s+(?:to|at|on|endpoint|path|route|url))*\s+(\/[^\s,;'"`)\]]+)(?:\s+([\s\S]+))?$/i;
+
+function extractBalancedJson(raw: string): string | null {
+  const trimmed = raw.trim();
+  if (!trimmed.startsWith('{') && !trimmed.startsWith('[')) return null;
+  const openChar = trimmed[0];
+  const closeChar = openChar === '{' ? '}' : ']';
+  let depth = 0;
+  let inString = false;
+  let escapeNext = false;
+  for (let i = 0; i < trimmed.length; i++) {
+    const ch = trimmed[i];
+    if (inString) {
+      if (escapeNext) {
+        escapeNext = false;
+      } else if (ch === '\\') {
+        escapeNext = true;
+      } else if (ch === '"') {
+        inString = false;
+      }
+      continue;
+    }
+    if (ch === '"') {
+      inString = true;
+    } else if (ch === openChar) {
+      depth += 1;
+    } else if (ch === closeChar) {
+      depth -= 1;
+      if (depth === 0) {
+        const candidate = trimmed.slice(0, i + 1);
+        try {
+          JSON.parse(candidate);
+          return candidate;
+        } catch {
+          return null;
+        }
+      }
+    }
+  }
+  return null;
+}
+
+/**
+ * Normalizes both strict HTTP fixtures (`GET /hello`) and natural-language
+ * check descriptions (`GET request to /hello using TestClient`,
+ * `Send a POST request to /items with {"name": "book"}`) into a runnable
+ * `METHOD /path` (or `METHOD /path <json>`) string, or `null` if not HTTP.
+ */
+export function normalizeHttpFixtureInput(candidate?: string): string | null {
+  const trimmed = candidate?.trim() ?? '';
+  if (!trimmed) return null;
+  const m = trimmed.match(PROSE_HTTP_FIXTURE_RE);
+  if (!m) return null;
+  const method = m[1].toUpperCase();
+  const path = m[2].replace(/[.,;:'")\]`]+$/, '');
+  if (!path.startsWith('/')) return null;
+
+  const rest = (m[3] ?? '').trim();
+  if (!rest) return `${method} ${path}`;
+
+  const bodyCandidate = rest.replace(/^(?:with\s+(?:(?:json|body|payload)\s+)?)/i, '').trim();
+  const jsonBody = extractBalancedJson(bodyCandidate);
+  if (jsonBody) {
+    return `${method} ${path} ${jsonBody}`;
+  }
+  return `${method} ${path}`;
+}
 
 export function isRunnableExpressionFixture(candidate?: string): boolean {
   const trimmed = candidate?.trim() ?? '';
@@ -25,13 +92,13 @@ export function isRunnableExpressionFixture(candidate?: string): boolean {
 }
 
 export function isRunnableHttpFixture(candidate?: string): boolean {
-  const trimmed = candidate?.trim() ?? '';
-  return Boolean(trimmed && HTTP_FIXTURE_RE.test(trimmed));
+  return Boolean(normalizeHttpFixtureInput(candidate));
 }
 
 /**
- * Collects public HTTP route fixtures (e.g. `GET /greet/Alice`) from public
- * examples and visible checks for server-sandbox execution.
+ * Collects public HTTP route fixtures (e.g. `GET /greet/Alice` or
+ * `GET request to /hello using TestClient`) from public examples and visible
+ * checks for server-sandbox execution.
  */
 export function collectServerHttpFixtures(
   exercise: PracticeExercisePublic
@@ -50,22 +117,24 @@ export function collectServerHttpFixtures(
   };
 
   examples.forEach((ex, idx) => {
-    if (isRunnableHttpFixture(ex.input)) {
+    const normalizedInput = normalizeHttpFixtureInput(ex.input);
+    if (normalizedInput) {
       pushUnique({
         id: `http-ex-${idx + 1}`,
         name: ex.description?.trim() || ex.input.trim(),
-        input: ex.input.trim(),
+        input: normalizedInput,
         ...(ex.output ? { expectedOutput: ex.output } : {}),
       });
     }
   });
 
   checks.forEach((c, idx) => {
-    if (isRunnableHttpFixture(c.input)) {
+    const normalizedInput = normalizeHttpFixtureInput(c.input);
+    if (normalizedInput) {
       pushUnique({
         id: c.id || `http-chk-${idx + 1}`,
         name: c.label,
-        input: c.input!.trim(),
+        input: normalizedInput,
         ...(c.expectedOutput ? { expectedOutput: c.expectedOutput } : {}),
       });
     }

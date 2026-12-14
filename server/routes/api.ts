@@ -4851,11 +4851,53 @@ def _sf_assert_expected(actual_val, expected_raw, input_expr=None):
         actual=str(actual_json),
     )
 
+def _sf_parse_http_input(expr):
+    m = re.match(
+        r"^(?:send\\s+(?:a\\s+)?)?(GET|POST|PUT|DELETE|PATCH)\\b(?:\\s+(?:request|call))?(?:\\s+(?:to|at|on|endpoint|path|route|url))*\\s+(/[^\\s,;'\\x22)\\]\`]+)(?:\\s+(.*))?$",
+        expr.strip(),
+        re.IGNORECASE | re.DOTALL,
+    )
+    if not m:
+        return None
+    method = m.group(1).upper()
+    url_path = m.group(2).rstrip(".,;:'\\x22)\\]\`")
+    rest = (m.group(3) or "").strip()
+    body_raw = None
+    if rest:
+        body_cand = re.sub(r"^(?:with\\s+(?:(?:json|body|payload)\\s+)?)", "", rest, flags=re.IGNORECASE).strip()
+        if body_cand.startswith("{") or body_cand.startswith("["):
+            try:
+                _, end_idx = json.JSONDecoder().raw_decode(body_cand)
+                body_raw = body_cand[:end_idx]
+            except Exception:
+                try:
+                    ast.literal_eval(body_cand)
+                    body_raw = body_cand
+                except Exception:
+                    body_raw = None
+    return method, url_path, body_raw
+
+def _sf_extract_embedded_json(raw_text):
+    txt = str(raw_text)
+    for idx, ch in enumerate(txt):
+        if ch in "{[":
+            sub = txt[idx:]
+            try:
+                _, end_idx = json.JSONDecoder().raw_decode(sub)
+                return sub[:end_idx]
+            except Exception:
+                try:
+                    ast.literal_eval(sub)
+                    return sub
+                except Exception:
+                    return None
+    return None
+
 def _sf_run_fixture(fx):
     expr = str(fx.get("input", "")).strip()
     expected = fx.get("expectedOutput")
-    http_match = re.match(r"^(GET|POST|PUT|DELETE|PATCH)\\s+(/[^\\s]*)(?:\\s+(.+))?$", expr, re.IGNORECASE | re.DOTALL)
-    if http_match:
+    parsed_http = _sf_parse_http_input(expr)
+    if parsed_http is not None:
         app = _sf_find_fastapi_app(solution)
         if app is None:
             raise _SfCheckFailure(
@@ -4865,9 +4907,7 @@ def _sf_run_fixture(fx):
                 actual="Missing app",
             )
         from fastapi.testclient import TestClient
-        method = http_match.group(1).upper()
-        url_path = http_match.group(2)
-        body_raw = http_match.group(3)
+        method, url_path, body_raw = parsed_http
         req_kwargs = {}
         if body_raw is not None and body_raw.strip():
             parsed_body = _sf_parse_struct(body_raw)
@@ -4878,6 +4918,49 @@ def _sf_run_fixture(fx):
         client = TestClient(app)
         resp = client.request(method, url_path, **req_kwargs)
         print(f"[HTTP] {method} {url_path} -> {resp.status_code} {resp.text}")
+        try:
+            actual_body = resp.json()
+        except Exception:
+            actual_body = resp.text
+        actual_str = _sf_format_actual(actual_body)
+
+        status_expect_match = (
+            re.search(r"(?:\\bstatus(?:_code)?\\s*[:=]\\s*|\\bHTTP\\s+)(\\d{3})\\b", str(expected), re.IGNORECASE)
+            if expected is not None
+            else None
+        )
+        if status_expect_match is not None:
+            expected_status = int(status_expect_match.group(1))
+            expected_json_str = _sf_extract_embedded_json(expected)
+            formatted_actual = (
+                f"status_code={resp.status_code}, json={actual_str}"
+                if expected_json_str is not None
+                else f"status_code={resp.status_code}"
+            )
+            if resp.status_code != expected_status:
+                raise _SfCheckFailure(
+                    f"Expected {expected}, got {formatted_actual}",
+                    input_val=expr,
+                    expected=str(expected),
+                    actual=formatted_actual,
+                )
+            if expected_json_str is not None:
+                try:
+                    actual_str = _sf_assert_expected(actual_body, expected_json_str, expr)
+                except _SfCheckFailure as exc:
+                    raise _SfCheckFailure(
+                        f"Expected {expected}, got status_code={resp.status_code}, json={exc.actual}",
+                        input_val=expr,
+                        expected=str(expected),
+                        actual=f"status_code={resp.status_code}, json={exc.actual}",
+                    )
+                formatted_actual = f"status_code={resp.status_code}, json={actual_str}"
+            return {
+                "input": expr,
+                "expected": str(expected),
+                "actual": formatted_actual,
+            }
+
         if not (200 <= resp.status_code < 300):
             raise _SfCheckFailure(
                 f"Expected HTTP 2xx for {method} {url_path}, got {resp.status_code}: {resp.text}",
@@ -4885,11 +4968,6 @@ def _sf_run_fixture(fx):
                 expected=str(expected) if expected is not None else "HTTP 2xx",
                 actual=f"HTTP {resp.status_code}: {resp.text}",
             )
-        try:
-            actual_body = resp.json()
-        except Exception:
-            actual_body = resp.text
-        actual_str = _sf_format_actual(actual_body)
         if expected is not None:
             actual_str = _sf_assert_expected(actual_body, expected, expr)
         return {

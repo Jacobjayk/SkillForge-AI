@@ -15,6 +15,7 @@ import {
   makePracticeClientRequestId,
   pickPreferredPracticeSession,
   resolveChallengeEditorState,
+  shouldDiscardExecutionResult,
 } from './adaptivePracticeUi';
 
 function makePublicSession(
@@ -439,4 +440,58 @@ test('buildSubmittedSandboxTestResults cross-links historical FastAPI checks and
   assert.equal(unlinkedResults[0].input, undefined);
   assert.equal(unlinkedResults[0].expected, undefined);
   assert.equal(unlinkedResults[0].actual, undefined);
+});
+
+test('shouldDiscardExecutionResult preserves current server_authoritative runs while rejecting stale runs', () => {
+  // Server-authoritative runs do not register in BrowserCodeExecutionManager, so isBrowserScopeCurrent is false
+  assert.equal(
+    shouldDiscardExecutionResult({
+      stale: false,
+      mode: 'server_authoritative',
+      runtimeId: 'server_sandbox',
+      activeExecutionId: 'exec-srv-1',
+      executionId: 'exec-srv-1',
+      isBrowserScopeCurrent: false,
+    }),
+    false
+  );
+
+  // Superseded server-authoritative run must still be discarded
+  assert.equal(
+    shouldDiscardExecutionResult({
+      stale: false,
+      mode: 'server_authoritative',
+      runtimeId: 'server_sandbox',
+      activeExecutionId: 'exec-srv-2',
+      executionId: 'exec-srv-1',
+      isBrowserScopeCurrent: false,
+    }),
+    true
+  );
+
+  // Browser-formative run with stale browser scope must be discarded
+  assert.equal(
+    shouldDiscardExecutionResult({
+      stale: false,
+      mode: 'browser_formative',
+      runtimeId: 'pyodide',
+      activeExecutionId: 'exec-br-1',
+      executionId: 'exec-br-1',
+      isBrowserScopeCurrent: false,
+    }),
+    true
+  );
+
+  // Explicit stale flag discards any result
+  assert.equal(
+    shouldDiscardExecutionResult({
+      stale: true,
+      mode: 'server_authoritative',
+      runtimeId: 'server_sandbox',
+      activeExecutionId: 'exec-srv-1',
+      executionId: 'exec-srv-1',
+      isBrowserScopeCurrent: true,
+    }),
+    true
+  );
 });

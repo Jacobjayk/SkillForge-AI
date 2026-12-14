@@ -6,6 +6,7 @@ import {
   collectServerHttpFixtures,
   executeChallengeInBestRuntime,
   inferPublicFastApiHttpFixtures,
+  normalizeHttpFixtureInput,
   partitionPublicFixtures,
 } from '../challengeExecutionClient';
 import {
@@ -597,4 +598,58 @@ test('inferPublicFastApiHttpFixtures derives concrete GET fixtures from prose-on
   assert.equal(inferred[0]?.expectedOutput, '{"message": "Hello, Alice!"}');
   assert.equal(inferred[1]?.input, 'GET /greet/Bob');
   assert.equal(inferred[1]?.expectedOutput, '{"message": "Hello, Bob!"}');
+});
+
+test('normalizeHttpFixtureInput and collectServerHttpFixtures support natural-language FastAPI route descriptions', () => {
+  assert.equal(normalizeHttpFixtureInput('GET request to /hello'), 'GET /hello');
+  assert.equal(
+    normalizeHttpFixtureInput('GET request to /hello using TestClient'),
+    'GET /hello'
+  );
+  assert.equal(
+    normalizeHttpFixtureInput('Send a POST request to /items with {"name": "book"} using TestClient'),
+    'POST /items {"name": "book"}'
+  );
+  assert.equal(normalizeHttpFixtureInput('add(1, 2)'), null);
+  assert.equal(normalizeHttpFixtureInput('Install FastAPI'), null);
+
+  const exercise = {
+    id: 'ex-hello-prose',
+    competencyId: 'comp-1',
+    title: 'Build first GET endpoint',
+    format: 'code_writing',
+    difficulty: 'Beginner',
+    prompt: 'Define GET /hello',
+    instructions: ['Return {"message": "Hello, World!"}'],
+    codeLanguage: 'python',
+    visibleChecks: [
+      {
+        id: 'chk-1',
+        label: 'Calling the endpoint returns the greeting JSON.',
+        input: 'GET request to /hello',
+        expectedOutput: '{"message": "Hello, World!"}',
+      },
+      {
+        id: 'chk-2',
+        label: 'Test client confirms correct status and payload.',
+        input: 'GET request to /hello using TestClient',
+        expectedOutput: 'status_code=200, json={"message": "Hello, World!"}',
+      },
+    ],
+    hintsRevealedCount: 0,
+    totalHintsAvailable: 0,
+    revealedHints: [],
+    workedSolutionRevealed: false,
+    expectedExamples: [],
+  } as unknown as PracticeExercisePublic;
+
+  const collected = collectServerHttpFixtures(exercise);
+  assert.equal(collected.length, 2);
+  assert.equal(collected[0]?.input, 'GET /hello');
+  assert.equal(collected[0]?.expectedOutput, '{"message": "Hello, World!"}');
+  assert.equal(collected[1]?.input, 'GET /hello');
+  assert.equal(
+    collected[1]?.expectedOutput,
+    'status_code=200, json={"message": "Hello, World!"}'
+  );
 });

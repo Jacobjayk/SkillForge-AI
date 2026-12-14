@@ -810,5 +810,93 @@ if __name__ == "__main__":
     assert.equal(syntaxRes.body.status, 'compilation_error');
     assert.equal(syntaxRes.body.passed, false);
     assert.ok(syntaxRes.body.compilationError && syntaxRes.body.compilationError.includes('SyntaxError'));
+
+    // 5. Natural-language HTTP fixtures & status_code=200, json={...} expectations (Lesson 3 regression)
+    const helloCode = `from fastapi import FastAPI
+
+app = FastAPI()
+
+@app.get("/hello")
+def hello():
+    return {"message": "Hello, World!"}
+`;
+    const helloPassRes = await reqJson<{
+      status: string;
+      passed: boolean;
+      passedTests: number;
+      totalTests: number;
+      testResults: Array<{
+        passed: boolean;
+        input?: string;
+        expected?: string;
+        actual?: string;
+      }>;
+    }>(baseUrl, '/labs/quick-run', {
+      method: 'POST',
+      body: JSON.stringify({
+        language: 'python',
+        code: helloCode,
+        executionId: 'qrun-hello-pass',
+        fixtures: [
+          {
+            id: 'chk-1',
+            name: 'Calling the endpoint returns the greeting JSON.',
+            input: 'GET request to /hello',
+            expectedOutput: '{"message": "Hello, World!"}',
+          },
+          {
+            id: 'chk-2',
+            name: 'Test client confirms correct status and payload.',
+            input: 'GET request to /hello using TestClient',
+            expectedOutput: 'status_code=200, json={"message": "Hello, World!"}',
+          },
+        ],
+      }),
+    });
+    assert.equal(helloPassRes.status, 200);
+    assert.equal(helloPassRes.body.status, 'passed');
+    assert.equal(helloPassRes.body.passed, true);
+    assert.equal(helloPassRes.body.passedTests, 2);
+    assert.equal(helloPassRes.body.totalTests, 2);
+    assert.equal(helloPassRes.body.testResults[0]?.passed, true);
+    assert.equal(helloPassRes.body.testResults[1]?.passed, true);
+    assert.equal(
+      helloPassRes.body.testResults[1]?.expected,
+      'status_code=200, json={"message": "Hello, World!"}'
+    );
+    assert.match(helloPassRes.body.testResults[1]?.actual ?? '', /status_code=200/);
+
+    // Buggy /hello payload fails status_code + json comparison with clear actual output
+    const helloFailRes = await reqJson<{
+      status: string;
+      passed: boolean;
+      failedTests: number;
+      testResults: Array<{
+        passed: boolean;
+        expected?: string;
+        actual?: string;
+      }>;
+    }>(baseUrl, '/labs/quick-run', {
+      method: 'POST',
+      body: JSON.stringify({
+        language: 'python',
+        code: helloCode.replace('Hello, World!', 'Wrong Greeting'),
+        executionId: 'qrun-hello-fail',
+        fixtures: [
+          {
+            id: 'chk-2',
+            name: 'Test client confirms correct status and payload.',
+            input: 'GET request to /hello using TestClient',
+            expectedOutput: 'status_code=200, json={"message": "Hello, World!"}',
+          },
+        ],
+      }),
+    });
+    assert.equal(helloFailRes.status, 200);
+    assert.equal(helloFailRes.body.status, 'failed');
+    assert.equal(helloFailRes.body.passed, false);
+    assert.equal(helloFailRes.body.failedTests, 1);
+    assert.equal(helloFailRes.body.testResults[0]?.passed, false);
+    assert.match(helloFailRes.body.testResults[0]?.actual ?? '', /Wrong Greeting/);
   });
 });

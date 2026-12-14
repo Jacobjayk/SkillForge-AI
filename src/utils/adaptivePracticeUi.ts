@@ -557,4 +557,24 @@ export function buildSubmittedSandboxTestResults(params: {
   });
 }
 
+export function shouldDiscardExecutionResult(params: {
+  stale?: boolean;
+  mode?: 'browser_formative' | 'server_authoritative';
+  runtimeId?: string;
+  activeExecutionId: string | null;
+  executionId: string;
+  isBrowserScopeCurrent: boolean;
+}): boolean {
+  if (params.stale === true) return true;
+  if (params.activeExecutionId !== params.executionId) return true;
+  if (
+    params.mode === 'browser_formative' &&
+    params.runtimeId !== 'unavailable' &&
+    !params.isBrowserScopeCurrent
+  ) {
+    return true;
+  }
+  return false;
+}
+
 export { extractStarterCodeAndCleanPrompt, splitStructuredCriteria };

@@ -33,6 +33,25 @@
   font-variant-numeric: tabular-nums;
 }
 
+@keyframes sf-confetti-pop {
+  0% {
+    opacity: 0;
+    transform: translate(0, 0) scale(0.4) rotate(0deg);
+  }
+  25% {
+    opacity: 1;
+    transform: translate(calc(var(--tx, 0px) * 0.45), calc(var(--ty, -40px) * 0.65)) scale(1.05) rotate(90deg);
+  }
+  100% {
+    opacity: 0;
+    transform: translate(var(--tx, 0px), var(--ty, -70px)) scale(0.75) rotate(240deg);
+  }
+}
+
+.sf-confetti-piece {
+  animation: sf-confetti-pop 950ms cubic-bezier(0.2, 0.8, 0.2, 1) forwards;
+}
+
 /* Subtle, accessible focus ring */
 :focus-visible {
   outline: 2px solid #3B82F6;

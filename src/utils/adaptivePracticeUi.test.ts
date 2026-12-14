@@ -16,6 +16,7 @@ import {
   pickPreferredPracticeSession,
   resolveChallengeEditorState,
   shouldDiscardExecutionResult,
+  shouldTriggerPassCelebration,
 } from './adaptivePracticeUi';
 
 function makePublicSession(
@@ -493,5 +494,90 @@ test('shouldDiscardExecutionResult preserves current server_authoritative runs w
       isBrowserScopeCurrent: true,
     }),
     true
+  );
+});
+
+test('shouldTriggerPassCelebration fires only on newly submitted correct attempts', () => {
+  const passAttempt = {
+    id: 'att-new-pass',
+    exerciseId: 'ex-1',
+    exerciseTitle: 'Hello',
+    mode: 'guided' as const,
+    difficulty: 'Beginner' as const,
+    format: 'code_writing' as const,
+    targetCompetencyId: 'c1',
+    promptSummary: 'Prompt',
+    patternFingerprint: 'fp',
+    submission: { codeResponse: 'def hello(): return {"message": "Hello, World!"}' },
+    assistanceLevel: 'independent' as const,
+    hintsUsedCount: 0,
+    workedSolutionViewedBeforeSubmit: false,
+    evaluation: {
+      outcome: 'correct' as const,
+      scorePercent: 100,
+      passed: true,
+      verificationMethod: 'sandbox_execution' as const,
+      feedbackSummary: 'All passed',
+      criterionResults: [],
+      reasoningGaps: [],
+      detectedMisconceptions: [],
+      suggestedNextSteps: [],
+      explanation: 'Exp',
+      referenceSolution: 'Ref',
+      evaluatedAt: '2026-12-14T12:00:00Z',
+    },
+    evidenceRecorded: true,
+    evidenceReason: 'Recorded',
+    misconceptionIdsRecorded: [],
+    submittedAt: '2026-12-14T12:00:00Z',
+  };
+
+  // Fires on fresh correct submission
+  assert.equal(
+    shouldTriggerPassCelebration({
+      previousAttemptIds: new Set(['att-old']),
+      latestAttempt: passAttempt,
+      didJustSubmit: true,
+    }),
+    true
+  );
+
+  // Never fires on page load / revisit (didJustSubmit false)
+  assert.equal(
+    shouldTriggerPassCelebration({
+      previousAttemptIds: new Set(),
+      latestAttempt: passAttempt,
+      didJustSubmit: false,
+    }),
+    false
+  );
+
+  // Never fires twice for an already-known attempt ID
+  assert.equal(
+    shouldTriggerPassCelebration({
+      previousAttemptIds: new Set(['att-new-pass']),
+      latestAttempt: passAttempt,
+      didJustSubmit: true,
+    }),
+    false
+  );
+
+  // Never fires for partially_correct or incorrect submissions
+  assert.equal(
+    shouldTriggerPassCelebration({
+      previousAttemptIds: new Set(),
+      latestAttempt: {
+        ...passAttempt,
+        id: 'att-partial',
+        evaluation: {
+          ...passAttempt.evaluation,
+          outcome: 'partially_correct',
+          passed: false,
+          scorePercent: 50,
+        },
+      },
+      didJustSubmit: true,
+    }),
+    false
   );
 });

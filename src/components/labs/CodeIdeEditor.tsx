@@ -1,4 +1,5 @@
 import React, { useMemo, useRef, useState } from 'react';
+import { Terminal } from 'lucide-react';
 import type {
   ChallengeExpectedExample,
   ChallengeVisibleCheck,
@@ -759,23 +760,36 @@ export const CodeIdeEditor: React.FC<CodeIdeEditorProps> = ({
   const effectiveChecksCount =
     (visibleChecks.length > 0 ? visibleChecks.length : testCriteria.length) +
     extraExamples.length;
-  const [panelTab, setPanelTab] = useState<
-    'cases' | 'todos' | 'problems' | 'terminal' | 'result'
-  >(() =>
-    effectiveChecksCount > 0
-      ? 'cases'
-      : /\bTODO\b/i.test(value)
-        ? 'todos'
-        : 'problems'
+  const [panelTab, setPanelTab] = useState<'cases' | 'problems' | 'result'>(() =>
+    effectiveChecksCount > 0 || Boolean(onRunCode) ? 'cases' : 'problems'
   );
+  const [showOutputStrip, setShowOutputStrip] = useState(false);
   const [consoleCollapsed, setConsoleCollapsed] = useState(false);
   const [bannerPulse, setBannerPulse] = useState(false);
+  const todoCursorRef = useRef(0);
 
-  // Always keep Test Cases tab active when running or when a run finishes
+  // Always keep Test Cases tab active when running or when a run finishes,
+  // and auto-open the split Console strip only when errors/stdout have no test case cards.
   React.useEffect(() => {
-    if (runningCode || terminalOutput) {
+    if (runningCode) {
       setPanelTab('cases');
       setConsoleCollapsed(false);
+      return;
+    }
+    if (terminalOutput) {
+      setPanelTab('cases');
+      setConsoleCollapsed(false);
+      const hasCaseCards = (terminalOutput.testResults?.length ?? 0) > 0;
+      const needsConsoleVisibility = Boolean(
+        terminalOutput.compilationError ||
+          terminalOutput.runtimeError ||
+          terminalOutput.executed === false ||
+          terminalOutput.status === 'executed_no_tests' ||
+          (!hasCaseCards && (terminalOutput.stdout || terminalOutput.stderr))
+      );
+      if (needsConsoleVisibility) {
+        setShowOutputStrip(true);
+      }
     }
   }, [terminalOutput, runningCode]);
 
@@ -1047,13 +1061,197 @@ export const CodeIdeEditor: React.FC<CodeIdeEditorProps> = ({
     Boolean(submittedTestSummary);
   const showWorkbenchConsole = Boolean(
     onRunCode ||
-      terminalOutput ||
       activeTestResults.length > 0 ||
       diagnostics.length > 0 ||
-      todoItems.length > 0 ||
       effectiveChecksCount > 0 ||
       resultTabContent
   );
+  const resolvedPanelTab: 'cases' | 'problems' | 'result' =
+    panelTab === 'problems' && diagnostics.length === 0
+      ? 'cases'
+      : panelTab === 'result' && !resultTabContent
+        ? 'cases'
+        : panelTab;
+
+  const outputStatusTone = terminalOutput
+    ? terminalOutput.passed &&
+      terminalOutput.executed !== false &&
+      terminalOutput.status !== 'executed_no_tests'
+      ? 'bg-emerald-400'
+      : terminalOutput.status === 'executed_no_tests'
+        ? 'bg-cyan-400'
+        : terminalOutput.executed === false
+          ? 'bg-amber-400'
+          : 'bg-red-400'
+    : null;
+
+  const renderConsoleBody = () => {
+    if (runningCode) {
+      return (
+        <div
+          aria-live="polite"
+          className="flex flex-wrap items-center justify-between gap-2 text-slate-300 text-[11px] font-mono"
+        >
+          <span>
+            $ {language === 'python' ? `python ${fileName}` : `node ${fileName}`} —{' '}
+            {executionPhaseDetail ||
+              (executionPhase === 'loading_runtime'
+                ? 'loading Python WebAssembly runtime...'
+                : executionPhase === 'installing_packages'
+                  ? 'installing packages...'
+                  : executionPhase === 'transpiling'
+                    ? 'transpiling TypeScript...'
+                    : 'executing...')}
+          </span>
+          {onCancelRun && (
+            <button
+              type="button"
+              onClick={onCancelRun}
+              className="px-2 py-0.5 rounded bg-red-600/80 hover:bg-red-500 text-white text-[10px]"
+            >
+              Cancel
+            </button>
+          )}
+        </div>
+      );
+    }
+    if (!terminalOutput) {
+      return (
+        <div className="text-slate-500 text-[11px] font-mono space-y-1">
+          <div>
+            Click <strong className="text-slate-300">▶ Run</strong> to run {fileName} against public checks and inspect stdout / stderr.
+          </div>
+          {runtimeBadge && (
+            <div className={runtimeBadge.supported ? 'text-slate-400' : 'text-amber-300'}>
+              Runtime: {runtimeBadge.label}
+              {runtimeBadge.reason ? ` — ${runtimeBadge.reason}` : ''}
+            </div>
+          )}
+        </div>
+      );
+    }
+
+    const isExecutedNoTests =
+      terminalOutput.status === 'executed_no_tests' &&
+      terminalOutput.executed !== false;
+    const effectivePassed =
+      terminalOutput.passed &&
+      terminalOutput.executed !== false &&
+      !isExecutedNoTests;
+    const isNonExecutedNotice = terminalOutput.executed === false;
+    const noticeText =
+      terminalOutput.unsupportedReason ??
+      terminalOutput.unavailableReason ??
+      terminalOutput.limitationNote;
+
+    return (
+      <div aria-live="polite" data-testid="ide-console-output" className="space-y-2 font-mono">
+        <div className="flex flex-wrap items-center justify-between gap-2 text-[11px] text-slate-400">
+          <div className="flex flex-wrap items-center gap-2">
+            <span>
+              $ {language === 'python' ? `python ${fileName}` : `node ${fileName}`}
+            </span>
+            <span
+              className={`px-1.5 py-0.5 rounded text-[10px] font-semibold ${
+                effectivePassed
+                  ? 'bg-emerald-500/15 text-emerald-300'
+                  : isExecutedNoTests
+                    ? 'bg-cyan-500/15 text-cyan-200'
+                    : isNonExecutedNotice
+                      ? 'bg-amber-500/15 text-amber-300'
+                      : 'bg-red-500/15 text-red-300'
+              }`}
+            >
+              {effectivePassed
+                ? `passed (${terminalOutput.durationMs}ms)`
+                : isExecutedNoTests
+                  ? `executed · no public tests (${terminalOutput.durationMs}ms)`
+                  : isNonExecutedNotice
+                    ? `${terminalOutput.status} — not executed`
+                    : `${terminalOutput.status} (${terminalOutput.durationMs}ms)`}
+            </span>
+            {terminalOutput.runtimeName && (
+              <span className="px-1.5 py-0.5 rounded bg-white/5 text-slate-300 text-[10px]">
+                {terminalOutput.runtimeName}
+                {terminalOutput.runtimeVersion ? ` v${terminalOutput.runtimeVersion}` : ''}
+              </span>
+            )}
+          </div>
+          {terminalOutput.mode && (
+            <span
+              data-testid="ide-execution-mode-label"
+              className={`px-1.5 py-0.5 rounded text-[10px] border ${
+                terminalOutput.mode === 'browser_formative'
+                  ? 'border-cyan-500/25 bg-cyan-500/10 text-cyan-200'
+                  : 'border-indigo-500/25 bg-indigo-500/10 text-indigo-200'
+              }`}
+            >
+              {terminalOutput.mode === 'browser_formative'
+                ? 'Formative Browser Run'
+                : 'Server Sandbox Run'}
+            </span>
+          )}
+        </div>
+
+        {noticeText && (
+          <div className="px-2.5 py-1.5 rounded border border-amber-500/25 bg-amber-500/8 text-amber-200 whitespace-pre-wrap text-[11px]">
+            {noticeText}
+          </div>
+        )}
+
+        {terminalOutput.compilationError && (
+          <div
+            data-testid="ide-compilation-error"
+            className="px-2.5 py-1.5 rounded border border-red-500/30 bg-red-500/8 space-y-1"
+          >
+            <div className="text-[10px] uppercase tracking-wider text-red-300 font-semibold">
+              Compilation / Syntax Error
+            </div>
+            <pre className="text-red-200 whitespace-pre-wrap overflow-x-auto text-[11px]">
+              {terminalOutput.compilationError}
+            </pre>
+          </div>
+        )}
+
+        {terminalOutput.runtimeError && (
+          <div
+            data-testid="ide-runtime-error"
+            className="px-2.5 py-1.5 rounded border border-red-500/30 bg-red-500/8 space-y-1"
+          >
+            <div className="text-[10px] uppercase tracking-wider text-red-300 font-semibold">
+              Runtime Error / Traceback
+            </div>
+            <pre className="text-red-200 whitespace-pre-wrap overflow-x-auto text-[11px]">
+              {terminalOutput.runtimeError}
+            </pre>
+          </div>
+        )}
+
+        {terminalOutput.stdout && (
+          <pre className="p-2 rounded bg-[#0c1018] border border-white/8 text-slate-200 whitespace-pre-wrap overflow-x-auto text-[11px]">
+            {terminalOutput.stdout}
+          </pre>
+        )}
+
+        {terminalOutput.stderr && (
+          <pre className="p-2 rounded bg-[#160b0f] border border-red-500/20 text-red-300 whitespace-pre-wrap overflow-x-auto text-[11px]">
+            {terminalOutput.stderr}
+          </pre>
+        )}
+
+        {(effectivePassed || isExecutedNoTests) &&
+          !terminalOutput.stdout &&
+          !terminalOutput.stderr &&
+          !noticeText && (
+            <div className={effectivePassed ? 'text-emerald-300 text-[11px]' : 'text-cyan-200 text-[11px]'}>
+              {effectivePassed
+                ? '✓ Executed cleanly with zero errors.'
+                : 'Executed cleanly with zero errors, but no runnable public assertions exist — click Submit for server evaluation.'}
+            </div>
+          )}
+      </div>
+    );
+  };
   const errorCount = diagnostics.filter((d) => d.severity === 'error').length;
   const warningCount = diagnostics.length - errorCount;
   const canResetStarter = Boolean(
@@ -1110,8 +1308,9 @@ export const CodeIdeEditor: React.FC<CodeIdeEditorProps> = ({
             <button
               type="button"
               onClick={() => {
-                setPanelTab('todos');
-                jumpToLine(todoItems[0].line);
+                const idx = todoCursorRef.current % todoItems.length;
+                todoCursorRef.current = idx + 1;
+                jumpToLine(todoItems[idx].line);
               }}
               className="hidden sm:inline-flex text-[11px] font-mono px-1.5 py-0.5 rounded bg-amber-500/15 text-amber-300 hover:bg-amber-500/25 transition-colors whitespace-nowrap"
               title="Jump to next TODO"
@@ -1122,7 +1321,10 @@ export const CodeIdeEditor: React.FC<CodeIdeEditorProps> = ({
           {errorCount > 0 && (
             <button
               type="button"
-              onClick={() => setPanelTab('problems')}
+              onClick={() => {
+                setPanelTab('problems');
+                setConsoleCollapsed(false);
+              }}
               className="text-[11px] font-mono text-red-300 hover:underline whitespace-nowrap"
             >
               ● {errorCount} error{errorCount === 1 ? '' : 's'}
@@ -1131,7 +1333,10 @@ export const CodeIdeEditor: React.FC<CodeIdeEditorProps> = ({
           {warningCount > 0 && (
             <button
               type="button"
-              onClick={() => setPanelTab('problems')}
+              onClick={() => {
+                setPanelTab('problems');
+                setConsoleCollapsed(false);
+              }}
               className="text-[11px] font-mono text-amber-300 hover:underline whitespace-nowrap"
             >
               ▲ {warningCount}
@@ -1177,9 +1382,37 @@ export const CodeIdeEditor: React.FC<CodeIdeEditorProps> = ({
                   ■ Cancel
                 </button>
               )}
+              <button
+                type="button"
+                data-testid="ide-console-toggle"
+                onClick={() => setShowOutputStrip((prev) => !prev)}
+                aria-pressed={showOutputStrip}
+                title={showOutputStrip ? 'Hide console output strip' : 'Show console output strip'}
+                className={`inline-flex items-center gap-1.5 px-2 py-1 rounded-md border text-xs font-medium transition-colors whitespace-nowrap ${
+                  showOutputStrip
+                    ? 'border-cyan-400/50 bg-cyan-500/12 text-cyan-200'
+                    : 'border-white/10 bg-white/3 hover:bg-white/8 text-slate-300'
+                }`}
+              >
+                <Terminal className="w-3 h-3" />
+                <span className="hidden md:inline">Console</span>
+                {outputStatusTone && (
+                  <span className={`w-1.5 h-1.5 rounded-full ${outputStatusTone}`} />
+                )}
+              </button>
             </div>
           )}
-          {onSubmitCode && (
+          {readOnly && submissionBanner ? (
+            <button
+              type="button"
+              data-testid="ide-edit-retry-btn"
+              disabled={submissionBanner.retrying}
+              onClick={submissionBanner.onEditAndRetry}
+              className="inline-flex items-center gap-1 px-3 py-1 rounded-md bg-blue-600 hover:bg-blue-500 disabled:opacity-50 text-white text-xs font-medium transition-colors whitespace-nowrap"
+            >
+              <span>{submissionBanner.retrying ? 'Unlocking...' : 'Edit & Retry'}</span>
+            </button>
+          ) : onSubmitCode ? (
             <button
               type="button"
               disabled={submitDisabled || submittingCode}
@@ -1188,15 +1421,15 @@ export const CodeIdeEditor: React.FC<CodeIdeEditorProps> = ({
             >
               <span>{submittingCode ? 'Checking...' : submitLabel}</span>
             </button>
-          )}
+          ) : null}
         </div>
       </div>
 
-      {/* Explicit Submitted Lock Banner */}
+      {/* Explicit Submitted Lock Banner (single-line status, CTA lives in top toolbar) */}
       {readOnly && submissionBanner && (
         <div
           data-testid="ide-submission-banner"
-          className={`px-3.5 py-2 border-b flex flex-wrap items-center justify-between gap-2 text-xs transition-colors ${
+          className={`px-3.5 py-1.5 border-b flex items-center justify-between gap-2 text-[11px] transition-colors ${
             bannerPulse
               ? 'ring-2 ring-inset ring-blue-400/70 '
               : ''
@@ -1214,19 +1447,10 @@ export const CodeIdeEditor: React.FC<CodeIdeEditorProps> = ({
             <span className="font-semibold">
               Attempt #{submissionBanner.attemptNumber} submitted ({submissionBanner.outcomeLabel})
             </span>
-            <span className="text-slate-300 hidden sm:inline">
-              — Editor is read-only to preserve your submission history.
+            <span className="text-slate-300/85 hidden sm:inline">
+              — Read-only submission history
             </span>
           </div>
-          <button
-            type="button"
-            data-testid="ide-edit-retry-btn"
-            disabled={submissionBanner.retrying}
-            onClick={submissionBanner.onEditAndRetry}
-            className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-md bg-blue-600 hover:bg-blue-500 disabled:opacity-50 text-white text-[11px] font-semibold transition-colors shrink-0"
-          >
-            <span>{submissionBanner.retrying ? 'Unlocking...' : 'Edit & Retry'}</span>
-          </button>
         </div>
       )}
 
@@ -1385,7 +1609,43 @@ export const CodeIdeEditor: React.FC<CodeIdeEditorProps> = ({
         </div>
       </div>
 
-      {/* SkillForge Bottom Workbench Console (collapsible) */}
+      {/* Collapsible Split Console Output Strip (sits between code and test panel) */}
+      {showOutputStrip && onRunCode && (
+        <div
+          data-testid="ide-output-strip"
+          className="border-t border-white/10 bg-[#070A11] flex flex-col shrink-0"
+        >
+          <div className="px-3 py-1 border-b border-white/8 bg-[#0A0E17] flex items-center justify-between gap-2">
+            <span className="text-[10px] font-mono uppercase tracking-wider text-slate-400">
+              Console Output
+            </span>
+            <div className="flex items-center gap-2.5">
+              {terminalOutput && onClearTerminal && (
+                <button
+                  type="button"
+                  onClick={onClearTerminal}
+                  className="text-[10px] text-slate-400 hover:text-white"
+                >
+                  Clear
+                </button>
+              )}
+              <button
+                type="button"
+                onClick={() => setShowOutputStrip(false)}
+                aria-label="Hide console output"
+                className="text-[11px] text-slate-400 hover:text-white leading-none px-1"
+              >
+                ×
+              </button>
+            </div>
+          </div>
+          <div className="p-2.5 max-h-28 overflow-y-auto text-xs">
+            {renderConsoleBody()}
+          </div>
+        </div>
+      )}
+
+      {/* SkillForge Focused Bottom Test & Results Panel */}
       {showWorkbenchConsole && (
         <div
           className={`border-t border-white/10 bg-[#080B12] flex flex-col transition-[height] duration-150 ${
@@ -1403,13 +1663,13 @@ export const CodeIdeEditor: React.FC<CodeIdeEditorProps> = ({
                   type="button"
                   role="tab"
                   data-testid="ide-test-cases-tab"
-                  aria-selected={panelTab === 'cases' && !consoleCollapsed}
+                  aria-selected={resolvedPanelTab === 'cases' && !consoleCollapsed}
                   onClick={() => {
                     setPanelTab('cases');
                     setConsoleCollapsed(false);
                   }}
                   className={`px-2.5 py-2 text-[11px] font-medium border-b-2 transition-colors inline-flex items-center gap-1.5 whitespace-nowrap ${
-                    panelTab === 'cases' && !consoleCollapsed
+                    resolvedPanelTab === 'cases' && !consoleCollapsed
                       ? 'border-cyan-400 text-white'
                       : 'border-transparent text-slate-400 hover:text-slate-200'
                   }`}
@@ -1448,13 +1708,13 @@ export const CodeIdeEditor: React.FC<CodeIdeEditorProps> = ({
                 <button
                   type="button"
                   role="tab"
-                  aria-selected={panelTab === 'result' && !consoleCollapsed}
+                  aria-selected={resolvedPanelTab === 'result' && !consoleCollapsed}
                   onClick={() => {
                     setPanelTab('result');
                     setConsoleCollapsed(false);
                   }}
                   className={`px-2.5 py-2 text-[11px] font-medium border-b-2 transition-colors inline-flex items-center gap-1.5 whitespace-nowrap ${
-                    panelTab === 'result' && !consoleCollapsed
+                    resolvedPanelTab === 'result' && !consoleCollapsed
                       ? 'border-cyan-400 text-white'
                       : 'border-transparent text-slate-400 hover:text-slate-200'
                   }`}
@@ -1475,94 +1735,32 @@ export const CodeIdeEditor: React.FC<CodeIdeEditorProps> = ({
                   )}
                 </button>
               )}
-              {onRunCode && (
+              {diagnostics.length > 0 && (
                 <button
                   type="button"
                   role="tab"
-                  aria-selected={panelTab === 'terminal' && !consoleCollapsed}
+                  aria-selected={resolvedPanelTab === 'problems' && !consoleCollapsed}
                   onClick={() => {
-                    setPanelTab('terminal');
-                    setConsoleCollapsed(false);
-                  }}
-                  className={`px-2.5 py-2 text-[11px] font-medium border-b-2 transition-colors inline-flex items-center gap-1.5 whitespace-nowrap ${
-                    panelTab === 'terminal' && !consoleCollapsed
-                      ? 'border-cyan-400 text-white'
-                      : 'border-transparent text-slate-400 hover:text-slate-200'
-                  }`}
-                >
-                  <span>Console</span>
-                  {terminalOutput && (
-                    <span
-                      className={`w-1.5 h-1.5 rounded-full ${
-                        terminalOutput.passed &&
-                        terminalOutput.executed !== false &&
-                        terminalOutput.status !== 'executed_no_tests'
-                          ? 'bg-emerald-400'
-                          : terminalOutput.status === 'executed_no_tests'
-                            ? 'bg-cyan-400'
-                            : terminalOutput.executed === false
-                              ? 'bg-amber-400'
-                              : 'bg-red-400'
-                      }`}
-                    />
-                  )}
-                </button>
-              )}
-              {(todoItems.length > 0 ||
-                (starterCode && /\bTODO\b/i.test(starterCode))) && (
-                <button
-                  type="button"
-                  role="tab"
-                  aria-selected={panelTab === 'todos' && !consoleCollapsed}
-                  onClick={() => {
-                    setPanelTab('todos');
+                    setPanelTab('problems');
                     setConsoleCollapsed(false);
                   }}
                   className={`px-2.5 py-2 text-[11px] font-medium border-b-2 transition-colors whitespace-nowrap ${
-                    panelTab === 'todos' && !consoleCollapsed
+                    resolvedPanelTab === 'problems' && !consoleCollapsed
                       ? 'border-cyan-400 text-white'
                       : 'border-transparent text-slate-400 hover:text-slate-200'
                   }`}
                 >
-                  TODOs ({todoItems.length})
+                  Problems ({diagnostics.length})
                 </button>
               )}
-              <button
-                type="button"
-                role="tab"
-                aria-selected={panelTab === 'problems' && !consoleCollapsed}
-                onClick={() => {
-                  setPanelTab('problems');
-                  setConsoleCollapsed(false);
-                }}
-                className={`px-2.5 py-2 text-[11px] font-medium border-b-2 transition-colors whitespace-nowrap ${
-                  panelTab === 'problems' && !consoleCollapsed
-                    ? 'border-cyan-400 text-white'
-                    : 'border-transparent text-slate-400 hover:text-slate-200'
-                }`}
-              >
-                Problems ({diagnostics.length})
-              </button>
             </div>
 
             <div className="flex items-center gap-2 shrink-0">
-              {!consoleCollapsed &&
-                panelTab === 'terminal' &&
-                terminalOutput &&
-                onClearTerminal && (
-                  <button
-                    type="button"
-                    onClick={onClearTerminal}
-                    className="text-[11px] text-slate-500 hover:text-slate-200"
-                  >
-                    Clear
-                  </button>
-                )}
               <button
                 type="button"
                 onClick={() => setConsoleCollapsed((v) => !v)}
-                aria-label={consoleCollapsed ? 'Expand console' : 'Shrink console'}
-                title={consoleCollapsed ? 'Expand console' : 'Minimize console'}
+                aria-label={consoleCollapsed ? 'Expand test panel' : 'Minimize test panel'}
+                title={consoleCollapsed ? 'Expand test panel' : 'Minimize test panel'}
                 className="px-1.5 py-0.5 rounded text-[11px] font-mono text-slate-400 hover:text-white hover:bg-white/6"
               >
                 {consoleCollapsed ? '▴' : '▾'}
@@ -1576,13 +1774,13 @@ export const CodeIdeEditor: React.FC<CodeIdeEditorProps> = ({
               fullHeight ? 'flex-1 min-h-0' : 'min-h-23 max-h-48'
             }`}
           >
-            {panelTab === 'cases' ? (
+            {resolvedPanelTab === 'cases' ? (
               <div className="space-y-2" data-testid="ide-test-cases-panel">
                 {runningCode ? (
                   <div
                     data-testid="ide-run-loading-banner"
                     aria-live="polite"
-                    className="flex flex-wrap items-center justify-between gap-2 px-3 py-2 rounded-lg border border-cyan-500/35 bg-cyan-500/10 text-[11px] font-medium text-cyan-200"
+                    className="flex flex-wrap items-center justify-between gap-2 px-2.5 py-1.5 rounded-lg border border-cyan-500/35 bg-cyan-500/10 text-[11px] font-medium text-cyan-200"
                   >
                     <span>
                       Running test cases...{' '}
@@ -1610,58 +1808,60 @@ export const CodeIdeEditor: React.FC<CodeIdeEditorProps> = ({
                 ) : terminalOutput ? (
                   <div
                     data-testid="ide-run-status-banner"
-                    className={`flex flex-wrap items-center justify-between gap-2 px-3 py-2 rounded-lg border text-[11px] font-medium ${
-                      terminalOutput.passed &&
-                      terminalOutput.executed !== false &&
-                      terminalOutput.status !== 'executed_no_tests'
-                        ? 'border-emerald-500/40 bg-emerald-500/12 text-emerald-200'
-                        : terminalOutput.status === 'executed_no_tests'
-                          ? 'border-cyan-500/35 bg-cyan-500/10 text-cyan-200'
-                          : 'border-red-500/40 bg-red-500/12 text-red-200'
-                    }`}
+                    className="flex flex-wrap items-center justify-between gap-2 px-1 py-0.5 text-[11px] font-medium"
                   >
-                    <span>
+                    <span
+                      className={
+                        terminalOutput.passed &&
+                        terminalOutput.executed !== false &&
+                        terminalOutput.status !== 'executed_no_tests'
+                          ? 'text-emerald-300'
+                          : terminalOutput.status === 'executed_no_tests'
+                            ? 'text-cyan-300'
+                            : 'text-red-300'
+                      }
+                    >
                       {terminalOutput.passed &&
                       terminalOutput.executed !== false &&
                       terminalOutput.status !== 'executed_no_tests'
-                        ? `✓ Passed (${terminalOutput.passedTests ?? 0}/${terminalOutput.totalTests ?? 0} test cases in ${terminalOutput.durationMs}ms) — Click Submit to complete and unlock Next Lesson.`
+                        ? `✓ All ${terminalOutput.totalTests ?? 0} tests passed · ${terminalOutput.durationMs}ms — Click Submit to complete.`
                         : terminalOutput.status === 'executed_no_tests'
-                          ? `Ran cleanly (${terminalOutput.durationMs}ms) — no runnable public test cases; inspect Console or click Submit.`
+                          ? `Ran cleanly (${terminalOutput.durationMs}ms) — no runnable public checks; inspect Console or click Submit.`
                           : terminalOutput.totalTests && terminalOutput.totalTests > 0
-                            ? `✕ Failed (${terminalOutput.passedTests ?? 0}/${terminalOutput.totalTests} test cases passed) — Compare Expected vs Your Output below.`
-                            : `✕ Run did not pass (${terminalOutput.status}) — inspect Console for details.`}
+                            ? `✕ ${terminalOutput.passedTests ?? 0}/${terminalOutput.totalTests} tests passed — Compare Expected vs Your Output below.`
+                            : `✕ Run did not pass (${terminalOutput.status}) — inspect Console below.`}
                     </span>
                     <button
                       type="button"
-                      onClick={() => setPanelTab('terminal')}
-                      className="text-[10px] font-mono underline opacity-85 hover:opacity-100 shrink-0"
+                      onClick={() => setShowOutputStrip((prev) => !prev)}
+                      className="text-[10px] font-mono text-slate-400 hover:text-white underline shrink-0"
                     >
-                      View Console
+                      {showOutputStrip ? 'Hide Console' : 'Show Console'}
                     </button>
                   </div>
                 ) : usingSubmittedResults && submittedTestSummary ? (
                   <div
                     data-testid="ide-submitted-status-banner"
-                    className={`flex flex-wrap items-center justify-between gap-2 px-3 py-2 rounded-lg border text-[11px] font-medium ${
-                      submittedTestSummary.passed
-                        ? 'border-emerald-500/40 bg-emerald-500/12 text-emerald-200'
-                        : 'border-red-500/40 bg-red-500/12 text-red-200'
-                    }`}
+                    className="flex flex-wrap items-center justify-between gap-2 px-1 py-0.5 text-[11px] font-medium"
                   >
-                    <span>
+                    <span
+                      className={
+                        submittedTestSummary.passed ? 'text-emerald-300' : 'text-red-300'
+                      }
+                    >
                       {submittedTestSummary.passed
-                        ? `✓ Passed (${submittedTestSummary.passedTests}/${submittedTestSummary.totalTests} sandbox tests${
+                        ? `✓ Passed ${submittedTestSummary.passedTests}/${submittedTestSummary.totalTests} sandbox tests${
                             submittedTestSummary.durationMs !== undefined
-                              ? ` in ${submittedTestSummary.durationMs}ms`
+                              ? ` · ${submittedTestSummary.durationMs}ms`
                               : ''
-                          } · ${Math.round(submittedTestSummary.scorePercent ?? 100)}%)`
-                        : `✕ ${submittedTestSummary.passedTests}/${submittedTestSummary.totalTests} sandbox tests passed — inspect test results below.`}
+                          } (${Math.round(submittedTestSummary.scorePercent ?? 100)}%)`
+                        : `✕ ${submittedTestSummary.passedTests}/${submittedTestSummary.totalTests} sandbox tests passed`}
                     </span>
                     {resultTabContent && (
                       <button
                         type="button"
                         onClick={() => setPanelTab('result')}
-                        className="text-[10px] font-mono underline opacity-85 hover:opacity-100 shrink-0"
+                        className="text-[10px] font-mono text-slate-400 hover:text-white underline shrink-0"
                       >
                         View Test Results
                       </button>
@@ -1824,267 +2024,24 @@ export const CodeIdeEditor: React.FC<CodeIdeEditorProps> = ({
                   </div>
                 )}
               </div>
-            ) : panelTab === 'result' && resultTabContent ? (
+            ) : resolvedPanelTab === 'result' && resultTabContent ? (
               <div>{resultTabContent}</div>
-            ) : panelTab === 'todos' ? (
-              todoItems.length === 0 ? (
-                <div className="text-emerald-300/90 text-[11px] font-mono">
-                  ✓ All TODO steps implemented — click ▶ Run or Submit to verify your solution.
-                </div>
-              ) : (
-                todoItems.map((todo, idx) => (
-                  <button
-                    key={`${todo.line}-${idx}`}
-                    type="button"
-                    onClick={() => jumpToLine(todo.line)}
-                    className="w-full text-left flex items-start gap-2 px-2.5 py-1.5 rounded-lg border border-amber-500/15 bg-amber-500/4 hover:bg-amber-500/9 text-amber-200 font-mono"
-                  >
-                    <span className="shrink-0 font-semibold text-amber-400">
-                      ☐ Ln {todo.line}
-                    </span>
-                    <span className="leading-relaxed">{todo.text}</span>
-                  </button>
-                ))
-              )
-            ) : panelTab === 'problems' ? (
-              diagnostics.length === 0 ? (
-                <div className="text-emerald-300/90 text-[11px] font-mono">
-                  ✓ No live syntax or static issues detected.
-                </div>
-              ) : (
-                diagnostics.map((d, idx) => (
-                  <button
-                    key={`${d.line}-${idx}`}
-                    type="button"
-                    onClick={() => jumpToLine(d.line)}
-                    className={`w-full text-left flex items-start gap-2 px-2.5 py-1.5 rounded-lg hover:bg-white/4 font-mono ${
-                      d.severity === 'error' ? 'text-red-300' : 'text-amber-300'
-                    }`}
-                  >
-                    <span className="shrink-0 font-semibold">
-                      {d.severity === 'error' ? '✕' : '▲'} Ln {d.line}
-                    </span>
-                    <span className="leading-relaxed">{d.message}</span>
-                  </button>
-                ))
-              )
-            ) : runningCode ? (
-              <div
-                aria-live="polite"
-                className="flex flex-wrap items-center justify-between gap-2 text-slate-300 text-[11px] font-mono"
-              >
-                <span>
-                  $ {language === 'python' ? `python ${fileName}` : `node ${fileName}`} —{' '}
-                  {executionPhaseDetail ||
-                    (executionPhase === 'loading_runtime'
-                      ? 'loading Python WebAssembly runtime...'
-                      : executionPhase === 'installing_packages'
-                        ? 'installing packages...'
-                        : executionPhase === 'transpiling'
-                          ? 'transpiling TypeScript...'
-                          : 'executing...')}
-                </span>
-                {onCancelRun && (
-                  <button
-                    type="button"
-                    onClick={onCancelRun}
-                    className="px-2 py-0.5 rounded bg-red-600/80 hover:bg-red-500 text-white text-[10px]"
-                  >
-                    Cancel
-                  </button>
-                )}
-              </div>
-            ) : !terminalOutput ? (
-              <div className="text-slate-500 text-[11px] font-mono space-y-1">
-                <div>
-                  Click <strong className="text-slate-300">▶ Run</strong> to run {fileName} against public examples and inspect stdout / stderr.
-                </div>
-                {runtimeBadge && (
-                  <div className={runtimeBadge.supported ? 'text-slate-400' : 'text-amber-300'}>
-                    Runtime: {runtimeBadge.label}
-                    {runtimeBadge.reason ? ` — ${runtimeBadge.reason}` : ''}
-                  </div>
-                )}
-              </div>
             ) : (
-              <div aria-live="polite" data-testid="ide-console-output" className="space-y-2.5 font-mono">
-                {(() => {
-                  const isExecutedNoTests =
-                    terminalOutput.status === 'executed_no_tests' &&
-                    terminalOutput.executed !== false;
-                  const effectivePassed =
-                    terminalOutput.passed &&
-                    terminalOutput.executed !== false &&
-                    !isExecutedNoTests;
-                  const isNonExecutedNotice = terminalOutput.executed === false;
-                  const noticeText =
-                    terminalOutput.unsupportedReason ??
-                    terminalOutput.unavailableReason ??
-                    terminalOutput.limitationNote;
-                  return (
-                    <>
-                      <div className="flex flex-wrap items-center justify-between gap-2 text-[11px] text-slate-400">
-                        <div className="flex flex-wrap items-center gap-2">
-                          <span>
-                            $ {language === 'python' ? `python ${fileName}` : `node ${fileName}`}
-                          </span>
-                          <span
-                            className={`px-1.5 py-0.5 rounded text-[10px] font-semibold ${
-                              effectivePassed
-                                ? 'bg-emerald-500/15 text-emerald-300'
-                                : isExecutedNoTests
-                                  ? 'bg-cyan-500/15 text-cyan-200'
-                                  : isNonExecutedNotice
-                                    ? 'bg-amber-500/15 text-amber-300'
-                                    : 'bg-red-500/15 text-red-300'
-                            }`}
-                          >
-                            {effectivePassed
-                              ? `passed (${terminalOutput.durationMs}ms)`
-                              : isExecutedNoTests
-                                ? `executed · no public tests (${terminalOutput.durationMs}ms)`
-                                : isNonExecutedNotice
-                                  ? `${terminalOutput.status} — not executed`
-                                  : `${terminalOutput.status} (${terminalOutput.durationMs}ms)`}
-                          </span>
-                          {terminalOutput.runtimeName && (
-                            <span className="px-1.5 py-0.5 rounded bg-white/5 text-slate-300 text-[10px]">
-                              {terminalOutput.runtimeName}
-                              {terminalOutput.runtimeVersion
-                                ? ` v${terminalOutput.runtimeVersion}`
-                                : ''}
-                            </span>
-                          )}
-                        </div>
-                        {terminalOutput.mode && (
-                          <span
-                            data-testid="ide-execution-mode-label"
-                            className={`px-1.5 py-0.5 rounded text-[10px] border ${
-                              terminalOutput.mode === 'browser_formative'
-                                ? 'border-cyan-500/25 bg-cyan-500/10 text-cyan-200'
-                                : 'border-indigo-500/25 bg-indigo-500/10 text-indigo-200'
-                            }`}
-                          >
-                            {terminalOutput.mode === 'browser_formative'
-                              ? 'Formative Browser Run · Submit for grading'
-                              : 'Server Sandbox Run'}
-                          </span>
-                        )}
-                      </div>
-
-                      {noticeText && (
-                        <div className="px-2.5 py-2 rounded border border-amber-500/25 bg-amber-500/8 text-amber-200 whitespace-pre-wrap text-[11px]">
-                          {noticeText}
-                        </div>
-                      )}
-
-                      {terminalOutput.compilationError && (
-                        <div
-                          data-testid="ide-compilation-error"
-                          className="px-2.5 py-2 rounded border border-red-500/30 bg-red-500/8 space-y-1"
-                        >
-                          <div className="text-[10px] uppercase tracking-wider text-red-300 font-semibold">
-                            Compilation / Syntax Error
-                          </div>
-                          <pre className="text-red-200 whitespace-pre-wrap overflow-x-auto text-[11px]">
-                            {terminalOutput.compilationError}
-                          </pre>
-                        </div>
-                      )}
-
-                      {terminalOutput.runtimeError && (
-                        <div
-                          data-testid="ide-runtime-error"
-                          className="px-2.5 py-2 rounded border border-red-500/30 bg-red-500/8 space-y-1"
-                        >
-                          <div className="text-[10px] uppercase tracking-wider text-red-300 font-semibold">
-                            Runtime Error / Traceback
-                          </div>
-                          <pre className="text-red-200 whitespace-pre-wrap overflow-x-auto text-[11px]">
-                            {terminalOutput.runtimeError}
-                          </pre>
-                        </div>
-                      )}
-
-                      {terminalOutput.testResults && terminalOutput.testResults.length > 0 && (
-                        <div data-testid="ide-test-results" className="space-y-1.5">
-                          <div className="text-[10px] uppercase tracking-wider text-slate-400">
-                            Public Checks ({terminalOutput.passedTests ?? 0}/
-                            {terminalOutput.totalTests ?? terminalOutput.testResults.length}{' '}
-                            passed)
-                          </div>
-                          <div className="space-y-1">
-                            {terminalOutput.testResults.map((tr) => (
-                              <div
-                                key={tr.id}
-                                className={`px-2.5 py-1.5 rounded border text-[11px] space-y-0.5 ${
-                                  tr.passed
-                                    ? 'border-emerald-500/25 bg-emerald-500/6 text-emerald-200'
-                                    : 'border-red-500/25 bg-red-500/6 text-red-200'
-                                }`}
-                              >
-                                <div className="flex items-center justify-between gap-2">
-                                  <span className="font-semibold">
-                                    {tr.passed ? '✓' : '✕'} {tr.name}
-                                  </span>
-                                  <span className="text-[10px] opacity-75">
-                                    {tr.durationMs}ms
-                                  </span>
-                                </div>
-                                {tr.expected !== undefined && (
-                                  <div className="text-[10px] text-slate-300">
-                                    Expected: {tr.expected}
-                                    {tr.actual !== undefined ? ` · Actual: ${tr.actual}` : ''}
-                                  </div>
-                                )}
-                                {tr.message && (
-                                  <div className="text-[10px] text-slate-300">
-                                    {tr.message}
-                                  </div>
-                                )}
-                              </div>
-                            ))}
-                          </div>
-                        </div>
-                      )}
-
-                      {terminalOutput.stdout && (
-                        <div className="space-y-1">
-                          <div className="text-[10px] uppercase tracking-wider text-slate-400">
-                            stdout
-                          </div>
-                          <pre className="p-2 rounded bg-[#0c1018] border border-white/8 text-slate-200 whitespace-pre-wrap overflow-x-auto text-[11px]">
-                            {terminalOutput.stdout}
-                          </pre>
-                        </div>
-                      )}
-
-                      {terminalOutput.stderr && (
-                        <div className="space-y-1">
-                          <div className="text-[10px] uppercase tracking-wider text-red-300">
-                            stderr
-                          </div>
-                          <pre className="p-2 rounded bg-[#160b0f] border border-red-500/20 text-red-300 whitespace-pre-wrap overflow-x-auto text-[11px]">
-                            {terminalOutput.stderr}
-                          </pre>
-                        </div>
-                      )}
-
-                      {(effectivePassed || isExecutedNoTests) &&
-                        !terminalOutput.stdout &&
-                        !terminalOutput.stderr &&
-                        !(terminalOutput.testResults && terminalOutput.testResults.length > 0) &&
-                        !noticeText && (
-                          <div className={effectivePassed ? 'text-emerald-300 text-[11px]' : 'text-cyan-200 text-[11px]'}>
-                            {effectivePassed
-                              ? '✓ Executed cleanly and passed public checks.'
-                              : 'Executed cleanly with zero errors, but no runnable public assertions exist for this lesson — click Submit for server evaluation.'}
-                          </div>
-                        )}
-                    </>
-                  );
-                })()}
-              </div>
+              diagnostics.map((d, idx) => (
+                <button
+                  key={`${d.line}-${idx}`}
+                  type="button"
+                  onClick={() => jumpToLine(d.line)}
+                  className={`w-full text-left flex items-start gap-2 px-2.5 py-1.5 rounded-lg hover:bg-white/4 font-mono ${
+                    d.severity === 'error' ? 'text-red-300' : 'text-amber-300'
+                  }`}
+                >
+                  <span className="shrink-0 font-semibold">
+                    {d.severity === 'error' ? '✕' : '▲'} Ln {d.line}
+                  </span>
+                  <span className="leading-relaxed">{d.message}</span>
+                </button>
+              ))
             )}
           </div>
           )}

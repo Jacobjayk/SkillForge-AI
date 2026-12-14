@@ -2,6 +2,7 @@ import type {
   ChallengeExpectedExample,
   ChallengeVisibleCheck,
   PracticeAssistanceLevel,
+  PracticeAttemptRecord,
   PracticeCriterionEvaluation,
   PracticeExerciseFormat,
   PracticeMode,
@@ -575,6 +576,36 @@ export function shouldDiscardExecutionResult(params: {
     return true;
   }
   return false;
+}
+
+export const AUTO_ADVANCE_STORAGE_KEY = 'skillforge_auto_advance_next_lesson';
+
+export function loadAutoAdvancePreference(): boolean {
+  try {
+    return typeof localStorage !== 'undefined' &&
+      localStorage.getItem(AUTO_ADVANCE_STORAGE_KEY) === 'true';
+  } catch {
+    return false;
+  }
+}
+
+export function saveAutoAdvancePreference(enabled: boolean): void {
+  try {
+    if (typeof localStorage === 'undefined') return;
+    localStorage.setItem(AUTO_ADVANCE_STORAGE_KEY, enabled ? 'true' : 'false');
+  } catch {
+    // ignore storage quota / privacy mode failures
+  }
+}
+
+export function shouldTriggerPassCelebration(params: {
+  previousAttemptIds: ReadonlySet<string>;
+  latestAttempt: PracticeAttemptRecord | null | undefined;
+  didJustSubmit: boolean;
+}): boolean {
+  if (!params.didJustSubmit || !params.latestAttempt) return false;
+  if (params.latestAttempt.evaluation.outcome !== 'correct') return false;
+  return !params.previousAttemptIds.has(params.latestAttempt.id);
 }
 
 export { extractStarterCodeAndCleanPrompt, splitStructuredCriteria };

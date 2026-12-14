@@ -43,8 +43,11 @@ import {
   getPracticeActionState,
   isCodePracticeFormat,
   isObjectivePracticeFormat,
+  loadAutoAdvancePreference,
   resolveChallengeEditorState,
+  saveAutoAdvancePreference,
   shouldDiscardExecutionResult,
+  shouldTriggerPassCelebration,
   splitStructuredCriteria,
 } from '../../utils/adaptivePracticeUi';
 import {
@@ -63,6 +66,7 @@ import {
 } from '../labs/CodeIdeEditor';
 import { renderInline } from '../common/RichText';
 import type { PracticeBusyAction } from './AdaptivePracticePanel';
+import { ChallengeCompleteModal } from './ChallengeCompleteModal';
 
 function fileNameForLanguage(language: LabLanguage): string {
   if (language === 'python') return 'solution.py';
@@ -185,8 +189,44 @@ export function LessonChallengeSection({
     Partial<Record<LabLanguage, boolean>> | undefined
   >(undefined);
   const [terminalOutput, setTerminalOutput] = useState<CodeTerminalOutput | null>(null);
+  const [celebrateAttempt, setCelebrateAttempt] = useState<PracticeAttemptRecord | null>(null);
+  const [autoAdvance, setAutoAdvance] = useState<boolean>(() => loadAutoAdvancePreference());
   const activeExecutionIdRef = useRef<string | null>(null);
   const executionSeqRef = useRef<number>(0);
+  const submittedJustNowRef = useRef(false);
+  const knownAttemptIdsRef = useRef<Set<string>>(new Set());
+
+  const currentSessionId = session?.id ?? null;
+  const latestSessionAttempt =
+    session && session.attempts.length > 0
+      ? session.attempts[session.attempts.length - 1]
+      : null;
+
+  useEffect(() => {
+    knownAttemptIdsRef.current = new Set((session?.attempts ?? []).map((a) => a.id));
+    submittedJustNowRef.current = false;
+    setCelebrateAttempt(null);
+    // Reset only when switching lesson or starting a distinct practice session
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [lessonId, currentSessionId]);
+
+  useEffect(() => {
+    if (
+      shouldTriggerPassCelebration({
+        previousAttemptIds: knownAttemptIdsRef.current,
+        latestAttempt: latestSessionAttempt,
+        didJustSubmit: submittedJustNowRef.current,
+      }) &&
+      latestSessionAttempt
+    ) {
+      knownAttemptIdsRef.current.add(latestSessionAttempt.id);
+      submittedJustNowRef.current = false;
+      setCelebrateAttempt(latestSessionAttempt);
+    } else if (submittedJustNowRef.current && latestSessionAttempt) {
+      knownAttemptIdsRef.current.add(latestSessionAttempt.id);
+      submittedJustNowRef.current = false;
+    }
+  }, [latestSessionAttempt, session?.attempts.length]);
 
   useEffect(() => {
     let cancelled = false;
@@ -527,9 +567,16 @@ export function LessonChallengeSection({
           ? { codeResponse: codeDraft }
           : { textResponse: textDraft.trim() };
 
+    knownAttemptIdsRef.current = new Set(
+      (session?.attempts ?? []).map((a) => a.id)
+    );
+    submittedJustNowRef.current = true;
     const ok = await onSubmitAnswer(payload);
     if (ok && draftKey) {
       clearDraft(draftKey);
+    }
+    if (!ok) {
+      submittedJustNowRef.current = false;
     }
   };
 
@@ -819,7 +866,46 @@ export function LessonChallengeSection({
     : [];
 
   // Dometrain Full-Height Studio Mode for Code Challenges:
-  // Pure edge-to-edge Code IDE + Bottom Test Cases / Test Results / Console / TODOs / Problems
+  const celebrationModal = (
+    <ChallengeCompleteModal
+      open={celebrateAttempt !== null}
+      lessonTitle={lessonTitle}
+      scorePercent={celebrateAttempt?.evaluation.scorePercent ?? 100}
+      passedTests={celebrateAttempt?.evaluation.sandboxSummary?.passedTests}
+      totalTests={celebrateAttempt?.evaluation.sandboxSummary?.totalTests}
+      durationMs={celebrateAttempt?.evaluation.sandboxSummary?.durationMs}
+      verificationLabel={
+        celebrateAttempt
+          ? formatVerificationMethodLabel(
+              celebrateAttempt.evaluation.verificationMethod
+            )
+          : 'Verified'
+      }
+      assistanceLabel={
+        celebrateAttempt
+          ? formatPracticeAssistanceLabel(celebrateAttempt.assistanceLevel)
+          : 'Independent'
+      }
+      hasNextLesson={Boolean(nextLesson && onNavigateNextLesson)}
+      hasModuleQuiz={Boolean(onOpenModuleQuiz)}
+      autoAdvance={autoAdvance}
+      onToggleAutoAdvance={(next) => {
+        setAutoAdvance(next);
+        saveAutoAdvancePreference(next);
+      }}
+      onReviewSolution={() => setCelebrateAttempt(null)}
+      onContinue={() => {
+        setCelebrateAttempt(null);
+        if (nextLesson && onNavigateNextLesson) {
+          onNavigateNextLesson();
+        } else if (onOpenModuleQuiz) {
+          onOpenModuleQuiz();
+        }
+      }}
+    />
+  );
+
+  // Pure edge-to-edge Code IDE + Bottom Test Cases / Test Results / Problems
   if (studioMode && session && exercise && isCodeEditorVisible) {
     const activeLang = isCodePracticeFormat(exercise.format)
       ? exercise.codeLanguage ?? inferredEditorLanguage
@@ -968,6 +1054,7 @@ export function LessonChallengeSection({
           />
         </div>
         {renderLessonNavigationBar(true)}
+        {celebrationModal}
       </section>
     );
   }
@@ -1712,6 +1799,7 @@ export function LessonChallengeSection({
           )}
         </div>
       )}
+      {celebrationModal}
     </section>
   );
 }

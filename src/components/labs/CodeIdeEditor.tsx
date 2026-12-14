@@ -1141,7 +1141,10 @@ export const CodeIdeEditor: React.FC<CodeIdeEditorProps> = ({
     const isNonExecutedNotice = terminalOutput.executed === false;
     const noticeText =
       terminalOutput.unsupportedReason ??
-      terminalOutput.unavailableReason ??
+      (terminalOutput.executed === false ||
+      terminalOutput.status === 'unavailable_runtime'
+        ? terminalOutput.unavailableReason
+        : undefined) ??
       terminalOutput.limitationNote;
 
     return (

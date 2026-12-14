@@ -5172,6 +5172,11 @@ apiRouter.post(
       ...(cap?.version ? { runtimeVersion: cap.version } : {}),
     });
 
+    const runtimeUnavailableReason =
+      !unified.executed || unified.status === 'unavailable_runtime'
+        ? result.sandboxIsolation?.containerUnavailableReason
+        : undefined;
+
     if (sanitizedFixtures.length === 0 && result.status === 'passed') {
       res.json({
         ...unified,
@@ -5185,14 +5190,13 @@ apiRouter.post(
         limitationNote:
           unified.limitationNote ||
           'Executed cleanly in the server sandbox with zero runnable public test fixtures. Review stdout above and click Submit for authoritative grading.',
-        unavailableReason: result.sandboxIsolation?.containerUnavailableReason,
       });
       return;
     }
 
     res.json({
       ...unified,
-      unavailableReason: result.sandboxIsolation?.containerUnavailableReason,
+      ...(runtimeUnavailableReason ? { unavailableReason: runtimeUnavailableReason } : {}),
     });
   })
 );

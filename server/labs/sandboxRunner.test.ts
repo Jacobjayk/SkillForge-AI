@@ -489,3 +489,70 @@ test('sandboxRunner executes unittest.TestCase and top-level assert harnesses wh
   assert.equal(emptyHarness.passed, false);
   assert.equal(emptyHarness.totalTests, 0);
 });
+
+test('sandboxRunner exposes learner public symbols directly for importless harnesses without collecting learner test_* helpers', async () => {
+  const { detectRuntimeCapabilities } = await import('./exercises');
+  if (!detectRuntimeCapabilities().python.supported) return;
+
+  // 1. Top-level assertion harness calling get_curl_command() without import
+  const topLevelPass = await executePracticeCodeInSandbox({
+    submissionId: 'sub-py-direct-sym-pass',
+    language: 'python',
+    learnerCode:
+      'def get_curl_command():\n    return "curl http://127.0.0.1:8000/hello"\n',
+    harnessCode:
+      'assert get_curl_command() == "curl http://127.0.0.1:8000/hello"\n',
+    allowDevSubprocessInTest: true,
+  });
+  assert.equal(topLevelPass.passed, true);
+  assert.equal(topLevelPass.passedTests, 1);
+  assert.equal(topLevelPass.totalTests, 1);
+
+  const topLevelFail = await executePracticeCodeInSandbox({
+    submissionId: 'sub-py-direct-sym-fail',
+    language: 'python',
+    learnerCode:
+      'def get_curl_command():\n    return "curl http://localhost:8000"\n',
+    harnessCode:
+      'assert get_curl_command() == "curl http://127.0.0.1:8000/hello"\n',
+    allowDevSubprocessInTest: true,
+  });
+  assert.equal(topLevelFail.passed, false);
+
+  // 2. def test_* harness calling get_curl_command() directly without import
+  const testFnPass = await executePracticeCodeInSandbox({
+    submissionId: 'sub-py-direct-sym-fn-pass',
+    language: 'python',
+    learnerCode:
+      'def get_curl_command():\n    return "curl http://127.0.0.1:8000/hello"\n',
+    harnessCode:
+      'def test_curl():\n    assert get_curl_command() == "curl http://127.0.0.1:8000/hello"\n',
+    allowDevSubprocessInTest: true,
+  });
+  assert.equal(testFnPass.passed, true);
+  assert.equal(testFnPass.passedTests, 1);
+  assert.equal(testFnPass.totalTests, 1);
+
+  // 3. Learner missing get_curl_command still fails honestly with NameError
+  const missingSym = await executePracticeCodeInSandbox({
+    submissionId: 'sub-py-direct-sym-missing',
+    language: 'python',
+    learnerCode: 'def other():\n    return "nope"\n',
+    harnessCode:
+      'assert get_curl_command() == "curl http://127.0.0.1:8000/hello"\n',
+    allowDevSubprocessInTest: true,
+  });
+  assert.equal(missingSym.passed, false);
+  assert.match(missingSym.stderr, /NameError/);
+
+  // 4. Learner test_* function must not be collected as a grading test
+  const learnerFakeTest = await executePracticeCodeInSandbox({
+    submissionId: 'sub-py-learner-test-helper',
+    language: 'python',
+    learnerCode: 'def test_fake():\n    pass\n',
+    harnessCode: 'x = 1\n',
+    allowDevSubprocessInTest: true,
+  });
+  assert.equal(learnerFakeTest.passed, false);
+  assert.equal(learnerFakeTest.totalTests, 0);
+});

@@ -1189,6 +1189,15 @@ for _sf_alias in ("student_code", "submission", "user_code", "learner_code", "ma
     if _sf_alias not in sys.modules and importlib.util.find_spec(_sf_alias) is None:
         sys.modules[_sf_alias] = _sf_sol
 
+globals().setdefault("solution", _sf_sol)
+_sf_reserved = {
+    "json", "sys", "time", "unittest", "importlib", "resource",
+    "TESTS", "results", "_sf_sol", "_sf_alias", "_sf_reserved", "_sf_sym", "_sf_val",
+}
+for _sf_sym, _sf_val in vars(_sf_sol).items():
+    if not _sf_sym.startswith("_") and _sf_sym not in _sf_reserved:
+        globals().setdefault(_sf_sym, _sf_val)
+
 # Prevent unittest.main() inside generated harnesses from exiting before structured results print
 unittest.main = lambda *a, **kw: None
 
@@ -1198,10 +1207,10 @@ if "TESTS" not in globals() or not TESTS:
     _sf_collected = [
         (name.replace("_", " ").strip(), obj)
         for name, obj in list(globals().items())
-        if name.startswith("test_") and callable(obj)
+        if name.startswith("test_") and callable(obj) and getattr(obj, "__module__", None) == "__main__"
     ]
     for _sf_cls_name, _sf_cls in list(globals().items()):
-        if isinstance(_sf_cls, type) and issubclass(_sf_cls, unittest.TestCase) and _sf_cls is not unittest.TestCase:
+        if isinstance(_sf_cls, type) and issubclass(_sf_cls, unittest.TestCase) and _sf_cls is not unittest.TestCase and getattr(_sf_cls, "__module__", None) == "__main__":
             for _sf_m_name in sorted(dir(_sf_cls)):
                 if _sf_m_name.startswith("test_") and callable(getattr(_sf_cls, _sf_m_name, None)):
                     def _make_tc_runner(cls=_sf_cls, m_name=_sf_m_name):

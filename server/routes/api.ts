@@ -208,7 +208,10 @@ import {
 } from '../ai/services/curriculumRefineService';
 import { runDiagnosticTurn } from '../ai/services/diagnosticService';
 import { generateLabHint } from '../ai/services/labHintService';
-import { enrichLessonContent } from '../ai/services/lessonService';
+import {
+  enrichLessonContent,
+  simplifyLessonContent,
+} from '../ai/services/lessonService';
 import { runMentorTurn, searchDocumentation } from '../ai/services/mentorService';
 import {
   buildRetentionPlan,
@@ -2526,7 +2529,19 @@ apiRouter.post(
   '/lessons/enrich',
   asyncHandler(async (req, res) => {
     const repo = getRepositoryForRequest(req);
-    const { pathId, moduleId, lessonId } = req.body ?? {};
+    const {
+      pathId,
+      moduleId,
+      lessonId,
+      mode = 'standard',
+      force = false,
+    } = (req.body ?? {}) as {
+      pathId?: string;
+      moduleId?: string;
+      lessonId?: string;
+      mode?: 'standard' | 'simplified';
+      force?: boolean;
+    };
     if (!pathId || !moduleId || !lessonId) {
       res.status(400).json({ error: 'pathId, moduleId, and lessonId are required.' });
       return;
@@ -2540,6 +2555,22 @@ apiRouter.post(
 
     if (!pathObj || !mod || !lesson) {
       res.status(404).json({ error: 'Lesson not found.' });
+      return;
+    }
+
+    if (mode === 'simplified') {
+      if (lesson.simplifiedVersion && !force) {
+        res.json(sanitizeLessonForClient(lesson));
+        return;
+      }
+      const simplified = await simplifyLessonContent({
+        learningPath: pathObj,
+        module: mod,
+        lesson,
+        client: options?.lessonEnrichAiClient,
+      });
+      await repo.saveGeneratedLesson(pathId, moduleId, lessonId, simplified);
+      res.json(sanitizeLessonForClient(simplified));
       return;
     }
 
@@ -2563,7 +2594,12 @@ apiRouter.post(
       openKnowledgeGaps,
       client: options?.lessonEnrichAiClient,
     });
-    await repo.saveGeneratedLesson(pathId, moduleId, lessonId, enriched);
+    // Preserve any existing simplifiedVersion if re-generating standard content unless forced
+    const mergedLesson =
+      lesson.simplifiedVersion && !force
+        ? { ...enriched, simplifiedVersion: lesson.simplifiedVersion }
+        : enriched;
+    await repo.saveGeneratedLesson(pathId, moduleId, lessonId, mergedLesson);
 
     // Abandon any unsubmitted active practice sessions for this lesson so the newly
     // enriched challenge (or Setup Check) starts cleanly on refresh.
@@ -2589,7 +2625,7 @@ apiRouter.post(
       }
     }
 
-    res.json(sanitizeLessonForClient(enriched));
+    res.json(sanitizeLessonForClient(mergedLesson));
   })
 );
 

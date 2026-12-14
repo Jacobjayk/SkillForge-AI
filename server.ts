@@ -32,6 +32,19 @@ async function startServer() {
   const app = express();
   app.use(express.json({ limit: '2mb' }));
 
+  if (process.env.NODE_ENV !== 'test') {
+    app.use('/api', (req, res, next) => {
+      const startedAt = Date.now();
+      res.on('finish', () => {
+        const durationMs = Date.now() - startedAt;
+        console.log(
+          `[API] ${req.method} ${req.originalUrl.split('?')[0]} ${res.statusCode} (${durationMs}ms)`
+        );
+      });
+      next();
+    });
+  }
+
   app.use('/api', apiRouter);
 
   if (!IS_PROD) {

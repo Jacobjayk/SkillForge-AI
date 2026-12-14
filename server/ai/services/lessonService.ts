@@ -1,6 +1,12 @@
 import { ThinkingLevel, Type } from '@google/genai';
 import { z } from 'zod';
-import type { LabLanguage, Lesson, LearningPath, Module } from '../../../shared/types';
+import type {
+  LabLanguage,
+  Lesson,
+  LearningPath,
+  Module,
+  SimplifiedLessonVersion,
+} from '../../../shared/types';
 import {
   extractAndNormalizeChallengeTask,
   repairStarterCode,
@@ -341,19 +347,21 @@ export async function enrichLessonContent(params: {
     params.lesson.format !== 'conceptual_and_mathematical';
 
   const systemInstruction = `You are the SkillForge AI Lesson Generation Engine.
-Rewrite this micro-lesson (5-15 min scope) so that a REGULAR PERSON with ZERO prior background in this topic understands every single sentence and every single line of code on the first read.
+Author this micro-lesson (5-15 min scope) in the crisp, engineering-grade pedagogical style exemplified by top developer platforms (clear, practical, progressive, zero fluff).
 
-STRICT ANTI-JARGON & HUMAN-TEACHER RULES (CRITICAL):
-- SINGLE-TOPIC FOCUS RULE: Teach ONLY the single topic in this lesson's title. Never pull future lessons into an earlier lesson (e.g., an install/setup lesson ONLY covers installing those tools and running verification commands — NEVER dump unrelated \`venv\`, \`pip install\`, or app server code into it!).
-- BAN buzzword soup: NEVER write dense sentences like "API contracts in AI engineering require strict runtime validation to ensure LLM function calling and RAG context schemas never crash production microservices."
-- Talk like a patient mentor explaining to a friend over coffee: short sentences (10-18 words), everyday analogies first (e.g., "Think of Pydantic like a bouncer checking IDs before data gets into your app"), and zero unexplained acronyms.
-- DECODE EVERY SYMBOL & ABBREVIATION: Format "Key Terms & Syntax Decoded:" strictly as separate markdown bullet lines (\`- **Term**: plain explanation\`), NEVER as curly-brace blobs like \`{Term1:desc1;Term2:desc2}\`.
-- ALIGN 100% WITH THE CHALLENGE: Every single concept, import, parameter, and error type required to complete the lesson's exercise MUST be explicitly taught and demonstrated in the examples BEFORE the learner attempts the challenge.
+CORE AUTHORING RULES (CRITICAL):
+- SINGLE-TOPIC FOCUS: Teach ONLY the single topic in this lesson's title. Never pull future lessons into an earlier lesson.
+- DIRECT TECHNICAL CLARITY (NO FORCED METAPHORS): Open with 1-2 direct, crystal-clear sentences defining WHAT the concept does and WHY engineers use it (like "The async and await keywords allow you to write asynchronous code that looks and behaves like synchronous code, making it easier to read and maintain while keeping your application responsive."). Do NOT open with forced everyday metaphors ("Imagine a coffee shop", "Think of your computer like a kitchen").
+- SCANNABLE STRUCTURE IN \`conceptualExplanation\`: Organize with clean markdown subheadings and short bullet points covering:
+  * Why Use It / What Breaks Without It (2-3 concrete bullet points, e.g. UI freeze, blocked threads, wasted capacity — or API contract failure)
+  * Core Syntax / Keywords / Key Primitives (short rule + inline code)
+  * When comparing 2-3 core primitives or variants (e.g., \`def\` vs \`async def\`, \`Task\` vs \`Task<T>\`, \`Query\` vs \`Path\`), include a clean 2-3 row markdown table.
+- ALIGN 100% WITH THE CHALLENGE: Every single concept, import, parameter, decorator, and return shape required by the lesson's exercise MUST be taught and demonstrated in the examples BEFORE the learner attempts the task.
 - NEVER paste starter code inside \`exercise.prompt\` — put starter code ONLY in \`starterCode\`.
 - LESSON-SPECIFIC & CLEAN STARTER CODE RULES:
   * Every coding exercise MUST be specific to THIS lesson's title — zero unrelated imports (do NOT import unused HTTPException/BaseModel/Field), classes, or generic placeholder TODOs like "Solution meets all functional and validation requirements".
   * Follow DomeTrain-style clean starter code: place each \`# TODO: ...\` or \`// TODO: ...\` comment **directly on the exact indented line inside the specific function, method, class, or route body where the learner writes that code** — never put one vague comment at the top of a stub function like \`def apply_...(data):\`.
-  * Example of DomeTrain exact-line TODO placement in \`starterCode\`:
+  * Example of exact-line TODO placement in \`starterCode\`:
     from pydantic import BaseModel\\n\\nclass ItemPayload(BaseModel):\\n    # TODO: Add required name: str field\\n    # TODO: Add optional tags: list[str] defaulting to []\\n    pass
   * Every TODO inside \`starterCode\` MUST be a valid single-line language comment (\`# TODO: ...\` or \`// TODO: ...\`). NEVER place raw multiline prose or \`- \` bullet lines outside comments!
   * Starter code MUST parse/compile cleanly with valid indentation and exact function/route/class signatures matching the task.
@@ -363,16 +371,16 @@ STRICT ANTI-JARGON & HUMAN-TEACHER RULES (CRITICAL):
 - VALID JSON OUTPUT: Emit standard JSON strings (never double-escape newlines as literal \`\\\\n\` inside code blocks).
 
 Pedagogical & Domain Standards:
-1. Plain-English Structure:
-   - motivation: 2-3 short, friendly sentences using an everyday real-world analogy explaining WHAT this is and WHY it matters. Zero jargon.
-   - problemSolved: 2 short sentences showing a concrete everyday example of what breaks without this.
-   - relationToPrevious: 1-2 sentences connecting this to what the learner just saw.
-   - conceptualExplanation: Crystal-clear explanation in short paragraphs (2-3 sentences max) + a bulleted "Key Terms & Syntax Decoded" cheat sheet translating every technical term, parameter, and symbol into plain English.
-   - internalMechanics: Numbered 1-2-3 walkthrough of what happens step-by-step behind the scenes in plain words.
-   - whenToUse: Simple 1-2 sentence rule of thumb.
-   - commonMistakes: 3 common beginner mistakes with a clear "what goes wrong + how to fix it" explanation each.
-   - practicalApplications: 2-3 relatable everyday examples.
-   - tradeoffsAndAlternatives: 2-3 alternatives compared in plain, practical language.
+1. Structured Lesson Content:
+   - motivation: 1-2 crisp, authoritative sentences explaining what this capability does and why it matters in practice (zero fluff, zero coffee-shop analogies).
+   - problemSolved: 2 concise sentences stating the exact technical bug or failure avoided.
+   - relationToPrevious: 1-2 sentences connecting this step to the previous lesson.
+   - conceptualExplanation: Crisp markdown sections (\`### Why Use ...\`, concise bulleted breakdown, and optional compact markdown comparison table) using clear, accessible engineering language — accurate without dense buzzword soup.
+   - internalMechanics: Numbered 1-2-3 walkthrough of runtime/execution flow behind the scenes.
+   - whenToUse: Clear 1-2 sentence rule of thumb.
+   - commonMistakes: 3 common mistakes with exact cause and concrete fix.
+   - practicalApplications: 2-3 real engineering use cases.
+   - tradeoffsAndAlternatives: 2-3 realistic alternatives compared clearly.
 2. Progressive Bite-Sized Examples (format = "${params.lesson.format}"):
    ${
      isSetupLesson
@@ -381,7 +389,7 @@ Pedagogical & Domain Standards:
          ? 'This is a CLI / TERMINAL COMMAND lesson (such as `git` or `curl`). Provide 2-3 short, well-commented `bash` command examples showing the exact flags, arguments, and expected output — do NOT generate unrelated Python boilerplate.'
          : nonCodeFormat
          ? 'This is NOT a generic coding lesson. Do NOT write Python/JS/Java application boilerplate. Provide 2-3 small, scannable, well-commented examples (system contracts, diagnostic commands, YAML/config snippets, or worked step-by-step calculations) progressing from simplest to real-world.'
-         : 'Provide 2 to 4 progressive, bite-sized codeExamples (4-10 lines EACH — NEVER one giant uncommented dump):\n   * Example 1: Smallest working building block (creating/defining it, with a plain-English comment on each key line).\n   * Example 2: Adding rules, constraints, defaults, or accessing values (decoding every parameter like ge/le/default).\n   * Example 3: Working with collections, optional values, or running valid vs invalid input (e.g. ValidationError) in action.\n   Keep each example\'s explanation to 1-2 crystal-clear plain-English sentences.'
+         : 'Provide 2 to 4 progressive, bite-sized codeExamples (4-10 lines EACH — NEVER one giant uncommented dump):\n   * Example 1: Smallest working building block (creating/defining it, with crisp inline comments).\n   * Example 2: Key option, parameter, or contrast (e.g., synchronous vs asynchronous, or adding type validation).\n   * Example 3: Common real-world pattern or error handling in action.\n   Keep each example explanation to 1-2 direct sentences.'
    }
 3. Structural Flow Diagram:
    - Provide 3-5 clear nodes with short unique IDs (n1, n2, n3...) and edges whose from/to strictly reference those exact node IDs.
@@ -392,12 +400,12 @@ Pedagogical & Domain Standards:
        : isCliLesson
          ? 'This is a hands-on CLI COMMAND challenge where the learner writes the exact shell commands (e.g. `git init && git add ...` or `curl -i ...`). Set `type: "guided"`, clear `acceptanceCriteria`, and `starterCode: ""`.'
          : !nonCodeFormat
-         ? 'Because this is a practical coding lesson, model DomeTrain-style hands-on "guided" or "debugging" challenges: crystal-clear "Your Task" steps naming exact classes/functions/parameters/return values, clean minimal `starterCode` with `# TODO:` comments placed on the EXACT indented lines where each field/statement belongs, explicit `targetSignature`, 2-3 callable `expectedExamples`, and a runnable self-check block.'
+         ? 'Because this is a practical coding lesson, model clean hands-on "guided" or "debugging" challenges: crystal-clear "Your Task" steps naming exact classes/functions/parameters/return values, clean minimal `starterCode` with `# TODO:` comments placed on the EXACT indented lines where each field/statement belongs, explicit `targetSignature`, 2-3 runnable `expectedExamples`, and a self-contained `sandboxTestCode` harness using `from solution import ...` and `TESTS = [...]`.'
          : subjectIsPractical
            ? 'This is a practical infrastructure/CLI/architecture lesson — make exercises hands-on configuration, CLI command, or design deliverables with concrete templates rather than essay questions.'
            : 'Provide focused theoretical/analytical exercises appropriate to the discipline.'
    }
-   - Include EXACTLY 1 focused, high-craft exercise (\`exercises\` array of length 1) with explicit measurable \`acceptanceCriteria\` and 2+ progressive \`hints\` — always include top-level \`summary\` and \`acceptanceCriteria\` as required.`;
+   - Include EXACTLY 1 focused, high-craft exercise (\`exercises\` array of length 1) with explicit measurable \`acceptanceCriteria\` and 2-3 progressive \`hints\` — always include top-level \`summary\` and \`acceptanceCriteria\` as required.`;
 
   const prevContext =
     params.previousLessonTitles && params.previousLessonTitles.length > 0
@@ -416,10 +424,10 @@ Pedagogical & Domain Standards:
   * Title: ${existingChallenge.title}
   * Prompt: ${existingChallenge.prompt}
   * Acceptance Criteria: ${existingChallenge.acceptanceCriteria.join(' | ')}
-  * IMPORTANT: Your plain-English explanation and bite-sized examples MUST explicitly teach and decode every single concept, import, parameter, and error type needed to solve this challenge!`
+  * IMPORTANT: Your explanation and progressive examples MUST explicitly teach every concept, import, parameter, and signature needed to solve this challenge!`
       : '';
 
-  const prompt = `Rewrite and simplify this lesson so ANY regular person understands every concept and line of code on the first read:
+  const prompt = `Generate a clear, DomeTrain-style practical micro-lesson for this curriculum item:
 - Path: ${params.learningPath.title} (${params.learningPath.subject})
 - Starting Proficiency: ${params.learningPath.startingProficiency}
 - Target Proficiency: ${params.learningPath.desiredProficiency}
@@ -877,5 +885,144 @@ Pedagogical & Domain Standards:
         : params.lesson.resources,
     generatedByModel: model,
     generatedAt: new Date().toISOString(),
+  };
+}
+
+const SimplifiedLessonSchema = z.object({
+  motivation: z.string().min(10),
+  conceptualExplanation: z.string().min(20),
+  internalMechanics: z.string().min(10).optional(),
+  codeExamples: z
+    .array(
+      z.object({
+        title: z.string().min(2),
+        language: z.string().min(1),
+        code: z.string().min(2),
+        explanation: z.string().min(5),
+      })
+    )
+    .optional(),
+  practicalDemonstration: z.string().optional(),
+  summary: z.string().min(5).optional(),
+});
+
+/**
+ * Generates an accessible, everyday-analogy Simplified view for learners who
+ * click "Simplify with AI", storing it in `lesson.simplifiedVersion` WITHOUT
+ * overwriting the original DomeTrain-style lesson or its coding challenge.
+ */
+export async function simplifyLessonContent(params: {
+  learningPath: LearningPath;
+  module: Module;
+  lesson: Lesson;
+  client?: GeminiClientLike;
+}): Promise<Lesson> {
+  const ai = params.client ?? getGeminiClient();
+  const model = getModelForRole('lesson');
+
+  const systemInstruction = `You are a patient beginner tutor translating an existing technical lesson into ultra-simple, plain English.
+
+RULES FOR SIMPLIFIED EXPLANATION:
+- Use everyday analogies first (like a coffee shop menu, a bouncer checking IDs, or labeled storage boxes) before introducing technical terms.
+- Keep sentences short (10-18 words max) and avoid dense buzzwords.
+- Decode every symbol, keyword, or abbreviation in a clean bullet list (\`- **Term**: plain explanation\`). Never output curly-brace blobs like \`{Term1:desc1;Term2:desc2}\`.
+- Keep all code blocks accurate and simple; add friendly line-by-line plain-English comments inside existing code examples without inventing new libraries or changing lesson requirements.
+- Emit valid JSON strings (never double-escape newlines as literal \`\\\\n\` inside code blocks).`;
+
+  const examplesText =
+    params.lesson.codeExamples.length > 0
+      ? params.lesson.codeExamples
+          .map(
+            (ex, idx) =>
+              `Example ${idx + 1}: ${ex.title} (${ex.language})\nExplanation: ${ex.explanation}\nCode:\n${ex.code}`
+          )
+          .join('\n\n')
+      : 'No code examples.';
+
+  const prompt = `Create a beginner-friendly Simplified Version of this lesson (keeping technical facts accurate):
+- Subject: ${params.learningPath.title} (${params.learningPath.subject})
+- Module: ${params.module.title}
+- Lesson Title: ${params.lesson.title}
+- Original Motivation: ${params.lesson.motivation}
+- Original Conceptual Explanation: ${params.lesson.conceptualExplanation}
+- Original Step-by-Step Mechanics: ${params.lesson.internalMechanics || 'N/A'}
+- Original Practical Walkthrough: ${params.lesson.practicalDemonstration || 'N/A'}
+- Original Summary: ${params.lesson.summary || 'N/A'}
+- Existing Examples:
+${examplesText}`;
+
+  const simplified = await executeWithZodValidation({
+    operationName: 'SimplifyLessonStructured',
+    schema: SimplifiedLessonSchema,
+    generate: (correctionHint) =>
+      withGeminiRetry('SimplifyLessonStructured', () =>
+        ai.models.generateContent({
+          model,
+          contents: `${correctionHint ? `CORRECTION REQUIRED: ${correctionHint}\n\n` : ''}${prompt}`,
+          config: {
+            systemInstruction,
+            maxOutputTokens: 4096,
+            thinkingConfig: { thinkingLevel: ThinkingLevel.LOW },
+            responseMimeType: 'application/json',
+            responseSchema: {
+              type: Type.OBJECT,
+              properties: {
+                motivation: { type: Type.STRING },
+                conceptualExplanation: { type: Type.STRING },
+                internalMechanics: { type: Type.STRING },
+                codeExamples: {
+                  type: Type.ARRAY,
+                  items: {
+                    type: Type.OBJECT,
+                    properties: {
+                      title: { type: Type.STRING },
+                      language: { type: Type.STRING },
+                      code: { type: Type.STRING },
+                      explanation: { type: Type.STRING },
+                    },
+                    required: ['title', 'language', 'code', 'explanation'],
+                  },
+                },
+                practicalDemonstration: { type: Type.STRING },
+                summary: { type: Type.STRING },
+              },
+              required: ['motivation', 'conceptualExplanation'],
+            },
+          },
+        })
+      ),
+  });
+
+  const stamp = Date.now();
+  const simplifiedVersion: SimplifiedLessonVersion = {
+    motivation: simplified.motivation,
+    conceptualExplanation: simplified.conceptualExplanation,
+    ...(simplified.internalMechanics
+      ? { internalMechanics: simplified.internalMechanics }
+      : {}),
+    ...(simplified.codeExamples && simplified.codeExamples.length > 0
+      ? {
+          codeExamples: simplified.codeExamples
+            .filter((ex) => ex.code?.trim().length > 0)
+            .map((ex, i) => ({
+              id: `ex-simp-${stamp}-${i}`,
+              engineeringContext:
+                params.lesson.codeExamples[i]?.engineeringContext ??
+                'Plain-English simplified walkthrough',
+              ...ex,
+            })),
+        }
+      : {}),
+    ...(simplified.practicalDemonstration
+      ? { practicalDemonstration: simplified.practicalDemonstration }
+      : {}),
+    ...(simplified.summary ? { summary: simplified.summary } : {}),
+    generatedByModel: model,
+    generatedAt: new Date().toISOString(),
+  };
+
+  return {
+    ...params.lesson,
+    simplifiedVersion,
   };
 }

@@ -233,6 +233,8 @@ export const apiClient = {
     pathId: string;
     moduleId: string;
     lessonId: string;
+    mode?: 'standard' | 'simplified';
+    force?: boolean;
   }): Promise<Lesson> {
     return request<Lesson>('/api/lessons/enrich', {
       method: 'POST',

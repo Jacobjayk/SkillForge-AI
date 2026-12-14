@@ -43,7 +43,11 @@ import {
   pickPreferredPracticeSession,
   splitStructuredCriteria,
 } from '../../utils/adaptivePracticeUi';
-import { getClassroomPresentation } from '../../utils/lessonLayout';
+import {
+  getClassroomPresentation,
+  type LessonExplanationMode,
+  resolveDisplayedLessonContent,
+} from '../../utils/lessonLayout';
 import { type ClassroomOrchestratorIntent } from '../../utils/orchestratorUi';
 import { classifyScheduleStatus } from '../../utils/retention';
 import {
@@ -121,7 +125,9 @@ export function ClassroomView({
   });
   const [isDraggingSplit, setIsDraggingSplit] = useState(false);
   const [readProgress, setReadProgress] = useState(0);
-  const [enriching, setEnriching] = useState(false);
+  const [preparingLesson, setPreparingLesson] = useState(false);
+  const [simplifyingLesson, setSimplifyingLesson] = useState(false);
+  const [explanationMode, setExplanationMode] = useState<LessonExplanationMode>('original');
   const [togglingComplete, setTogglingComplete] = useState(false);
   const [tutorDrawerOpen, setTutorDrawerOpen] = useState(false);
   const [tutorDrawerTab, setTutorDrawerTab] = useState<TutorDrawerTab>('explain');
@@ -171,6 +177,10 @@ export function ClassroomView({
   const enrichInFlightRef = useRef<string | null>(null);
   const practiceLoadSeqRef = useRef(0);
 
+  useEffect(() => {
+    setExplanationMode('original');
+  }, [activeLesson?.id]);
+
   // Automatically expand outline-only (JIT) lessons once on first Classroom visit
   useEffect(() => {
     if (
@@ -187,7 +197,7 @@ export function ClassroomView({
     let cancelled = false;
     const targetLessonId = activeLesson.id;
     enrichInFlightRef.current = targetLessonId;
-    setEnriching(true);
+    setPreparingLesson(true);
     setErrorMsg(null);
 
     apiClient
@@ -195,6 +205,7 @@ export function ClassroomView({
         pathId: activePath.id,
         moduleId: activeMod.id,
         lessonId: targetLessonId,
+        mode: 'standard',
       })
       .then(async () => {
         autoExpandedLessonIdsRef.current.add(targetLessonId);
@@ -215,7 +226,7 @@ export function ClassroomView({
           enrichInFlightRef.current = null;
         }
         if (!cancelled) {
-          setEnriching(false);
+          setPreparingLesson(false);
         }
       });
 
@@ -224,7 +235,7 @@ export function ClassroomView({
       if (enrichInFlightRef.current === targetLessonId) {
         enrichInFlightRef.current = null;
       }
-      setEnriching(false);
+      setPreparingLesson(false);
     };
   }, [
     activePath?.id,
@@ -511,7 +522,8 @@ export function ClassroomView({
     );
   }
 
-  const presentation = getClassroomPresentation(activeLesson);
+  const displayedLesson = resolveDisplayedLessonContent(activeLesson, explanationMode);
+  const presentation = getClassroomPresentation(displayedLesson);
   const flattenedLessons = activePath.milestones.flatMap((ms) =>
     ms.modules.flatMap((mod) =>
       mod.lessons.map((les) => ({ moduleId: mod.id, lesson: les }))
@@ -580,24 +592,102 @@ export function ClassroomView({
     }
   };
 
-  const handleEnrichLesson = async () => {
-    setEnriching(true);
+  const handleSimplifyLesson = async () => {
+    if (activeLesson.simplifiedVersion) {
+      setExplanationMode('simplified');
+      return;
+    }
+    setSimplifyingLesson(true);
     setErrorMsg(null);
     try {
       await apiClient.enrichLesson({
         pathId: activePath.id,
         moduleId: activeMod.id,
         lessonId: activeLesson.id,
+        mode: 'simplified',
       });
       await onWorkspaceRefresh();
-      setPracticeReloadTick((t) => t + 1);
+      setExplanationMode('simplified');
     } catch (err) {
       setErrorMsg(
-        err instanceof Error ? err.message : 'Could not expand lesson content.'
+        err instanceof Error ? err.message : 'Could not generate simplified explanation.'
       );
     } finally {
-      setEnriching(false);
+      setSimplifyingLesson(false);
     }
+  };
+
+  const renderExplanationModeControl = () => {
+    const isStubPending =
+      preparingLesson || activeLesson.generatedByModel === 'outline_pending_expansion';
+    if (isStubPending) {
+      return (
+        <span className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full border border-cyan-400/20 bg-cyan-500/8 text-[11px] font-medium text-cyan-200 whitespace-nowrap">
+          <Loader2 className="w-3 h-3 animate-spin" />
+          <span>Building lesson...</span>
+        </span>
+      );
+    }
+
+    if (activeLesson.simplifiedVersion) {
+      return (
+        <div
+          role="group"
+          aria-label="Explanation style"
+          data-testid="lesson-explanation-toggle"
+          className="inline-flex items-center rounded-full border border-white/12 bg-[#0B0E14] p-0.5 text-[11px] font-medium shrink-0"
+        >
+          <button
+            type="button"
+            aria-pressed={explanationMode === 'original'}
+            onClick={() => setExplanationMode('original')}
+            className={`px-2.5 py-0.5 rounded-full transition-colors whitespace-nowrap ${
+              explanationMode === 'original'
+                ? 'bg-cyan-500/20 text-cyan-200 border border-cyan-400/35'
+                : 'text-slate-400 hover:text-slate-200'
+            }`}
+          >
+            Original
+          </button>
+          <button
+            type="button"
+            aria-pressed={explanationMode === 'simplified'}
+            onClick={() => setExplanationMode('simplified')}
+            className={`px-2.5 py-0.5 rounded-full transition-colors whitespace-nowrap inline-flex items-center gap-1 ${
+              explanationMode === 'simplified'
+                ? 'bg-emerald-500/20 text-emerald-200 border border-emerald-400/35'
+                : 'text-slate-400 hover:text-slate-200'
+            }`}
+          >
+            <Sparkles className="w-2.5 h-2.5" />
+            <span>Simplified</span>
+          </button>
+        </div>
+      );
+    }
+
+    return (
+      <button
+        type="button"
+        data-testid="lesson-simplify-btn"
+        onClick={handleSimplifyLesson}
+        disabled={simplifyingLesson}
+        className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full border border-cyan-400/25 bg-cyan-500/10 hover:bg-cyan-500/20 text-[11px] font-medium text-cyan-300 disabled:opacity-50 whitespace-nowrap"
+        title="Generate a plain-English version with everyday analogies (you can switch back anytime)"
+      >
+        {simplifyingLesson ? (
+          <>
+            <Loader2 className="w-3 h-3 animate-spin" />
+            <span>Simplifying...</span>
+          </>
+        ) : (
+          <>
+            <Sparkles className="w-3 h-3" />
+            <span>Simplify</span>
+          </>
+        )}
+      </button>
+    );
   };
 
   const moduleCompetencies = workspace.competencies.filter(
@@ -1139,12 +1229,12 @@ export function ClassroomView({
           </div>
         )}
 
-        {activeLesson.internalMechanics && (
+        {displayedLesson.internalMechanics && (
           <div className="space-y-2">
             <h3 className="text-sm font-semibold text-white">
               How It Works Step-by-Step
             </h3>
-            <RichText text={activeLesson.internalMechanics} />
+            <RichText text={displayedLesson.internalMechanics} />
           </div>
         )}
 
@@ -1196,14 +1286,14 @@ export function ClassroomView({
         <h2 className="font-display text-base font-semibold text-white">
           Why This Matters
         </h2>
-        <RichText text={activeLesson.motivation} />
+        <RichText text={displayedLesson.motivation} />
       </div>
 
       <div className="pt-5 border-t border-white/8 space-y-2 max-w-[68ch]">
         <h2 className="font-display text-base font-semibold text-white">
           Core Concept
         </h2>
-        <RichText text={activeLesson.conceptualExplanation} />
+        <RichText text={displayedLesson.conceptualExplanation} />
       </div>
 
       <div className="max-w-[68ch]">{renderDeepDiveSections(false)}</div>
@@ -1217,7 +1307,7 @@ export function ClassroomView({
           <h2 className="font-display text-base font-semibold text-white">
             Worked Examples
           </h2>
-          {activeLesson.codeExamples.map((ex) => (
+          {displayedLesson.codeExamples.map((ex) => (
             <div key={ex.id} className="space-y-2.5">
               <CodeBlock
                 title={ex.title}
@@ -1352,7 +1442,7 @@ export function ClassroomView({
           Key Takeaway
         </h2>
         <p className="text-sm text-slate-300 leading-relaxed">
-          {activeLesson.summary}
+          {displayedLesson.summary}
         </p>
       </div>
 
@@ -1409,11 +1499,11 @@ export function ClassroomView({
     const totalHintsAvailable =
       activeExercise?.totalHintsAvailable ?? lessonExercise0?.hints.length ?? 0;
 
-    const leadMotivation = activeLesson.motivation?.trim();
+    const leadMotivation = displayedLesson.motivation?.trim();
     const introParagraph =
       leadMotivation && leadMotivation.length > 0
         ? leadMotivation
-        : activeLesson.objectives[0]?.statement;
+        : displayedLesson.objectives[0]?.statement;
 
     const hasMoreContext =
       presentation.hasTradeoffs ||
@@ -1422,39 +1512,49 @@ export function ClassroomView({
 
     const contextLabels: string[] = [
       ...(presentation.hasTradeoffs ? ['Comparison & Trade-offs'] : []),
-      ...(activeLesson.internalMechanics?.trim() ? ['Step-by-Step'] : []),
-      ...((activeLesson.commonMistakes?.length ?? 0) > 0 ? ['Common Pitfalls'] : []),
+      ...(displayedLesson.internalMechanics?.trim() ? ['Step-by-Step'] : []),
+      ...((displayedLesson.commonMistakes?.length ?? 0) > 0 ? ['Common Pitfalls'] : []),
       ...(presentation.hasDiagram ? ['Flow Diagram'] : []),
     ];
 
+    if (
+      preparingLesson &&
+      activeLesson.generatedByModel === 'outline_pending_expansion'
+    ) {
+      return (
+        <div className="space-y-5 animate-pulse" data-testid="lesson-preparing-skeleton">
+          <div className="p-3.5 rounded-lg border border-cyan-400/25 bg-cyan-500/8 flex items-center gap-2.5 text-xs text-cyan-100">
+            <Loader2 className="w-4 h-4 animate-spin text-cyan-400 shrink-0" />
+            <span>
+              Building lesson guide, progressive code examples, and challenge...
+            </span>
+          </div>
+          <div className="space-y-3">
+            <div className="h-6 w-2/3 rounded bg-white/8" />
+            <div className="h-4 w-full rounded bg-white/5" />
+            <div className="h-4 w-5/6 rounded bg-white/5" />
+          </div>
+          <div className="h-28 w-full rounded-xl border border-white/8 bg-[#0A0E17]" />
+          <div className="h-28 w-full rounded-xl border border-white/8 bg-[#0A0E17]" />
+        </div>
+      );
+    }
+
     return (
       <div className="space-y-7">
-        {enriching &&
-          activeLesson.generatedByModel === 'outline_pending_expansion' && (
-            <div
-              role="status"
-              className="p-3.5 rounded-lg border border-cyan-400/25 bg-cyan-500/8 flex items-center gap-2.5 text-xs text-cyan-100"
-            >
-              <Loader2 className="w-4 h-4 animate-spin text-cyan-400 shrink-0" />
-              <span>
-                Preparing your plain-English lesson, step-by-step examples, and starter code...
-              </span>
-            </div>
-          )}
-
-        {/* 1. Concise Introduction (1-2 sentences + focused concept explanation) */}
+        {/* 1. Concise Introduction (1-2 sentences + structured explanation) */}
         <div className="space-y-2.5">
           <h2 className="font-display text-lg font-bold text-white tracking-tight">
-            {activeLesson.title}
+            {displayedLesson.title}
           </h2>
           {introParagraph && (
             <div className="text-sm text-slate-300 leading-relaxed">
               <RichText text={introParagraph} />
             </div>
           )}
-          {activeLesson.conceptualExplanation?.trim() && (
+          {displayedLesson.conceptualExplanation?.trim() && (
             <div className="pt-1">
-              <RichText text={activeLesson.conceptualExplanation} />
+              <RichText text={displayedLesson.conceptualExplanation} />
             </div>
           )}
         </div>
@@ -1462,7 +1562,7 @@ export function ClassroomView({
         {/* 2. Progressive Examples (2-4 examples, subject-neutral) */}
         {presentation.hasCodeExamples ? (
           <div className="space-y-6 pt-1">
-            {activeLesson.codeExamples.slice(0, 4).map((ex, idx) => (
+            {displayedLesson.codeExamples.slice(0, 4).map((ex, idx) => (
               <div key={ex.id ?? idx} className="space-y-2">
                 <div className="flex items-center gap-2.5">
                   <span className="px-1.5 py-0.5 rounded bg-cyan-500/12 border border-cyan-400/25 font-mono text-[10px] font-semibold text-cyan-300 shrink-0">
@@ -1487,12 +1587,12 @@ export function ClassroomView({
             ))}
           </div>
         ) : (
-          activeLesson.practicalDemonstration?.trim() && (
+          displayedLesson.practicalDemonstration?.trim() && (
             <div className="rounded-xl border border-white/10 bg-[#0C1018] p-4 space-y-2">
               <div className="text-xs font-semibold uppercase tracking-wider text-cyan-300">
                 Worked Walkthrough
               </div>
-              <RichText text={activeLesson.practicalDemonstration} />
+              <RichText text={displayedLesson.practicalDemonstration} />
             </div>
           )
         )}
@@ -1630,7 +1730,7 @@ export function ClassroomView({
             Key Takeaway
           </h3>
           <p className="text-sm text-slate-300 leading-relaxed">
-            {activeLesson.summary}
+            {displayedLesson.summary}
           </p>
         </div>
 
@@ -2094,25 +2194,7 @@ export function ClassroomView({
                   </span>
                 </div>
 
-                <button
-                  type="button"
-                  onClick={handleEnrichLesson}
-                  disabled={enriching}
-                  className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full border border-cyan-400/25 bg-cyan-500/10 hover:bg-cyan-500/20 text-[11px] font-medium text-cyan-300 disabled:opacity-50 whitespace-nowrap"
-                  title="Rewrite this lesson in simpler plain English with step-by-step examples"
-                >
-                  {enriching ? (
-                    <>
-                      <Loader2 className="w-3 h-3 animate-spin" />
-                      <span>Simplifying...</span>
-                    </>
-                  ) : (
-                    <>
-                      <Sparkles className="w-3 h-3" />
-                      <span>Simplify with AI</span>
-                    </>
-                  )}
-                </button>
+                {renderExplanationModeControl()}
               </div>
 
               {/* Subtle SkillForge Reading Progress Hairline */}
@@ -2395,7 +2477,7 @@ export function ClassroomView({
                 </div>
               )}
 
-              {enriching &&
+              {preparingLesson &&
                 activeLesson.generatedByModel === 'outline_pending_expansion' && (
                   <div
                     role="status"
@@ -2403,7 +2485,7 @@ export function ClassroomView({
                   >
                     <Loader2 className="w-4 h-4 animate-spin text-cyan-400 shrink-0" />
                     <span>
-                      Preparing your plain-English lesson, step-by-step examples, and starter code...
+                      Building lesson guide, progressive code examples, and challenge...
                     </span>
                   </div>
                 )}
@@ -2413,24 +2495,7 @@ export function ClassroomView({
                   <span className="text-xs font-medium text-slate-400">
                     {presentation.formatLabel} · {activeLesson.estimatedMinutes} min
                   </span>
-                  <button
-                    type="button"
-                    onClick={handleEnrichLesson}
-                    disabled={enriching}
-                    className="inline-flex items-center gap-1.5 text-xs font-medium text-blue-400 hover:text-blue-300 disabled:opacity-50"
-                  >
-                    {enriching ? (
-                      <>
-                        <Loader2 className="w-3.5 h-3.5 animate-spin" />
-                        <span>Simplifying...</span>
-                      </>
-                    ) : (
-                      <>
-                        <Sparkles className="w-3.5 h-3.5" />
-                        <span>Simplify with AI</span>
-                      </>
-                    )}
-                  </button>
+                  {renderExplanationModeControl()}
                 </div>
 
                 {presentation.layoutMode === 'tabbed' && (

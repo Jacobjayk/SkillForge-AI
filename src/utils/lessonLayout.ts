@@ -109,3 +109,37 @@ export function getMentorSuggestedPrompts(params: {
 
   return prompts.slice(0, 4);
 }
+
+export type LessonExplanationMode = 'original' | 'simplified';
+
+/**
+ * Resolves the lesson fields to render based on the active explanation mode
+ * without mutating exercises, starter code, or original technical content.
+ */
+export function resolveDisplayedLessonContent(
+  lesson: Lesson,
+  mode: LessonExplanationMode
+): Lesson {
+  if (mode !== 'simplified' || !lesson.simplifiedVersion) {
+    return lesson;
+  }
+  const sim = lesson.simplifiedVersion;
+  return {
+    ...lesson,
+    motivation: sim.motivation?.trim() ? sim.motivation : lesson.motivation,
+    conceptualExplanation: sim.conceptualExplanation?.trim()
+      ? sim.conceptualExplanation
+      : lesson.conceptualExplanation,
+    internalMechanics: sim.internalMechanics?.trim()
+      ? sim.internalMechanics
+      : lesson.internalMechanics,
+    codeExamples:
+      sim.codeExamples && sim.codeExamples.length > 0
+        ? sim.codeExamples
+        : lesson.codeExamples,
+    practicalDemonstration: sim.practicalDemonstration?.trim()
+      ? sim.practicalDemonstration
+      : lesson.practicalDemonstration,
+    summary: sim.summary?.trim() ? sim.summary : lesson.summary,
+  };
+}

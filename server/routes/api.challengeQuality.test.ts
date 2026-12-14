@@ -902,3 +902,114 @@ def hello():
     assert.match(helloFailRes.body.testResults[0]?.actual ?? '', /Wrong Greeting/);
   });
 });
+
+test('POST /lessons/enrich with mode: "simplified" preserves original lesson content, keeps active sessions, and caches simplifiedVersion', async () => {
+  const { dataDir, cleanup } = createIsolatedTestDataDir('skillforge-simplify-cache-');
+  const prevDataDir = process.env.SKILLFORGE_DATA_DIR;
+  process.env.SKILLFORGE_DATA_DIR = dataDir;
+  let aiCallCount = 0;
+
+  const mockSimplifyAi = {
+    models: {
+      generateContent: async () => {
+        aiCallCount += 1;
+        return {
+          text: JSON.stringify({
+            motivation: 'Think of @app.get("/health") like a simple open/closed shop sign.',
+            conceptualExplanation:
+              'When someone visits `/health`, FastAPI runs the function and sends back JSON.\n\n- **@app.get**: connects a URL to a function.',
+            internalMechanics: '1. Visitor sends GET /health. 2. Function returns dict.',
+            summary: 'Simple shop-sign summary.',
+          }),
+        };
+      },
+    },
+  };
+
+  const app = express();
+  app.use(express.json());
+  app.use('/api', createApiRouter({ lessonEnrichAiClient: mockSimplifyAi }));
+
+  const server = http.createServer(app);
+  await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+  const addr = server.address();
+  assert.ok(addr && typeof addr !== 'string');
+  const baseUrl = `http://127.0.0.1:${addr.port}/api`;
+
+  try {
+    const ws = await reqJson<WorkspaceSnapshot>(baseUrl, '/workspace');
+    const lp = ws.body.learningPaths[0];
+    const mod = lp.milestones[0].modules[0];
+    const les = mod.lessons[0];
+    const origMotivation = les.motivation;
+    const origExplanation = les.conceptualExplanation;
+
+    // Start an active unsubmitted session first
+    const started = await reqJson<PracticeSessionActionResponse>(
+      baseUrl,
+      '/practice/sessions',
+      {
+        method: 'POST',
+        body: JSON.stringify({
+          learningPathId: lp.id,
+          moduleId: mod.id,
+          lessonId: les.id,
+          competencyId: mod.competencyIds[0],
+          source: 'lesson_challenge',
+          clientRequestId: 'simp-pre-sess-1',
+        }),
+      }
+    );
+    assert.ok(started.status === 200 || started.status === 201);
+    const activeSessId = started.body.session.id;
+
+    // 1. Simplify mode saves simplifiedVersion without touching original explanation or active session
+    const sim1 = await reqJson<Lesson>(baseUrl, '/lessons/enrich', {
+      method: 'POST',
+      body: JSON.stringify({
+        pathId: lp.id,
+        moduleId: mod.id,
+        lessonId: les.id,
+        mode: 'simplified',
+      }),
+    });
+    assert.equal(sim1.status, 200);
+    assert.equal(aiCallCount, 1);
+    assert.equal(sim1.body.motivation, origMotivation);
+    assert.equal(sim1.body.conceptualExplanation, origExplanation);
+    assert.ok(sim1.body.simplifiedVersion);
+    assert.match(sim1.body.simplifiedVersion?.motivation ?? '', /shop sign/);
+
+    // Verify active session was NOT abandoned
+    const sessCheck = await reqJson<{ session: PracticeSessionPublic }>(
+      baseUrl,
+      `/practice/sessions/${encodeURIComponent(activeSessId)}`
+    );
+    assert.equal(sessCheck.status, 200);
+    assert.equal(sessCheck.body.session.status, 'active');
+
+    // 2. Calling simplify again returns cached simplifiedVersion without another AI call
+    const sim2 = await reqJson<Lesson>(baseUrl, '/lessons/enrich', {
+      method: 'POST',
+      body: JSON.stringify({
+        pathId: lp.id,
+        moduleId: mod.id,
+        lessonId: les.id,
+        mode: 'simplified',
+      }),
+    });
+    assert.equal(sim2.status, 200);
+    assert.equal(aiCallCount, 1);
+    assert.equal(
+      sim2.body.simplifiedVersion?.motivation,
+      sim1.body.simplifiedVersion?.motivation
+    );
+  } finally {
+    await new Promise<void>((resolve, reject) =>
+      server.close((err) => (err ? reject(err) : resolve()))
+    );
+    if (prevDataDir === undefined) delete process.env.SKILLFORGE_DATA_DIR;
+    else process.env.SKILLFORGE_DATA_DIR = prevDataDir;
+    cleanup();
+  }
+});

@@ -243,6 +243,17 @@ export interface LessonDiagramEdge {
   label: string;
 }
 
+export interface SimplifiedLessonVersion {
+  motivation: string;
+  conceptualExplanation: string;
+  internalMechanics?: string;
+  codeExamples?: CodeExample[];
+  practicalDemonstration?: string;
+  summary?: string;
+  generatedByModel?: string;
+  generatedAt: string;
+}
+
 export interface Lesson {
   id: string;
   moduleId: string;
@@ -277,6 +288,7 @@ export interface Lesson {
   summary: string;
   resources: LessonResource[];
   acceptanceCriteria: string[];
+  simplifiedVersion?: SimplifiedLessonVersion;
   generatedByModel?: string;
   generatedAt?: string;
 }

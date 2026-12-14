@@ -22,9 +22,11 @@ import {
 } from 'lucide-react';
 import type {
   ExecutionProgressPhase,
+  ExecutionTestCaseResult,
 } from '../../../shared/executionContract';
 import { routeChallengeExecution } from '../../../shared/runtimeRouting';
 import type {
+  ChallengeVisibleCheck,
   Exercise,
   LabLanguage,
   PracticeAttemptRecord,
@@ -46,7 +48,10 @@ import {
 import {
   getSharedBrowserExecutionManager,
 } from '../../execution/browserRuntimeManager';
-import { executeChallengeInBestRuntime } from '../../execution/challengeExecutionClient';
+import {
+  executeChallengeInBestRuntime,
+  inferPublicFastApiHttpFixtures,
+} from '../../execution/challengeExecutionClient';
 import { apiClient } from '../../services/apiClient';
 import {
   CodeIdeEditor,
@@ -326,6 +331,57 @@ export function LessonChallengeSection({
         reason: runtimeDecision.reason,
       }
     : null;
+
+  const displayVisibleChecks: ChallengeVisibleCheck[] = (() => {
+    if (!exercise) return [];
+    const existing = exercise.visibleChecks ?? [];
+    if (existing.some((vc) => Boolean(vc.input?.trim() || vc.expectedOutput?.trim()))) {
+      return existing;
+    }
+    if (activeEditorLanguage === 'python') {
+      const inferred = inferPublicFastApiHttpFixtures(exercise, activeEditorCode);
+      if (inferred.length > 0) {
+        return inferred.map((fx) => ({
+          id: fx.id,
+          label: fx.name,
+          ...(fx.input ? { input: fx.input } : {}),
+          ...(fx.expectedOutput ? { expectedOutput: fx.expectedOutput } : {}),
+        }));
+      }
+    }
+    return existing;
+  })();
+
+  const submittedTestResults: ExecutionTestCaseResult[] =
+    viewedAttempt?.evaluation.verificationMethod === 'sandbox_execution' &&
+    viewedAttempt.evaluation.criterionResults.length > 0
+      ? viewedAttempt.evaluation.criterionResults.map((cr) => {
+          const msMatch = cr.feedback.match(/\b(\d+)\s*ms\b/i);
+          return {
+            id: cr.criterionId,
+            name: cr.description,
+            passed: cr.met === 'full',
+            status: cr.met === 'full' ? 'passed' : 'failed',
+            ...(cr.feedback ? { message: cr.feedback } : {}),
+            durationMs: msMatch ? Number(msMatch[1]) : 0,
+          };
+        })
+      : [];
+
+  const submittedTestSummary =
+    submittedTestResults.length > 0 && viewedAttempt
+      ? {
+          passed: viewedAttempt.evaluation.outcome === 'correct',
+          passedTests:
+            viewedAttempt.evaluation.sandboxSummary?.passedTests ??
+            submittedTestResults.filter((t) => t.passed).length,
+          totalTests:
+            viewedAttempt.evaluation.sandboxSummary?.totalTests ??
+            submittedTestResults.length,
+          durationMs: viewedAttempt.evaluation.sandboxSummary?.durationMs,
+          scorePercent: viewedAttempt.evaluation.scorePercent,
+        }
+      : null;
 
   const canSubmit = (() => {
     if (!exercise || !actions.canSubmit || busy) return false;
@@ -852,8 +908,10 @@ export function LessonChallengeSection({
             submitDisabled={actions.canSubmit ? !canSubmit || busy : busy}
             submitLabel={editorState.primaryActionLabel}
             testCriteria={cleanCriteria}
-            visibleChecks={exercise.visibleChecks}
+            visibleChecks={displayVisibleChecks}
             expectedExamples={exercise.publicExamples ?? exercise.expectedExamples}
+            submittedTestResults={submittedTestResults}
+            submittedTestSummary={submittedTestSummary}
             resultTabContent={renderEvaluationFeedback()}
             resultTabBadge={resultBadge}
             resultVersion={session.attempts.length}
@@ -1222,8 +1280,10 @@ export function LessonChallengeSection({
                   readOnly={editorState.isReadOnly}
                   submissionBanner={submissionBanner}
                   testCriteria={cleanCriteria}
-                  visibleChecks={exercise.visibleChecks}
+                  visibleChecks={displayVisibleChecks}
                   expectedExamples={exercise.publicExamples ?? exercise.expectedExamples}
+                  submittedTestResults={submittedTestResults}
+                  submittedTestSummary={submittedTestSummary}
                   terminalOutput={terminalOutput}
                   runningCode={quickRunning}
                   executionPhase={executionPhase}
@@ -1281,8 +1341,10 @@ export function LessonChallengeSection({
                     readOnly={editorState.isReadOnly}
                     submissionBanner={submissionBanner}
                     testCriteria={cleanCriteria}
-                    visibleChecks={exercise.visibleChecks}
+                    visibleChecks={displayVisibleChecks}
                     expectedExamples={exercise.publicExamples ?? exercise.expectedExamples}
+                    submittedTestResults={submittedTestResults}
+                    submittedTestSummary={submittedTestSummary}
                     terminalOutput={terminalOutput}
                     runningCode={quickRunning}
                     executionPhase={executionPhase}

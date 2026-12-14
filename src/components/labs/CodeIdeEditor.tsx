@@ -80,6 +80,14 @@ interface CodeIdeEditorProps {
   testCriteria?: string[];
   visibleChecks?: ChallengeVisibleCheck[];
   expectedExamples?: ChallengeExpectedExample[];
+  submittedTestResults?: ExecutionTestCaseResult[];
+  submittedTestSummary?: {
+    passed: boolean;
+    passedTests: number;
+    totalTests: number;
+    durationMs?: number;
+    scorePercent?: number;
+  } | null;
   resultTabContent?: React.ReactNode;
   resultTabBadge?: { label: string; tone: 'pass' | 'partial' | 'fail' } | null;
   resultVersion?: number;
@@ -723,6 +731,8 @@ export const CodeIdeEditor: React.FC<CodeIdeEditorProps> = ({
   testCriteria = [],
   visibleChecks = [],
   expectedExamples = [],
+  submittedTestResults = [],
+  submittedTestSummary = null,
   resultTabContent,
   resultTabBadge = null,
   resultVersion = 0,
@@ -1038,9 +1048,17 @@ export const CodeIdeEditor: React.FC<CodeIdeEditorProps> = ({
     }
   };
 
+  const liveRunResults = terminalOutput?.testResults ?? [];
+  const activeTestResults =
+    liveRunResults.length > 0 ? liveRunResults : submittedTestResults;
+  const usingSubmittedResults =
+    liveRunResults.length === 0 &&
+    activeTestResults.length > 0 &&
+    Boolean(submittedTestSummary);
   const showWorkbenchConsole = Boolean(
     onRunCode ||
       terminalOutput ||
+      activeTestResults.length > 0 ||
       diagnostics.length > 0 ||
       todoItems.length > 0 ||
       effectiveChecksCount > 0 ||
@@ -1390,8 +1408,7 @@ export const CodeIdeEditor: React.FC<CodeIdeEditorProps> = ({
         >
           <div className="h-9 px-3 border-b border-white/8 bg-[#0B0E15] flex items-center justify-between gap-2 shrink-0">
             <div className="flex items-center gap-1 overflow-x-auto" role="tablist">
-              {(effectiveChecksCount > 0 ||
-                Boolean(terminalOutput?.testResults && terminalOutput.testResults.length > 0)) && (
+              {(effectiveChecksCount > 0 || activeTestResults.length > 0) && (
                 <button
                   type="button"
                   role="tab"
@@ -1409,22 +1426,30 @@ export const CodeIdeEditor: React.FC<CodeIdeEditorProps> = ({
                 >
                   <span>
                     Test Cases (
-                    {terminalOutput?.testResults && terminalOutput.testResults.length > 0
-                      ? terminalOutput.testResults.length
+                    {activeTestResults.length > 0
+                      ? activeTestResults.length
                       : effectiveChecksCount}
                     )
                   </span>
-                  {terminalOutput?.testResults && terminalOutput.testResults.length > 0 && (
+                  {activeTestResults.length > 0 && (
                     <span
                       className={`px-1.5 py-0.5 rounded-full text-[10px] font-mono ${
-                        terminalOutput.passed
+                        (liveRunResults.length > 0
+                          ? terminalOutput?.passed
+                          : submittedTestSummary?.passed)
                           ? 'bg-emerald-500/20 text-emerald-300'
                           : 'bg-red-500/20 text-red-300'
                       }`}
                     >
-                      {terminalOutput.passedTests ??
-                        terminalOutput.testResults.filter((t) => t.passed).length}
-                      /{terminalOutput.totalTests ?? terminalOutput.testResults.length}
+                      {liveRunResults.length > 0
+                        ? `${
+                            terminalOutput?.passedTests ??
+                            liveRunResults.filter((t) => t.passed).length
+                          }/${terminalOutput?.totalTests ?? liveRunResults.length}`
+                        : `${
+                            submittedTestSummary?.passedTests ??
+                            activeTestResults.filter((t) => t.passed).length
+                          }/${submittedTestSummary?.totalTests ?? activeTestResults.length}`}
                     </span>
                   )}
                 </button>
@@ -1563,7 +1588,7 @@ export const CodeIdeEditor: React.FC<CodeIdeEditorProps> = ({
           >
             {panelTab === 'cases' ? (
               <div className="space-y-2" data-testid="ide-test-cases-panel">
-                {terminalOutput && (
+                {terminalOutput ? (
                   <div
                     data-testid="ide-run-status-banner"
                     className={`flex flex-wrap items-center justify-between gap-2 px-3 py-2 rounded-lg border text-[11px] font-medium ${
@@ -1595,11 +1620,39 @@ export const CodeIdeEditor: React.FC<CodeIdeEditorProps> = ({
                       View Console
                     </button>
                   </div>
-                )}
+                ) : usingSubmittedResults && submittedTestSummary ? (
+                  <div
+                    data-testid="ide-submitted-status-banner"
+                    className={`flex flex-wrap items-center justify-between gap-2 px-3 py-2 rounded-lg border text-[11px] font-medium ${
+                      submittedTestSummary.passed
+                        ? 'border-emerald-500/40 bg-emerald-500/12 text-emerald-200'
+                        : 'border-red-500/40 bg-red-500/12 text-red-200'
+                    }`}
+                  >
+                    <span>
+                      {submittedTestSummary.passed
+                        ? `✓ Passed (${submittedTestSummary.passedTests}/${submittedTestSummary.totalTests} sandbox tests${
+                            submittedTestSummary.durationMs !== undefined
+                              ? ` in ${submittedTestSummary.durationMs}ms`
+                              : ''
+                          } · ${Math.round(submittedTestSummary.scorePercent ?? 100)}%)`
+                        : `✕ ${submittedTestSummary.passedTests}/${submittedTestSummary.totalTests} sandbox tests passed — inspect test results below.`}
+                    </span>
+                    {resultTabContent && (
+                      <button
+                        type="button"
+                        onClick={() => setPanelTab('result')}
+                        className="text-[10px] font-mono underline opacity-85 hover:opacity-100 shrink-0"
+                      >
+                        View Test Results
+                      </button>
+                    )}
+                  </div>
+                ) : null}
 
-                {terminalOutput?.testResults && terminalOutput.testResults.length > 0 ? (
+                {activeTestResults.length > 0 ? (
                   <div className="space-y-1.5">
-                    {terminalOutput.testResults.map((tr) => (
+                    {activeTestResults.map((tr) => (
                       <div
                         key={tr.id}
                         data-testid={`ide-test-case-${tr.passed ? 'pass' : 'fail'}`}
@@ -1667,8 +1720,12 @@ export const CodeIdeEditor: React.FC<CodeIdeEditorProps> = ({
                           </div>
                         )}
 
-                        {!tr.passed && tr.message && (
-                          <div className="pl-7 text-[11px] font-mono text-red-200/90 break-all">
+                        {tr.message && (!tr.passed || tr.actual === undefined) && (
+                          <div
+                            className={`pl-7 text-[11px] font-mono break-all ${
+                              tr.passed ? 'text-emerald-200/80' : 'text-red-200/90'
+                            }`}
+                          >
                             {tr.message}
                           </div>
                         )}

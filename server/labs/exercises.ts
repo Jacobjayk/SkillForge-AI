@@ -55,6 +55,22 @@ export function resolvePythonInterpreter(
   for (const candidate of candidates) {
     const res = probeFn(candidate.cmd, [...candidate.prefixArgs, '--version']);
     if (res.ok && res.output && PYTHON3_VERSION_RE.test(res.output)) {
+      if (candidate.cmd === 'py') {
+        const exeProbe = probeFn('py', ['-3', '-c', 'import sys; print(sys.executable)']);
+        const resolvedExe = exeProbe.output?.trim();
+        if (
+          exeProbe.ok &&
+          resolvedExe &&
+          /(?:python[\d.]*\.exe|[\\/]python[\d.]*)$/i.test(resolvedExe)
+        ) {
+          return {
+            ok: true,
+            cmd: resolvedExe,
+            prefixArgs: [],
+            version: res.output,
+          };
+        }
+      }
       return {
         ok: true,
         cmd: candidate.cmd,

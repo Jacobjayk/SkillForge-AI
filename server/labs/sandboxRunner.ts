@@ -286,6 +286,7 @@ function buildMinimalEnv(tmpDir: string): NodeJS.ProcessEnv {
     PYTHONUNBUFFERED: '1',
     ...(process.platform === 'win32'
       ? {
+          APPDATA: tmpDir,
           ...(process.env.SystemRoot ? { SystemRoot: process.env.SystemRoot } : {}),
           ...(process.env.WINDIR ? { WINDIR: process.env.WINDIR } : {}),
           ...(process.env.LOCALAPPDATA ? { LOCALAPPDATA: process.env.LOCALAPPDATA } : {}),

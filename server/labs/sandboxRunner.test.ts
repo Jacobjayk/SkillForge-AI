@@ -120,6 +120,7 @@ test('sandboxRunner executes TypeScript and verifies Python runtime availability
     });
     assert.equal(pyRes.status, 'passed');
     assert.equal(pyRes.passedTests, 4);
+    assert.equal(pyRes.stderr.includes('%AppData%'), false);
     assert.equal(countMatchingTmpDirs('sub-py-pass').length, 0);
   });
 });
@@ -236,13 +237,26 @@ test('detectRuntimeCapabilities explicitly probes all 5 runtimes and sandboxRunn
   const pyFallback = resolvePythonInterpreter((cmd, args) => {
     if (cmd === 'python3') return { ok: false, output: null };
     if (cmd === 'python') return { ok: true, output: 'Python was not found; run without arguments...' };
-    if (cmd === 'py' && args[0] === '-3') return { ok: true, output: 'Python 3.14.7' };
+    if (cmd === 'py' && args[0] === '-3' && args[1] === '--version') return { ok: true, output: 'Python 3.14.7' };
     return { ok: false, output: null };
   });
   assert.equal(pyFallback.ok, true);
   assert.equal(pyFallback.cmd, 'py');
   assert.deepEqual(pyFallback.prefixArgs, ['-3']);
   assert.equal(pyFallback.version, 'Python 3.14.7');
+
+  const pyDirectExe = resolvePythonInterpreter((cmd, args) => {
+    if (cmd === 'py' && args[0] === '-3' && args[1] === '--version') {
+      return { ok: true, output: 'Python 3.14.7' };
+    }
+    if (cmd === 'py' && args[0] === '-3' && args[1] === '-c') {
+      return { ok: true, output: 'C:\\Python314\\python.exe' };
+    }
+    return { ok: false, output: null };
+  });
+  assert.equal(pyDirectExe.ok, true);
+  assert.equal(pyDirectExe.cmd, 'C:\\Python314\\python.exe');
+  assert.deepEqual(pyDirectExe.prefixArgs, []);
 
   const py2Rejected = resolvePythonInterpreter((cmd) => {
     if (cmd === 'python') return { ok: true, output: 'Python 2.7.18' };

@@ -822,6 +822,18 @@ export function extractAndNormalizeChallengeTask(input: {
     return true;
   });
 
+  const codeFocusedInstructions = language
+    ? (() => {
+        const filtered = instructions.filter(
+          (criterion) =>
+            !/^(?:install\b|pip\s+install\b|poetry\s+add\b|npm\s+install\b|run\s+the\s+file\s+with\b|start\s+uvicorn\b)/i.test(
+              criterion.trim()
+            )
+        );
+        return filtered.length > 0 ? filtered : instructions;
+      })()
+    : instructions;
+
   const visibleChecks: ChallengeVisibleCheck[] =
     input.visibleChecks && input.visibleChecks.length > 0
       ? input.visibleChecks.map((vc, idx) => ({
@@ -837,7 +849,7 @@ export function extractAndNormalizeChallengeTask(input: {
             input: ex.input.trim(),
             expectedOutput: ex.output.trim(),
           }))
-        : instructions.map((criterion, idx) => ({
+        : codeFocusedInstructions.map((criterion, idx) => ({
             id: `chk-${idx + 1}`,
             label: criterion,
           }));

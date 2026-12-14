@@ -488,3 +488,21 @@ test('normalizeTodoStepNumbering renumbers mismatched TODO denominators to match
   assert.ok(fixed.includes('# TODO (Step 2/2): Return greeting JSON'));
   assert.equal(fixed.includes('/3)'), false);
 });
+
+test('extractAndNormalizeChallengeTask filters non-code install/run prose out of fallback visibleChecks', () => {
+  const normalized = extractAndNormalizeChallengeTask({
+    prompt: 'Create GET /greet/{name} returning {"message": "Hello, <name>!"}.',
+    starterCode: 'from fastapi import FastAPI\napp = FastAPI()\n@app.get("/greet/{name}")\ndef greet(name: str):\n    pass',
+    acceptanceCriteria: [
+      'Install FastAPI and Uvicorn (e.g., pip install fastapi uvicorn).',
+      'Return JSON with message "Hello, <name>!" from GET /greet/{name}.',
+      'Run the file with python solution.py and visit http://127.0.0.1:8000.',
+    ],
+    language: 'python',
+  });
+  assert.equal(normalized.visibleChecks.length, 1);
+  assert.equal(
+    normalized.visibleChecks[0]?.label,
+    'Return JSON with message "Hello, <name>!" from GET /greet/{name}.'
+  );
+});

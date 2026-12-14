@@ -777,3 +777,73 @@ test('Anthropic adapter translates base64 data-URI images properly and catalog c
     }
   }
 });
+
+test('OpenAIAdapter shrinks max_tokens on HTTP 413 TPM ceiling errors and surfaces unrecoverable 413 TPM as retryable RATE_LIMITED', async () => {
+  const seenMaxTokens: Array<number | undefined> = [];
+  const adapter = createProviderAdapter(
+    {
+      provider: 'openai',
+      model: 'groq/openai/gpt-oss-120b',
+      apiKey: 'sk-test-413-heal-1234',
+    },
+    {
+      fetchImpl: async (_url, init) => {
+        const parsed = JSON.parse(String(init?.body ?? '{}')) as {
+          max_tokens?: number;
+        };
+        seenMaxTokens.push(parsed.max_tokens);
+        if (seenMaxTokens.length === 1) {
+          return new Response(
+            JSON.stringify({
+              error: {
+                message:
+                  '[groq/openai/gpt-oss-120b] [413]: Request too large for model on tokens per minute (TPM): Limit 8000, Requested 10425, please reduce your message size and try again.',
+              },
+            }),
+            { status: 413, headers: { 'Content-Type': 'application/json' } }
+          );
+        }
+        return mockJsonResponse({
+          model: 'groq/openai/gpt-oss-120b',
+          choices: [{ message: { content: '{"ok":true}' } }],
+        });
+      },
+    }
+  );
+
+  const okRes = await adapter.generate({
+    prompt: 'Enrich lesson',
+    maxTokens: 8192,
+  });
+  assert.equal(okRes.text, '{"ok":true}');
+  assert.deepEqual(seenMaxTokens, [8192, 5511]);
+
+  // Persistent 413 TPM exhaustion even after shrinking should surface as retryable RATE_LIMITED
+  const always413 = createProviderAdapter(
+    {
+      provider: 'openai',
+      model: 'groq/openai/gpt-oss-120b',
+      apiKey: 'sk-test-413-fail-1234',
+    },
+    {
+      fetchImpl: async () =>
+        new Response(
+          JSON.stringify({
+            error: {
+              message:
+                'Request too large for model on tokens per minute (TPM): Limit 1000, Requested 4500',
+            },
+          }),
+          { status: 413, headers: { 'Content-Type': 'application/json' } }
+        ),
+    }
+  );
+
+  await assert.rejects(
+    () => always413.generate({ prompt: 'Enrich lesson', maxTokens: 1024 }),
+    (err: unknown) =>
+      err instanceof AIProviderError &&
+      err.code === 'RATE_LIMITED' &&
+      err.retryable === true
+  );
+});

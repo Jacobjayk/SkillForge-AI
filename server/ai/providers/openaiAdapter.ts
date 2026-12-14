@@ -227,20 +227,22 @@ export class OpenAIProviderAdapter implements AIProviderAdapter {
         });
       }
 
-      // Self-healing gateway compatibility loop (max 2 adjustments):
+      // Self-healing gateway compatibility loop (max 3 adjustments):
       // 1. Strict `response_format: { type: 'json_object' }` rejections on Groq / open-weight
       //    reasoning models ("Failed to generate/validate JSON", `failed_generation`, etc.) ->
       //    drop `response_format` and let `safeJsonParse` + Zod normalize the response.
       // 2. Upstream router quality-validation filters (e.g. Omniroute rejecting valid educational
       //    prose containing `forbidden substring "rate limit"` with HTTP 400 or 502) ->
       //    instruct the model to avoid that exact phrase and retry transparently.
+      // 3. HTTP 413 TPM payload+max_tokens rejections (e.g. Groq on-demand 8000 TPM limit when
+      //    `prompt_tokens + max_tokens` exceeds the ceiling) -> shrink `max_tokens` to fit cleanly.
       const workingBody: Record<string, unknown> = {
         ...body,
         messages: [...messages],
       };
       const avoidedSubstrings = new Set<string>();
-      for (let healAttempt = 0; healAttempt < 2 && !res.ok; healAttempt++) {
-        if (res.status !== 400 && res.status !== 502) break;
+      for (let healAttempt = 0; healAttempt < 3 && !res.ok; healAttempt++) {
+        if (res.status !== 400 && res.status !== 413 && res.status !== 502) break;
         const errText = await res.text().catch(() => '');
 
         const isJsonModeRejection =
@@ -255,7 +257,39 @@ export class OpenAIProviderAdapter implements AIProviderAdapter {
         );
         const forbiddenPhrase = forbiddenMatch?.[1]?.trim();
 
-        if (!isJsonModeRejection && !forbiddenPhrase) {
+        let healed413 = false;
+        if (res.status === 413) {
+          const tpmMatch = errText.match(/limit\s+(\d+)[\s\S]*?requested\s+(\d+)/i);
+          if (tpmMatch) {
+            const limit = Number(tpmMatch[1]);
+            const requested = Number(tpmMatch[2]);
+            if (typeof workingBody.max_tokens === 'number' && requested > limit) {
+              const excess = requested - limit;
+              const nextMax = Math.max(
+                1024,
+                Math.floor(workingBody.max_tokens - excess - 256)
+              );
+              if (nextMax < workingBody.max_tokens) {
+                workingBody.max_tokens = nextMax;
+                healed413 = true;
+              }
+            } else if (workingBody.max_tokens === undefined && limit >= 2048) {
+              workingBody.max_tokens = Math.max(1024, Math.floor(limit * 0.55));
+              healed413 = true;
+            }
+          } else if (
+            typeof workingBody.max_tokens === 'number' &&
+            workingBody.max_tokens > 2048
+          ) {
+            workingBody.max_tokens = Math.max(
+              2048,
+              Math.floor(workingBody.max_tokens * 0.5)
+            );
+            healed413 = true;
+          }
+        }
+
+        if (!isJsonModeRejection && !forbiddenPhrase && !healed413) {
           throw normalizeHttpProviderError({
             provider: this.provider,
             status: res.status,

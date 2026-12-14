@@ -22,6 +22,7 @@ import type {
   LabLanguage,
   LearnerOrchestrationPlan,
   LearningPath,
+  Lesson,
   MentorMode,
   PersistedKnowledgeNode,
   PracticeAttemptRecord,
@@ -774,6 +775,7 @@ const TestAIProviderSchema = z.object({
 
 export function createApiRouter(options?: ApiRouterOptions): Router {
   const apiRouter = Router();
+  const inFlightLessonEnrichments = new Map<string, Promise<Lesson>>();
 
   apiRouter.get('/health', (_req, res) => {
     res.json({
@@ -2546,86 +2548,119 @@ apiRouter.post(
       res.status(400).json({ error: 'pathId, moduleId, and lessonId are required.' });
       return;
     }
-    const snapshot = await repo.getSnapshot();
-    const pathObj = snapshot.learningPaths.find((p) => p.id === pathId);
-    const mod = pathObj?.milestones
-      .flatMap((m) => m.modules)
-      .find((m) => m.id === moduleId);
-    const lesson = mod?.lessons.find((l) => l.id === lessonId);
 
-    if (!pathObj || !mod || !lesson) {
-      res.status(404).json({ error: 'Lesson not found.' });
-      return;
-    }
-
-    if (mode === 'simplified') {
-      if (lesson.simplifiedVersion && !force) {
-        res.json(sanitizeLessonForClient(lesson));
+    const uid = req.learner?.uid ?? 'user-primary';
+    const dedupeKey = `${uid}:${pathId}:${moduleId}:${lessonId}:${mode}`;
+    if (!force) {
+      const existingInFlight = inFlightLessonEnrichments.get(dedupeKey);
+      if (existingInFlight) {
+        const sharedLesson = await existingInFlight;
+        res.json(sanitizeLessonForClient(sharedLesson));
         return;
       }
-      const simplified = await simplifyLessonContent({
+    }
+
+    const runEnrichment = (async (): Promise<Lesson> => {
+      const snapshot = await repo.getSnapshot();
+      const pathObj = snapshot.learningPaths.find((p) => p.id === pathId);
+      const mod = pathObj?.milestones
+        .flatMap((m) => m.modules)
+        .find((m) => m.id === moduleId);
+      const lesson = mod?.lessons.find((l) => l.id === lessonId);
+
+      if (!pathObj || !mod || !lesson) {
+        const err = new Error('Lesson not found.') as Error & { statusCode?: number };
+        err.statusCode = 404;
+        throw err;
+      }
+
+      if (mode === 'simplified') {
+        if (lesson.simplifiedVersion && !force) {
+          return lesson;
+        }
+        const simplified = await simplifyLessonContent({
+          learningPath: pathObj,
+          module: mod,
+          lesson,
+          client: options?.lessonEnrichAiClient,
+        });
+        await repo.saveGeneratedLesson(pathId, moduleId, lessonId, simplified);
+        return simplified;
+      }
+
+      const orderedLessons = pathObj.milestones
+        .flatMap((m) => m.modules)
+        .flatMap((m) => m.lessons);
+      const currentIdx = orderedLessons.findIndex((l) => l.id === lessonId);
+      const previousLessonTitles =
+        currentIdx > 0
+          ? orderedLessons.slice(Math.max(0, currentIdx - 3), currentIdx).map((l) => l.title)
+          : [];
+      const openKnowledgeGaps = snapshot.knowledgeGaps
+        .filter((g) => !g.resolved && g.learningPathId === pathId)
+        .map((g) => g.topic);
+
+      const enriched = await enrichLessonContent({
         learningPath: pathObj,
         module: mod,
         lesson,
+        previousLessonTitles,
+        openKnowledgeGaps,
         client: options?.lessonEnrichAiClient,
       });
-      await repo.saveGeneratedLesson(pathId, moduleId, lessonId, simplified);
-      res.json(sanitizeLessonForClient(simplified));
-      return;
+      // Preserve any existing simplifiedVersion if re-generating standard content unless forced
+      const mergedLesson =
+        lesson.simplifiedVersion && !force
+          ? { ...enriched, simplifiedVersion: lesson.simplifiedVersion }
+          : enriched;
+      await repo.saveGeneratedLesson(pathId, moduleId, lessonId, mergedLesson);
+
+      // Abandon any unsubmitted active practice sessions for this lesson so the newly
+      // enriched challenge (or Setup Check) starts cleanly on refresh.
+      const existingSessions = await repo.listPracticeSessions({
+        learningPathId: pathId,
+        moduleId,
+        lessonId,
+        status: 'active',
+        limit: 10,
+      });
+      for (const s of existingSessions) {
+        if (s.attempts.length === 0) {
+          await repo
+            .updatePracticeSession(
+              {
+                ...s,
+                status: 'abandoned',
+                updatedAt: new Date().toISOString(),
+              },
+              { expectedVersion: s.version }
+            )
+            .catch(() => undefined);
+        }
+      }
+
+      return mergedLesson;
+    })();
+
+    if (!force) {
+      inFlightLessonEnrichments.set(dedupeKey, runEnrichment);
     }
 
-    const orderedLessons = pathObj.milestones
-      .flatMap((m) => m.modules)
-      .flatMap((m) => m.lessons);
-    const currentIdx = orderedLessons.findIndex((l) => l.id === lessonId);
-    const previousLessonTitles =
-      currentIdx > 0
-        ? orderedLessons.slice(Math.max(0, currentIdx - 3), currentIdx).map((l) => l.title)
-        : [];
-    const openKnowledgeGaps = snapshot.knowledgeGaps
-      .filter((g) => !g.resolved && g.learningPathId === pathId)
-      .map((g) => g.topic);
-
-    const enriched = await enrichLessonContent({
-      learningPath: pathObj,
-      module: mod,
-      lesson,
-      previousLessonTitles,
-      openKnowledgeGaps,
-      client: options?.lessonEnrichAiClient,
-    });
-    // Preserve any existing simplifiedVersion if re-generating standard content unless forced
-    const mergedLesson =
-      lesson.simplifiedVersion && !force
-        ? { ...enriched, simplifiedVersion: lesson.simplifiedVersion }
-        : enriched;
-    await repo.saveGeneratedLesson(pathId, moduleId, lessonId, mergedLesson);
-
-    // Abandon any unsubmitted active practice sessions for this lesson so the newly
-    // enriched challenge (or Setup Check) starts cleanly on refresh.
-    const existingSessions = await repo.listPracticeSessions({
-      learningPathId: pathId,
-      moduleId,
-      lessonId,
-      status: 'active',
-      limit: 10,
-    });
-    for (const s of existingSessions) {
-      if (s.attempts.length === 0) {
-        await repo
-          .updatePracticeSession(
-            {
-              ...s,
-              status: 'abandoned',
-              updatedAt: new Date().toISOString(),
-            },
-            { expectedVersion: s.version }
-          )
-          .catch(() => undefined);
+    try {
+      const resultLesson = await runEnrichment;
+      res.json(sanitizeLessonForClient(resultLesson));
+    } catch (err) {
+      const statusCode = (err as { statusCode?: number }).statusCode;
+      if (statusCode === 404) {
+        res.status(404).json({ error: 'Lesson not found.' });
+        return;
+      }
+      throw err;
+    } finally {
+      if (!force && inFlightLessonEnrichments.get(dedupeKey) === runEnrichment) {
+        inFlightLessonEnrichments.delete(dedupeKey);
       }
     }
-
-    res.json(sanitizeLessonForClient(mergedLesson));
   })
 );
 

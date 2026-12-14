@@ -82,6 +82,8 @@ interface ClassroomViewProps {
 
 type LessonTab = 'concept' | 'examples' | 'practice';
 
+const inFlightLessonEnrichments = new Map<string, Promise<unknown>>();
+
 export function ClassroomView({
   workspace,
   selectedPathId,
@@ -175,7 +177,6 @@ export function ClassroomView({
   const splitContainerRef = useRef<HTMLDivElement | null>(null);
   const lastIntentKeyRef = useRef<number | null>(null);
   const autoExpandedLessonIdsRef = useRef<Set<string>>(new Set());
-  const enrichInFlightRef = useRef<string | null>(null);
   const practiceLoadSeqRef = useRef(0);
 
   useEffect(() => {
@@ -189,7 +190,6 @@ export function ClassroomView({
       !activeMod?.id ||
       !activeLesson?.id ||
       activeLesson.generatedByModel !== 'outline_pending_expansion' ||
-      enrichInFlightRef.current === activeLesson.id ||
       autoExpandedLessonIdsRef.current.has(activeLesson.id)
     ) {
       return;
@@ -197,17 +197,26 @@ export function ClassroomView({
 
     let cancelled = false;
     const targetLessonId = activeLesson.id;
-    enrichInFlightRef.current = targetLessonId;
+    const enrichKey = `${activePath.id}:${activeMod.id}:${targetLessonId}`;
     setPreparingLesson(true);
     setErrorMsg(null);
 
-    apiClient
-      .enrichLesson({
-        pathId: activePath.id,
-        moduleId: activeMod.id,
-        lessonId: targetLessonId,
-        mode: 'standard',
-      })
+    let reqPromise = inFlightLessonEnrichments.get(enrichKey);
+    if (!reqPromise) {
+      reqPromise = apiClient
+        .enrichLesson({
+          pathId: activePath.id,
+          moduleId: activeMod.id,
+          lessonId: targetLessonId,
+          mode: 'standard',
+        })
+        .finally(() => {
+          inFlightLessonEnrichments.delete(enrichKey);
+        });
+      inFlightLessonEnrichments.set(enrichKey, reqPromise);
+    }
+
+    reqPromise
       .then(async () => {
         autoExpandedLessonIdsRef.current.add(targetLessonId);
         await onWorkspaceRefresh();
@@ -223,9 +232,6 @@ export function ClassroomView({
         }
       })
       .finally(() => {
-        if (enrichInFlightRef.current === targetLessonId) {
-          enrichInFlightRef.current = null;
-        }
         if (!cancelled) {
           setPreparingLesson(false);
         }
@@ -233,10 +239,6 @@ export function ClassroomView({
 
     return () => {
       cancelled = true;
-      if (enrichInFlightRef.current === targetLessonId) {
-        enrichInFlightRef.current = null;
-      }
-      setPreparingLesson(false);
     };
   }, [
     activePath?.id,

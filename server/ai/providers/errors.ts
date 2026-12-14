@@ -113,6 +113,19 @@ export function normalizeHttpProviderError(params: {
     });
   }
 
+  if (
+    params.status === 413 &&
+    /tokens per minute|\btpm\b|rate limit|reset after/i.test(safeBody)
+  ) {
+    return new AIProviderError({
+      provider: params.provider,
+      statusCode: 429,
+      code: 'RATE_LIMITED',
+      retryable: true,
+      message: `${params.provider} tokens-per-minute request limit exceeded (HTTP 413): ${safeBody}`,
+    });
+  }
+
   if (params.status === 404) {
     return new AIProviderError({
       provider: params.provider,

@@ -1013,3 +1013,126 @@ test('POST /lessons/enrich with mode: "simplified" preserves original lesson con
     cleanup();
   }
 });
+
+test('POST /lessons/enrich deduplicates concurrent in-flight standard requests for the same lesson', async () => {
+  const { dataDir, cleanup } = createIsolatedTestDataDir('skillforge-enrich-dedupe-');
+  const prevDataDir = process.env.SKILLFORGE_DATA_DIR;
+  process.env.SKILLFORGE_DATA_DIR = dataDir;
+  let structuredCallCount = 0;
+
+  const mockStandardAi = {
+    models: {
+      generateContent: async (params: Record<string, unknown>) => {
+        const cfg = (params.config ?? {}) as { tools?: unknown[] };
+        if (Array.isArray(cfg.tools) && cfg.tools.length > 0) {
+          return { text: '' };
+        }
+        structuredCallCount += 1;
+        await new Promise((r) => setTimeout(r, 80));
+        return {
+          text: JSON.stringify({
+            motivation: 'Direct motivation for building the health route.',
+            problemSolved: 'Lets callers check service readiness before routing traffic.',
+            relationToPrevious: 'Builds on basic Python modules to expose HTTP routes.',
+            conceptualExplanation:
+              'FastAPI routes connect URL paths to Python handler functions.\n\n- **@app.get**: binds HTTP GET.',
+            internalMechanics: '1. Match route. 2. Run handler. 3. Serialize dict.',
+            whenToUse: 'Add to every web service.',
+            commonMistakes: ['Forgetting @app.get leaves the function unregistered.'],
+            practicalApplications: ['Container health probes query /health.'],
+            tradeoffsAndAlternatives: [
+              {
+                approach: 'FastAPI route',
+                pros: 'Typed JSON serialization out of the box',
+                cons: 'Requires ASGI server process',
+                whenToUse: 'HTTP JSON services',
+              },
+            ],
+            diagram: {
+              title: 'Health Check Flow',
+              nodes: [
+                { id: 'n1', label: 'Client', role: 'Requests GET /health' },
+                { id: 'n2', label: 'FastAPI', role: 'Returns JSON' },
+              ],
+              edges: [{ from: 'n1', to: 'n2', label: 'GET' }],
+            },
+            codeExamples: [
+              {
+                title: 'Minimal Health Route',
+                language: 'python',
+                code: 'from fastapi import FastAPI\napp = FastAPI()\n@app.get("/health")\ndef health():\n    return {"status": "ok"}',
+                explanation: 'Returns JSON status.',
+                engineeringContext: 'FastAPI basics',
+              },
+            ],
+            practicalDemonstration: 'Run uvicorn and inspect GET /health.',
+            summary: 'Define routes cleanly with @app.get decorators.',
+            acceptanceCriteria: ['GET /health returns {"status": "ok"}'],
+            exercises: [
+              {
+                id: 'ex-dedupe-1',
+                title: 'Build health endpoint',
+                type: 'guided',
+                prompt: 'Return {"status": "ok"} from health().',
+                starterCode:
+                  'def health() -> dict:\n    # TODO: return status ok\n    pass\n',
+                language: 'python',
+                targetSignature: 'def health() -> dict:',
+                expectedExamples: [{ input: 'GET /health', output: '{"status": "ok"}' }],
+                hints: ['Return a dict with key "status" and value "ok".'],
+                acceptanceCriteria: ['health() returns {"status": "ok"}'],
+                referenceSolution: 'def health() -> dict:\n    return {"status": "ok"}\n',
+                sandboxTestCode: 'assert health() == {"status": "ok"}',
+              },
+            ],
+          }),
+        };
+      },
+    },
+  };
+
+  const app = express();
+  app.use(express.json());
+  app.use('/api', createApiRouter({ lessonEnrichAiClient: mockStandardAi }));
+
+  const server = http.createServer(app);
+  await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+  const addr = server.address();
+  assert.ok(addr && typeof addr !== 'string');
+  const baseUrl = `http://127.0.0.1:${addr.port}/api`;
+
+  try {
+    const ws = await reqJson<WorkspaceSnapshot>(baseUrl, '/workspace');
+    const lp = ws.body.learningPaths[0];
+    const mod = lp.milestones[0].modules[0];
+    const les = mod.lessons[0];
+
+    const payload = JSON.stringify({
+      pathId: lp.id,
+      moduleId: mod.id,
+      lessonId: les.id,
+      mode: 'standard',
+    });
+
+    const [r1, r2, r3] = await Promise.all([
+      reqJson<Lesson>(baseUrl, '/lessons/enrich', { method: 'POST', body: payload }),
+      reqJson<Lesson>(baseUrl, '/lessons/enrich', { method: 'POST', body: payload }),
+      reqJson<Lesson>(baseUrl, '/lessons/enrich', { method: 'POST', body: payload }),
+    ]);
+
+    assert.equal(r1.status, 200);
+    assert.equal(r2.status, 200);
+    assert.equal(r3.status, 200);
+    assert.equal(structuredCallCount, 1);
+    assert.equal(r1.body.motivation, 'Direct motivation for building the health route.');
+    assert.equal(r2.body.motivation, r1.body.motivation);
+    assert.equal(r3.body.motivation, r1.body.motivation);
+  } finally {
+    await new Promise<void>((resolve, reject) =>
+      server.close((err) => (err ? reject(err) : resolve()))
+    );
+    if (prevDataDir === undefined) delete process.env.SKILLFORGE_DATA_DIR;
+    else process.env.SKILLFORGE_DATA_DIR = prevDataDir;
+    cleanup();
+  }
+});

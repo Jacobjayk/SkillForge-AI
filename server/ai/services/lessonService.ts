@@ -21,6 +21,7 @@ import {
 } from '../../adaptive/practiceSelector';
 import { getGeminiClient, withGeminiRetry } from '../client';
 import { getModelForRole } from '../modelConfig';
+import { AIProviderError } from '../providers/errors';
 import { executeWithZodValidation, type GeminiClientLike } from '../validation';
 
 function coerceStringArrayLoose(val: unknown): string[] {
@@ -666,15 +667,23 @@ Pedagogical & Domain Standards:
   }),
     withGeminiRetry(
       'LessonDocsGrounding',
-      () =>
-        ai.models.generateContent({
-          model: researchModel,
-          contents: `Find official documentation or authoritative technical references for: "${params.learningPath.subject} - ${params.lesson.title}". Briefly summarize key doc sections.`,
-          config: {
-            tools: [{ googleSearch: {} }],
-            thinkingConfig: { thinkingLevel: ThinkingLevel.LOW },
-          },
-        }),
+      async () => {
+        try {
+          return await ai.models.generateContent({
+            model: researchModel,
+            contents: `Find official documentation or authoritative technical references for: "${params.learningPath.subject} - ${params.lesson.title}". Briefly summarize key doc sections.`,
+            config: {
+              tools: [{ googleSearch: {} }],
+              thinkingConfig: { thinkingLevel: ThinkingLevel.LOW },
+            },
+          });
+        } catch (err) {
+          if (err instanceof AIProviderError && err.code === 'UNSUPPORTED_CAPABILITY') {
+            return null;
+          }
+          throw err;
+        }
+      },
       2,
       30_000
     ).catch(() => null),

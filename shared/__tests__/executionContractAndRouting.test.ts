@@ -1,6 +1,10 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import type { LabExecutionResult } from '../types';
+import type { LabExecutionResult, PracticeExercisePublic } from '../types';
+import {
+  resolveChallengeEntryFileName,
+  sanitizeEntryFileName,
+} from '../challengeUtils';
 import {
   createNonExecutedResult,
   toCodeExecutionResultFromLabResult,
@@ -11,6 +15,10 @@ import {
   isFastApiChallenge,
   routeChallengeExecution,
 } from '../runtimeRouting';
+import {
+  collectServerPythonInspectionFixtures,
+  isRunnablePythonInspectionFixture,
+} from '../../src/execution/challengeExecutionClient';
 
 test('createNonExecutedResult never marks unavailable, unsupported, cancelled, or compilation_error as passed or executed', () => {
   const statuses = [
@@ -303,4 +311,110 @@ test('routeChallengeExecution detects Node-only APIs in JS/TS and never claims G
   });
   assert.equal(pyodideJsBlocked.supported, false);
   assert.equal(pyodideJsBlocked.statusIfUnsupported, 'unsupported_challenge');
+});
+
+test('resolveChallengeEntryFileName supports explicit main.py, legacy solution.py fallback, and rejects unsafe filenames', () => {
+  // Explicit entryFileName
+  assert.equal(
+    resolveChallengeEntryFileName({ language: 'python', entryFileName: 'main.py' }),
+    'main.py'
+  );
+
+  // Target signature & prompt mentions (FastAPI challenge)
+  assert.equal(
+    resolveChallengeEntryFileName({
+      language: 'python',
+      targetSignature: 'main.py exports variable: app (FastAPI)',
+      prompt: "Set up the root FastAPI application instance within a provided 'main.py' layout.",
+    }),
+    'main.py'
+  );
+
+  // Visible check module import inference
+  assert.equal(
+    resolveChallengeEntryFileName({
+      language: 'python',
+      visibleChecks: [
+        { input: 'import main; print(main.app.title)' },
+        { input: 'import main; print(type(main.app).__name__)' },
+      ],
+    }),
+    'main.py'
+  );
+
+  // Legacy challenges without main.py fall back cleanly to solution.py
+  assert.equal(
+    resolveChallengeEntryFileName({
+      language: 'python',
+      targetSignature: 'def hello() -> dict',
+      prompt: 'Return a JSON dict from hello().',
+      visibleChecks: [{ input: 'GET /hello' }],
+    }),
+    'solution.py'
+  );
+
+  // Security sanitization rejects path traversal, wrong extension, and __harness__.py
+  assert.equal(sanitizeEntryFileName('../evil.py', 'python'), null);
+  assert.equal(sanitizeEntryFileName('__harness__.py', 'python'), null);
+  assert.equal(sanitizeEntryFileName('main.js', 'python'), null);
+});
+
+test('collectServerPythonInspectionFixtures extracts safe Python module inspection checks while rejecting unsafe scripts', () => {
+  assert.equal(
+    isRunnablePythonInspectionFixture('import main; print(main.app.title)', 'main'),
+    true
+  );
+  assert.equal(
+    isRunnablePythonInspectionFixture('import main; print(type(main.app).__name__)', 'main'),
+    true
+  );
+  assert.equal(
+    isRunnablePythonInspectionFixture('import os; print(os.environ)', 'main'),
+    false
+  );
+  assert.equal(
+    isRunnablePythonInspectionFixture('main.app.__globals__', 'main'),
+    false
+  );
+
+  const exercise = {
+    id: 'ex-fastapi-init',
+    mode: 'application',
+    difficulty: 'Developing',
+    format: 'code_writing',
+    title: 'Initialize the Root FastAPI Application Object',
+    prompt: "Set up FastAPI inside 'main.py'.",
+    instructions: [],
+    estimatedMinutes: 5,
+    targetCompetencyId: 'c1',
+    targetCompetencyCode: 'FASTAPI-101',
+    targetCompetencyTitle: 'FastAPI',
+    selectionRationale: 'Test',
+    codeLanguage: 'python',
+    visibleChecks: [
+      {
+        id: 'ex-chk-1',
+        label: 'Inspect app.title',
+        input: 'import main; print(main.app.title)',
+        expectedOutput: 'Text-Image Generator',
+      },
+      {
+        id: 'ex-chk-2',
+        label: 'Inspect type name',
+        input: 'import main; print(type(main.app).__name__)',
+        expectedOutput: 'FastAPI',
+      },
+    ],
+    totalHintsAvailable: 0,
+    revealedHints: [],
+    workedSolutionRevealed: false,
+    generatedAt: '2026-12-15T00:00:00Z',
+  } satisfies PracticeExercisePublic;
+
+  const extracted = collectServerPythonInspectionFixtures(exercise, 'main');
+  assert.equal(extracted.length, 2);
+  assert.equal(extracted[0].input, 'import main; print(main.app.title)');
+  assert.equal(extracted[0].expectedOutput, 'Text-Image Generator');
+  assert.equal(extracted[1].input, 'import main; print(type(main.app).__name__)');
+  assert.equal(extracted[1].expectedOutput, 'FastAPI');
 });

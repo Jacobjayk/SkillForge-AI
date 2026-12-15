@@ -201,6 +201,7 @@ export interface PublicLessonExercise {
   prompt: string;
   starterCode?: string;
   language?: string;
+  entryFileName?: string;
   acceptanceCriteria: string[];
   hints: string[];
   verificationMode: 'deterministic_js' | 'ai_rubric' | 'sandbox_execution';
@@ -1696,6 +1697,7 @@ export interface PracticeExerciseFull {
   numericUnit?: string;
   starterCode?: string;
   codeLanguage?: LabLanguage;
+  entryFileName?: string;
   targetSignature?: string;
   expectedExamples?: ChallengeExpectedExample[];
   publicExamples?: ChallengeExpectedExample[];
@@ -1739,6 +1741,7 @@ export interface PracticeExercisePublic {
   numericUnit?: string;
   starterCode?: string;
   codeLanguage?: LabLanguage;
+  entryFileName?: string;
   targetSignature?: string;
   expectedExamples?: ChallengeExpectedExample[];
   publicExamples?: ChallengeExpectedExample[];
@@ -2190,6 +2193,7 @@ export interface AssessmentItemPublic {
   numericUnit?: string;
   starterCode?: string;
   codeLanguage?: LabLanguage;
+  entryFileName?: string;
   targetSignature?: string;
   expectedExamples?: ChallengeExpectedExample[];
   publicExamples?: ChallengeExpectedExample[];

@@ -1,3 +1,4 @@
+import { resolveChallengeEntryFileName } from '../../shared/challengeUtils';
 import type {
   LabExecutionResult,
   PracticeCriterionEvaluation,
@@ -531,12 +532,25 @@ export async function evaluatePracticeSubmission(params: {
     const harnessCode = exercise.sandboxTestCode?.trim();
 
     if (language && harnessCode) {
+      const entryFileName = resolveChallengeEntryFileName({
+        language,
+        entryFileName: exercise.entryFileName,
+        targetSignature: exercise.targetSignature,
+        prompt: exercise.prompt,
+        visibleChecks: exercise.visibleChecks,
+        publicExamples: exercise.publicExamples ?? exercise.expectedExamples,
+      });
+      const entryFileRe = new RegExp(
+        `\\b(?:solution|${entryFileName.replace(/[.*+?^${}()|[\]\\]/g, '\\$&').replace(/\\.(py|js|ts)$/i, '')})\\.(?:py|js|ts)\\b`,
+        'i'
+      );
       const runner = params.sandboxRunner ?? executePracticeCodeInSandbox;
       const execResult = await runner({
         submissionId: params.attemptId,
         language,
         learnerCode,
         harnessCode,
+        entryFileName,
         allowDevSubprocessInTest: process.env.NODE_ENV === 'test',
       });
 
@@ -551,7 +565,7 @@ export async function evaluatePracticeSubmission(params: {
         isPrivateHarnessSecurityBlock ||
         (execResult.testResults.length === 0 &&
           /__harness__/i.test(execResult.stderr) &&
-          !/\bsolution\.(?:py|js|ts)\b/i.test(execResult.stderr) &&
+          !entryFileRe.test(execResult.stderr) &&
           /\b(?:SyntaxError|IndentationError|TabError)\b/.test(execResult.stderr));
 
       if (execResult.status !== 'unavailable_runtime' && !isBrokenPrivateHarness) {

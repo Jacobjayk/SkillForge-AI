@@ -1175,6 +1175,7 @@ export function sanitizeExerciseForLearner(
     ...(exercise.numericUnit ? { numericUnit: exercise.numericUnit } : {}),
     ...(hydratedStarterCode ? { starterCode: hydratedStarterCode } : {}),
     ...(exercise.codeLanguage ? { codeLanguage: exercise.codeLanguage } : {}),
+    ...(exercise.entryFileName ? { entryFileName: exercise.entryFileName } : {}),
     ...(normalizedTask.targetSignature
       ? { targetSignature: normalizedTask.targetSignature }
       : {}),

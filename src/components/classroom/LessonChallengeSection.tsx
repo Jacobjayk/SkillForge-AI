@@ -20,6 +20,7 @@ import {
   X,
   XCircle,
 } from 'lucide-react';
+import { resolveChallengeEntryFileName } from '../../../shared/challengeUtils';
 import type {
   ExecutionProgressPhase,
   ExecutionTestCaseResult,
@@ -69,14 +70,6 @@ import {
 import { renderInline } from '../common/RichText';
 import type { PracticeBusyAction } from './AdaptivePracticePanel';
 import { ChallengeCompleteModal } from './ChallengeCompleteModal';
-
-function fileNameForLanguage(language: LabLanguage): string {
-  if (language === 'python') return 'solution.py';
-  if (language === 'typescript') return 'solution.ts';
-  if (language === 'go') return 'solution.go';
-  if (language === 'csharp') return 'Solution.cs';
-  return 'solution.js';
-}
 
 function stripBenignLauncherWarnings(stderr?: string): string {
   if (!stderr) return '';
@@ -389,6 +382,19 @@ export function LessonChallengeSection({
         reason: runtimeDecision.reason,
       }
     : null;
+
+  const activeEntryFileName = resolveChallengeEntryFileName({
+    language: activeEditorLanguage,
+    entryFileName: exercise?.entryFileName ?? lessonExercise?.entryFileName,
+    targetSignature: exercise?.targetSignature ?? lessonExercise?.targetSignature,
+    prompt: exercise?.prompt ?? lessonExercise?.prompt,
+    visibleChecks: exercise?.visibleChecks ?? lessonExercise?.visibleChecks,
+    publicExamples:
+      exercise?.publicExamples ??
+      exercise?.expectedExamples ??
+      lessonExercise?.publicExamples ??
+      lessonExercise?.expectedExamples,
+  });
 
   const displayVisibleChecks: ChallengeVisibleCheck[] = (() => {
     if (!exercise) return [];
@@ -1033,7 +1039,7 @@ export function LessonChallengeSection({
           <CodeIdeEditor
             id="lesson-challenge-code-editor"
             fullHeight
-            fileName={fileNameForLanguage(activeLang)}
+            fileName={activeEntryFileName}
             language={activeLang}
             value={activeValue}
             onChange={setActiveValue}
@@ -1428,7 +1434,7 @@ export function LessonChallengeSection({
                 })}
                 <CodeIdeEditor
                   id="lesson-challenge-code-editor"
-                  fileName={fileNameForLanguage(exercise.codeLanguage ?? 'javascript')}
+                  fileName={activeEntryFileName}
                   language={exercise.codeLanguage ?? 'javascript'}
                   value={codeDraft}
                   onChange={setCodeDraft}
@@ -1496,7 +1502,7 @@ export function LessonChallengeSection({
                     })}
                     <CodeIdeEditor
                     id="lesson-challenge-text-input"
-                    fileName={fileNameForLanguage(inferredEditorLanguage)}
+                    fileName={activeEntryFileName}
                     language={inferredEditorLanguage}
                     value={textDraft}
                     onChange={setTextDraft}

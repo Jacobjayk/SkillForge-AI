@@ -1011,6 +1011,7 @@ export const apiClient = {
   quickRunCode(payload: {
     language: LabLanguage;
     code: string;
+    entryFileName?: string;
     executionId?: string;
     fixtures?: ExecutionTestFixture[];
   }): Promise<CodeExecutionResult & { unavailableReason?: string }> {

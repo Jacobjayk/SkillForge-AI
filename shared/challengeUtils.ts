@@ -256,3 +256,129 @@ export function extractTargetSignatureFromCode(
 
   return undefined;
 }
+
+const DEFAULT_ENTRY_FILES: Record<LabLanguage, string> = {
+  python: 'solution.py',
+  javascript: 'solution.js',
+  typescript: 'solution.ts',
+  go: 'solution.go',
+  csharp: 'Solution.cs',
+};
+
+const EXPECTED_EXTENSIONS: Record<LabLanguage, string> = {
+  python: '.py',
+  javascript: '.js',
+  typescript: '.ts',
+  go: '.go',
+  csharp: '.cs',
+};
+
+const KNOWN_NON_LOCAL_PYTHON_MODULES = new Set([
+  'fastapi',
+  'pydantic',
+  'pytest',
+  'unittest',
+  'json',
+  'sys',
+  'os',
+  'math',
+  're',
+  'datetime',
+  'typing',
+  'asyncio',
+  'starlette',
+  'httpx',
+  'uvicorn',
+  'collections',
+  'itertools',
+  'functools',
+  'time',
+  'pathlib',
+  'dataclasses',
+  'enum',
+  'abc',
+  'inspect',
+  'ast',
+]);
+
+/**
+ * Validates and sanitizes an explicit challenge entry-point filename so it is a
+ * plain workspace-local filename (never a path traversal, directory, or `__harness__.*`).
+ */
+export function sanitizeEntryFileName(
+  raw: string | undefined,
+  language: LabLanguage
+): string | null {
+  const trimmed = raw?.trim();
+  if (!trimmed) return null;
+  if (trimmed.includes('/') || trimmed.includes('\\') || trimmed.includes('..')) {
+    return null;
+  }
+  if (/^__harness__/i.test(trimmed)) {
+    return null;
+  }
+  const expectedExt = EXPECTED_EXTENSIONS[language];
+  if (!/^[a-zA-Z_][a-zA-Z0-9_.-]*\.(py|js|ts|go|cs)$/i.test(trimmed)) {
+    return null;
+  }
+  if (!trimmed.toLowerCase().endsWith(expectedExt)) {
+    return null;
+  }
+  return trimmed;
+}
+
+/**
+ * Resolves the canonical entry-point filename for a coding challenge
+ * (e.g. `main.py` when declared by targetSignature/prompt/checks, else `solution.py`).
+ */
+export function resolveChallengeEntryFileName(params: {
+  language: LabLanguage;
+  entryFileName?: string;
+  targetSignature?: string;
+  prompt?: string;
+  visibleChecks?: Array<{ input?: string }>;
+  publicExamples?: Array<{ input?: string }>;
+}): string {
+  const explicit = sanitizeEntryFileName(params.entryFileName, params.language);
+  if (explicit) return explicit;
+
+  const expectedExt = EXPECTED_EXTENSIONS[params.language];
+  const escapedExt = expectedExt.replace('.', '\\.');
+  const fileMentionRe = new RegExp(
+    `\\b([a-zA-Z_][a-zA-Z0-9_-]*${escapedExt})\\b`,
+    'g'
+  );
+
+  for (const source of [params.targetSignature, params.prompt]) {
+    if (!source) continue;
+    const matches = Array.from(source.matchAll(fileMentionRe));
+    for (const m of matches) {
+      const candidate = sanitizeEntryFileName(m[1], params.language);
+      if (candidate && !/^test_/i.test(candidate)) {
+        return candidate;
+      }
+    }
+  }
+
+  if (params.language === 'python') {
+    const checkInputs = [
+      ...(params.visibleChecks ?? []).map((c) => c.input ?? ''),
+      ...(params.publicExamples ?? []).map((e) => e.input ?? ''),
+    ];
+    for (const rawInput of checkInputs) {
+      const matches = Array.from(
+        rawInput.matchAll(/(?:^|[;\n])\s*(?:import|from)\s+([a-zA-Z_][a-zA-Z0-9_]*)\b/g)
+      );
+      for (const m of matches) {
+        const mod = m[1];
+        if (KNOWN_NON_LOCAL_PYTHON_MODULES.has(mod) || /^test_/i.test(mod)) {
+          continue;
+        }
+        const candidate = sanitizeEntryFileName(`${mod}.py`, 'python');
+        if (candidate) return candidate;
+      }
+    }
+  }
+
+  return DEFAULT_ENTRY_FILES[params.language];
+}

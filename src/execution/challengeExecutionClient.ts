@@ -1,4 +1,7 @@
 import {
+  resolveChallengeEntryFileName,
+} from '../../shared/challengeUtils';
+import {
   createNonExecutedResult,
   type CodeExecutionRequest,
   type CodeExecutionResult,
@@ -93,6 +96,92 @@ export function isRunnableExpressionFixture(candidate?: string): boolean {
 
 export function isRunnableHttpFixture(candidate?: string): boolean {
   return Boolean(normalizeHttpFixtureInput(candidate));
+}
+
+const SAFE_PYTHON_INSPECTION_BANNED_RE =
+  /\b(?:eval|exec|compile|__import__|open|input|globals|locals|vars|dir)\s*\(|\b(?:os|sys|subprocess|socket|importlib|shutil|pathlib|ctypes|requests|urllib|http)\b|__(?:builtins|subclasses|globals|code|closure|mro|bases)__/;
+
+/**
+ * Detects read-only Python module inspection public checks (e.g.
+ * `import main; print(main.app.title)` or `import main; print(type(main.app).__name__)`)
+ * so Run can evaluate them safely inside the server sandbox without requiring a separate script.
+ */
+export function isRunnablePythonInspectionFixture(
+  candidate?: string,
+  entryModuleName = 'solution'
+): boolean {
+  const trimmed = candidate?.trim() ?? '';
+  if (!trimmed || trimmed.length > 260) return false;
+  if (SAFE_PYTHON_INSPECTION_BANNED_RE.test(trimmed)) return false;
+
+  const allowedMods = new Set([
+    entryModuleName,
+    'solution',
+    'main',
+    'app',
+    'student_code',
+  ]);
+
+  const importMatches = Array.from(
+    trimmed.matchAll(/(?:^|[;\n])\s*(?:import|from)\s+([A-Za-z_][A-Za-z0-9_]*)\b/g)
+  );
+  if (importMatches.length > 0) {
+    for (const m of importMatches) {
+      if (!allowedMods.has(m[1])) return false;
+    }
+    return /\bprint\s*\(/.test(trimmed) || new RegExp(`\\b(${Array.from(allowedMods).join('|')})\\.`).test(trimmed);
+  }
+
+  if (/[;\n]/.test(trimmed)) return false;
+  if (/[^=!<>]=[^=]/.test(trimmed)) return false;
+  return new RegExp(
+    `(?:\\b(?:${Array.from(allowedMods).join('|')})\\.[A-Za-z_][A-Za-z0-9_]*\\b)`
+  ).test(trimmed);
+}
+
+export function collectServerPythonInspectionFixtures(
+  exercise: PracticeExercisePublic,
+  entryModuleName = 'solution'
+): ExecutionTestFixture[] {
+  const examples = exercise.publicExamples ?? exercise.expectedExamples ?? [];
+  const checks = exercise.visibleChecks ?? [];
+  const out: ExecutionTestFixture[] = [];
+
+  const pushUnique = (fixture: ExecutionTestFixture) => {
+    if (
+      !out.some(
+        (f) => f.input === fixture.input && f.expectedOutput === fixture.expectedOutput
+      )
+    ) {
+      out.push(fixture);
+    }
+  };
+
+  examples.forEach((ex, idx) => {
+    const raw = ex.input?.trim();
+    if (raw && isRunnablePythonInspectionFixture(raw, entryModuleName)) {
+      pushUnique({
+        id: `py-ex-${idx + 1}`,
+        name: ex.description?.trim() || raw,
+        input: raw,
+        ...(ex.output ? { expectedOutput: ex.output } : {}),
+      });
+    }
+  });
+
+  checks.forEach((c, idx) => {
+    const raw = c.input?.trim();
+    if (raw && isRunnablePythonInspectionFixture(raw, entryModuleName)) {
+      pushUnique({
+        id: c.id || `py-chk-${idx + 1}`,
+        name: c.label,
+        input: raw,
+        ...(c.expectedOutput ? { expectedOutput: c.expectedOutput } : {}),
+      });
+    }
+  });
+
+  return out;
 }
 
 /**
@@ -331,6 +420,14 @@ export function buildPublicExecutionRequest(params: {
 }): CodeExecutionRequest {
   const { exercise } = params;
   const { executableFixtures } = partitionPublicFixtures(exercise);
+  const entryFileName = resolveChallengeEntryFileName({
+    language: params.language,
+    entryFileName: exercise.entryFileName,
+    targetSignature: exercise.targetSignature,
+    prompt: exercise.prompt,
+    visibleChecks: exercise.visibleChecks,
+    publicExamples: exercise.publicExamples ?? exercise.expectedExamples,
+  });
 
   return {
     executionId: params.executionId,
@@ -338,6 +435,7 @@ export function buildPublicExecutionRequest(params: {
     scopeKey: params.scopeKey,
     language: params.language,
     sourceCode: params.sourceCode,
+    entryPoint: entryFileName,
     ...(exercise.targetSignature ? { targetSignature: exercise.targetSignature } : {}),
     ...(exercise.runtimeRequirements?.packages
       ? { packages: [...exercise.runtimeRequirements.packages] }
@@ -394,12 +492,35 @@ export async function executeChallengeInBestRuntime(params: {
       phase: 'running',
       detail: `Executing in ${route.runtimeLabel}...`,
     });
+    const entryFileName =
+      request.entryPoint ??
+      resolveChallengeEntryFileName({
+        language: params.language,
+        entryFileName: params.exercise.entryFileName,
+        targetSignature: params.exercise.targetSignature,
+        prompt: params.exercise.prompt,
+        visibleChecks: params.exercise.visibleChecks,
+        publicExamples:
+          params.exercise.publicExamples ?? params.exercise.expectedExamples,
+      });
+    const entryModuleName = entryFileName.replace(/\.(?:py|js|ts|go|cs)$/i, '');
     const combinedFixtures = [...(request.fixtures ?? [])];
     for (const httpFx of collectServerHttpFixtures(params.exercise)) {
       const dup = combinedFixtures.some(
         (f) => f.input === httpFx.input && f.expectedOutput === httpFx.expectedOutput
       );
       if (!dup) combinedFixtures.push(httpFx);
+    }
+    if (params.language === 'python') {
+      for (const pyFx of collectServerPythonInspectionFixtures(
+        params.exercise,
+        entryModuleName
+      )) {
+        const dup = combinedFixtures.some(
+          (f) => f.input === pyFx.input && f.expectedOutput === pyFx.expectedOutput
+        );
+        if (!dup) combinedFixtures.push(pyFx);
+      }
     }
     if (combinedFixtures.length === 0 && params.language === 'python') {
       for (const inferredFx of inferPublicFastApiHttpFixtures(
@@ -412,6 +533,7 @@ export async function executeChallengeInBestRuntime(params: {
     const srvRes: CodeExecutionResult = await apiClient.quickRunCode({
       language: params.language,
       code: params.sourceCode,
+      entryFileName,
       executionId: params.executionId,
       ...(combinedFixtures.length > 0 ? { fixtures: combinedFixtures } : {}),
     });

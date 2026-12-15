@@ -998,6 +998,7 @@ export function toPublicLessonExercise(exe: Exercise): PublicLessonExercise {
     prompt: exe.prompt,
     ...(exe.starterCode !== undefined ? { starterCode: exe.starterCode } : {}),
     ...(exe.language !== undefined ? { language: exe.language } : {}),
+    ...(exe.entryFileName !== undefined ? { entryFileName: exe.entryFileName } : {}),
     acceptanceCriteria: [...exe.acceptanceCriteria],
     hints: [...exe.hints],
     verificationMode: exe.verificationMode,

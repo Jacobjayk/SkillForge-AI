@@ -9,6 +9,7 @@ import type {
   LabLanguage,
   LabTestCaseResult,
 } from '../../shared/types';
+import { sanitizeEntryFileName } from '../../shared/challengeUtils';
 import {
   detectAvailableRuntimes,
   findExerciseById,
@@ -214,6 +215,10 @@ const JS_TS_SECURITY_RULES: SecurityPattern[] = [
     pattern: /\b(fetch|XMLHttpRequest|WebSocket|eval|Function)\s*\(/,
     reason: 'Network requests and dynamic eval/Function execution are blocked in sandbox.',
   },
+  {
+    pattern: /__harness__/,
+    reason: 'Access to private sandbox harness is blocked in sandbox.',
+  },
 ];
 
 const PYTHON_SECURITY_RULES: SecurityPattern[] = [
@@ -233,7 +238,54 @@ const PYTHON_SECURITY_RULES: SecurityPattern[] = [
     pattern: /\bopen\s*\(\s*['"`](\/|\\|\.\.)/,
     reason: 'Direct host filesystem traversal outside workspace is blocked in sandbox.',
   },
+  {
+    pattern: /__harness__|\bsys\s*\.\s*modules\b/,
+    reason: 'Access to private sandbox harness or sys.modules is blocked in sandbox.',
+  },
 ];
+
+const PYTHON_HARNESS_SECURITY_RULES: SecurityPattern[] = [
+  {
+    pattern: /^\s*(import|from)\s+(subprocess|socket|http|urllib|requests|ctypes|pty|shutil|webbrowser|multiprocessing)\b/m,
+    reason: 'Restricted Python system/network/subprocess module import is blocked in sandbox.',
+  },
+  {
+    pattern: /\bos\s*\.\s*(system|popen|spawn\w*|exec\w*|environ|fork|kill|remove|unlink|rmdir)\b/,
+    reason: 'Host OS process or filesystem mutation calls are blocked in sandbox.',
+  },
+  {
+    pattern: /\b(__import__|eval|exec|compile)\s*\(/,
+    reason: 'Dynamic code execution primitives are blocked in sandbox.',
+  },
+  {
+    pattern: /\bopen\s*\(\s*['"`](\/|\\|\.\.)/,
+    reason: 'Direct host filesystem traversal outside workspace is blocked in sandbox.',
+  },
+];
+
+const JS_TS_HARNESS_SECURITY_RULES: SecurityPattern[] = JS_TS_SECURITY_RULES.slice(0, -1);
+
+/**
+ * Validates server-side private test harness code against host-escape primitives
+ * without conflating trusted harness mechanics (such as importlib) with untrusted
+ * learner submission rules.
+ */
+export function scanHarnessForSecurityViolations(
+  language: LabLanguage,
+  harnessCode: string
+): string | null {
+  if (Buffer.byteLength(harnessCode ?? '', 'utf8') > MAX_FILE_BYTES) {
+    return `File "harness.txt" exceeds ${MAX_FILE_BYTES} byte sandbox limit.`;
+  }
+  const rules =
+    language === 'python' ? PYTHON_HARNESS_SECURITY_RULES : JS_TS_HARNESS_SECURITY_RULES;
+  for (const rule of rules) {
+    if (rule.pattern.test(harnessCode ?? '')) {
+      return `[harness.txt] ${rule.reason}`;
+    }
+  }
+  return null;
+}
 
 export function scanFilesForSecurityViolations(
   language: LabLanguage,
@@ -857,7 +909,8 @@ function scanUnquotedEscapes(
  */
 export function normalizeSandboxHarnessCode(
   raw: string,
-  language: LabLanguage
+  language: LabLanguage,
+  entryFileName?: string
 ): string {
   let out = stripCodeFences(raw).replace(/\r\n/g, '\n');
   if (!out) return '';
@@ -928,10 +981,16 @@ const BLOCKED_HARNESS_IMPORTS = new Set([
   }
 
   if (language === 'javascript' || language === 'typescript') {
+    const safeEntry = entryFileName
+      ? sanitizeEntryFileName(entryFileName, language)
+      : null;
+    const entryBase = safeEntry
+      ? safeEntry.replace(/\.(?:js|ts)$/i, '')
+      : 'solution';
     const aliasPattern =
-      /(\bfrom\s+['"]|\brequire\s*\(\s*['"])\.\/(?:student_code|submission|user_code|learner_code|main|app|answer|exercise)(\.(?:[cm]?js|tsx?))?(['"])/g;
+      /(\bfrom\s+['"]|\brequire\s*\(\s*['"])\.\/(?:solution|student_code|submission|user_code|learner_code|main|app|answer|exercise)(\.(?:[cm]?js|tsx?))?(['"])/g;
     out = out.replace(aliasPattern, (_full, prefix, ext = '', quote) => {
-      return `${prefix}./solution${ext}${quote}`;
+      return `${prefix}./${entryBase}${ext}${quote}`;
     });
   }
 
@@ -985,6 +1044,7 @@ export async function executePracticeCodeInSandbox(params: {
   language: LabLanguage;
   learnerCode: string;
   harnessCode: string;
+  entryFileName?: string;
   timeoutMs?: number;
   allowDevSubprocessInTest?: boolean;
 }): Promise<LabExecutionResult> {
@@ -1042,27 +1102,29 @@ export async function executePracticeCodeInSandbox(params: {
     };
   }
 
-  const normalizedHarnessCode = normalizeSandboxHarnessCode(
-    params.harnessCode,
-    params.language
-  );
-
-  const entryFileName =
+  const defaultEntryFileName =
     params.language === 'python'
       ? 'solution.py'
       : params.language === 'typescript'
         ? 'solution.ts'
         : 'solution.js';
+  const entryFileName =
+    sanitizeEntryFileName(params.entryFileName, params.language) ??
+    defaultEntryFileName;
+
+  const normalizedHarnessCode = normalizeSandboxHarnessCode(
+    params.harnessCode,
+    params.language,
+    entryFileName
+  );
 
   const filesToScan: LabFile[] = [
     { name: entryFileName, language: params.language, content: params.learnerCode },
-    { name: 'harness.txt', language: params.language, content: normalizedHarnessCode },
   ];
 
-  const securityViolation = scanFilesForSecurityViolations(
-    params.language,
-    filesToScan
-  );
+  const securityViolation =
+    scanFilesForSecurityViolations(params.language, filesToScan) ??
+    scanHarnessForSecurityViolations(params.language, normalizedHarnessCode);
   if (securityViolation) {
     return {
       id: `exec-prac-${Date.now()}`,
@@ -1202,6 +1264,7 @@ if (results.length === 0 || results.some((r) => !r.passed)) process.exitCode = 1
         '__harness__.ts',
       ];
     } else if (params.language === 'python') {
+      const entryModuleName = entryFileName.replace(/\.py$/i, '');
       const hasTopLevelPyAssert = hasTopLevelPythonAssertion(normalizedHarnessCode);
       const driverCode = `
 import json, sys, time, unittest
@@ -1216,11 +1279,12 @@ except Exception:
     pass
 
 import importlib, importlib.util
-_sf_sol = importlib.import_module("solution")
-for _sf_alias in ("student_code", "submission", "user_code", "learner_code", "main", "app", "answer", "exercise"):
+_sf_sol = importlib.import_module(${JSON.stringify(entryModuleName)})
+for _sf_alias in ("solution", "student_code", "submission", "user_code", "learner_code", "main", "app", "answer", "exercise"):
     if _sf_alias not in sys.modules and importlib.util.find_spec(_sf_alias) is None:
         sys.modules[_sf_alias] = _sf_sol
 
+globals().setdefault(${JSON.stringify(entryModuleName)}, _sf_sol)
 globals().setdefault("solution", _sf_sol)
 _sf_reserved = {
     "json", "sys", "time", "unittest", "importlib", "resource",

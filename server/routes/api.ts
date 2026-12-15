@@ -41,6 +41,7 @@ import type {
   TutoringSessionActionResponse,
   TutoringStage,
 } from '../../shared/types';
+import { sanitizeEntryFileName } from '../../shared/challengeUtils';
 import { toCodeExecutionResultFromLabResult } from '../../shared/executionContract';
 import { classifyScheduleStatus } from '../../src/utils/retention';
 import {
@@ -4847,17 +4848,218 @@ function buildPythonQuickRunHarness(
     name: string;
     input: string;
     expectedOutput?: string;
-  }>
+  }>,
+  entryFileName = 'solution.py'
 ): string {
+  const safeEntryFile =
+    sanitizeEntryFileName(entryFileName, 'python') ?? 'solution.py';
+  const entryModuleName = safeEntryFile.replace(/\.py$/i, '');
   const fixturesJsonLiteral = JSON.stringify(fixtures);
   return `import ast
 import asyncio
+import importlib
 import inspect
 import json
 import re
-import solution
+
+_sf_entry_mod = importlib.import_module(${JSON.stringify(entryModuleName)})
+solution = _sf_entry_mod
 
 _SF_FIXTURES = json.loads(${JSON.stringify(fixturesJsonLiteral)})
+_SF_ALLOWED_INSPECT_MODS = {"solution", "main", "app", "student_code", ${JSON.stringify(entryModuleName)}}
+_SF_SAFE_ATTR_DUNDERS = {"__name__", "__qualname__", "__class__"}
+_SF_SAFE_BUILTINS = {
+    "type": type,
+    "len": len,
+    "str": str,
+    "int": int,
+    "float": float,
+    "bool": bool,
+    "list": list,
+    "dict": dict,
+    "tuple": tuple,
+    "set": set,
+    "sorted": sorted,
+    "isinstance": isinstance,
+    "hasattr": hasattr,
+    "getattr": getattr,
+}
+
+def _sf_safe_getattr(obj, attr):
+    if isinstance(attr, str) and attr.startswith("_") and attr not in _SF_SAFE_ATTR_DUNDERS:
+        raise PermissionError(f"Blocked private attribute access: {attr}")
+    return getattr(obj, attr)
+
+def _sf_inspect_getattr(obj, attr, *default_arg):
+    if len(default_arg) > 1:
+        raise TypeError("getattr expected at most 3 arguments")
+    if isinstance(attr, str) and attr.startswith("_") and attr not in _SF_SAFE_ATTR_DUNDERS:
+        raise PermissionError(f"Blocked private attribute access: {attr}")
+    if len(default_arg) == 1:
+        return getattr(obj, attr, default_arg[0])
+    return getattr(obj, attr)
+
+def _sf_eval_safe_ast(node, env):
+    if isinstance(node, ast.Constant):
+        return node.value
+    if isinstance(node, ast.Name):
+        if node.id in env:
+            return env[node.id]
+        raise NameError(f"name '{node.id}' is not defined")
+    if isinstance(node, ast.Attribute):
+        target = _sf_eval_safe_ast(node.value, env)
+        return _sf_safe_getattr(target, node.attr)
+    if isinstance(node, ast.Subscript):
+        target = _sf_eval_safe_ast(node.value, env)
+        sl = _sf_eval_safe_ast(node.slice, env)
+        return target[sl]
+    if isinstance(node, ast.List):
+        return [_sf_eval_safe_ast(e, env) for e in node.elts]
+    if isinstance(node, ast.Tuple):
+        return tuple(_sf_eval_safe_ast(e, env) for e in node.elts)
+    if isinstance(node, ast.Set):
+        return {_sf_eval_safe_ast(e, env) for e in node.elts}
+    if isinstance(node, ast.Dict):
+        return {_sf_eval_safe_ast(k, env): _sf_eval_safe_ast(v, env) for k, v in zip(node.keys, node.values)}
+    if isinstance(node, ast.UnaryOp):
+        operand = _sf_eval_safe_ast(node.operand, env)
+        if isinstance(node.op, ast.UAdd):
+            return +operand
+        if isinstance(node.op, ast.USub):
+            return -operand
+        if isinstance(node.op, ast.Not):
+            return not operand
+    if isinstance(node, ast.BinOp):
+        left = _sf_eval_safe_ast(node.left, env)
+        right = _sf_eval_safe_ast(node.right, env)
+        if isinstance(node.op, ast.Add):
+            return left + right
+        if isinstance(node.op, ast.Sub):
+            return left - right
+        if isinstance(node.op, ast.Mult):
+            return left * right
+        if isinstance(node.op, ast.Div):
+            return left / right
+        if isinstance(node.op, ast.FloorDiv):
+            return left // right
+        if isinstance(node.op, ast.Mod):
+            return left % right
+    if isinstance(node, ast.Compare):
+        left = _sf_eval_safe_ast(node.left, env)
+        for op, comp in zip(node.ops, node.comparators):
+            right = _sf_eval_safe_ast(comp, env)
+            ok = (
+                (left == right) if isinstance(op, ast.Eq) else
+                (left != right) if isinstance(op, ast.NotEq) else
+                (left < right) if isinstance(op, ast.Lt) else
+                (left <= right) if isinstance(op, ast.LtE) else
+                (left > right) if isinstance(op, ast.Gt) else
+                (left >= right) if isinstance(op, ast.GtE) else
+                (left in right) if isinstance(op, ast.In) else
+                (left not in right) if isinstance(op, ast.NotIn) else
+                (left is right) if isinstance(op, ast.Is) else
+                (left is not right) if isinstance(op, ast.IsNot) else False
+            )
+            if not ok:
+                return False
+            left = right
+        return True
+    if isinstance(node, ast.BoolOp):
+        if isinstance(node.op, ast.And):
+            val = True
+            for v in node.values:
+                val = _sf_eval_safe_ast(v, env)
+                if not val:
+                    return val
+            return val
+        if isinstance(node.op, ast.Or):
+            val = False
+            for v in node.values:
+                val = _sf_eval_safe_ast(v, env)
+                if val:
+                    return val
+            return val
+    if isinstance(node, ast.IfExp):
+        cond = _sf_eval_safe_ast(node.test, env)
+        return _sf_eval_safe_ast(node.body if cond else node.orelse, env)
+    if isinstance(node, ast.Call):
+        fn = _sf_eval_safe_ast(node.func, env)
+        args = [_sf_eval_safe_ast(a, env) for a in node.args]
+        kwargs = {kw.arg: _sf_eval_safe_ast(kw.value, env) for kw in node.keywords if kw.arg is not None}
+        if fn is getattr:
+            return _sf_inspect_getattr(*args, **kwargs)
+        if not callable(fn):
+            raise TypeError(f"Object is not callable: {fn!r}")
+        out = fn(*args, **kwargs)
+        if inspect.isawaitable(out):
+            out = asyncio.run(out)
+        return out
+    raise ValueError(f"Unsupported expression in public fixture: {ast.dump(node)}")
+
+def _sf_run_python_inspection(expr, expected):
+    try:
+        tree = ast.parse(expr, mode="exec")
+    except SyntaxError as exc:
+        raise ValueError(f"Invalid public inspection fixture syntax: {exc}")
+    env = dict(_SF_SAFE_BUILTINS)
+    env[${JSON.stringify(entryModuleName)}] = _sf_entry_mod
+    env["solution"] = _sf_entry_mod
+    env["main"] = _sf_entry_mod
+    env["app"] = _sf_entry_mod
+    env["student_code"] = _sf_entry_mod
+    has_val = False
+    last_val = None
+    try:
+        for stmt in tree.body:
+            if isinstance(stmt, ast.Import):
+                for alias in stmt.names:
+                    if alias.name not in _SF_ALLOWED_INSPECT_MODS:
+                        raise PermissionError(f"Disallowed module in public fixture: {alias.name}")
+                    bind_name = alias.asname or alias.name
+                    env[bind_name] = _sf_entry_mod
+                continue
+            if isinstance(stmt, ast.ImportFrom):
+                if stmt.module not in _SF_ALLOWED_INSPECT_MODS:
+                    raise PermissionError(f"Disallowed module in public fixture: {stmt.module}")
+                for alias in stmt.names:
+                    bind_name = alias.asname or alias.name
+                    env[bind_name] = _sf_safe_getattr(_sf_entry_mod, alias.name)
+                continue
+            if isinstance(stmt, ast.Expr):
+                if (
+                    isinstance(stmt.value, ast.Call)
+                    and isinstance(stmt.value.func, ast.Name)
+                    and stmt.value.func.id == "print"
+                ):
+                    vals = [_sf_eval_safe_ast(a, env) for a in stmt.value.args]
+                    last_val = vals[0] if len(vals) == 1 else " ".join(str(v) for v in vals)
+                    has_val = True
+                else:
+                    last_val = _sf_eval_safe_ast(stmt.value, env)
+                    has_val = True
+                continue
+            raise ValueError("Unsupported statement in public inspection fixture")
+    except _SfCheckFailure:
+        raise
+    except Exception as exc:
+        raise _SfCheckFailure(
+            f"{type(exc).__name__}: {exc}",
+            input_val=expr,
+            expected=str(expected) if expected is not None else None,
+            actual=f"{type(exc).__name__}: {exc}",
+        )
+    if not has_val:
+        raise ValueError("No inspection expression evaluated in public fixture")
+    norm_out = _sf_normalize(last_val)
+    actual_str = _sf_format_actual(norm_out)
+    print(f"[CHECK] {expr} -> {actual_str}")
+    if expected is not None:
+        actual_str = _sf_assert_expected(norm_out, expected, expr)
+    return {
+        "input": expr,
+        **({"expected": str(expected)} if expected is not None else {}),
+        "actual": actual_str,
+    }
 
 def _sf_find_fastapi_app(mod):
     candidate = getattr(mod, "app", None)
@@ -5047,14 +5249,17 @@ def _sf_run_fixture(fx):
             "actual": actual_str,
         }
 
-    node = ast.parse(expr, mode="eval")
-    if not isinstance(node.body, ast.Call) or not isinstance(node.body.func, ast.Name):
-        raise ValueError(f"Unsupported public fixture expression: {expr}")
+    try:
+        node = ast.parse(expr, mode="eval")
+    except SyntaxError:
+        return _sf_run_python_inspection(expr, expected)
+    if not (isinstance(node.body, ast.Call) and isinstance(node.body.func, ast.Name)):
+        return _sf_run_python_inspection(expr, expected)
     fn_name = node.body.func.id
     fn = getattr(solution, fn_name, None)
     if fn is None or not callable(fn):
         raise _SfCheckFailure(
-            f"Function '{fn_name}' is not defined or not callable in solution.py.",
+            f"Function '{fn_name}' is not defined or not callable in ${safeEntryFile}.",
             input_val=expr,
             expected=str(expected) if expected is not None else None,
             actual="Undefined",
@@ -5102,7 +5307,7 @@ def _sf_smoke():
             pass
     else:
         exported = [name for name in dir(solution) if not name.startswith("_") and callable(getattr(solution, name, None))]
-        print("[Module] Loaded solution.py. Exported callables:", ", ".join(exported) if exported else "(none)")
+        print("[Module] Loaded ${safeEntryFile}. Exported callables:", ", ".join(exported) if exported else "(none)")
 
 if _SF_FIXTURES:
     TESTS = [(fx.get("name") or fx.get("input") or f"Check {i + 1}", (lambda f=fx: _sf_run_fixture(f))) for i, fx in enumerate(_SF_FIXTURES)]
@@ -5114,9 +5319,10 @@ else:
 apiRouter.post(
   '/labs/quick-run',
   asyncHandler(async (req, res) => {
-    const { language, code, executionId, fixtures } = (req.body ?? {}) as {
+    const { language, code, entryFileName, executionId, fixtures } = (req.body ?? {}) as {
       language?: LabLanguage;
       code?: string;
+      entryFileName?: string;
       executionId?: string;
       fixtures?: unknown;
     };
@@ -5142,19 +5348,28 @@ apiRouter.post(
         : `qrun-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
 
     const sanitizedFixtures = sanitizeQuickRunFixtures(fixtures);
+    const resolvedEntryFile =
+      sanitizeEntryFileName(entryFileName, language) ??
+      (language === 'python'
+        ? 'solution.py'
+        : language === 'typescript'
+          ? 'solution.ts'
+          : 'solution.js');
+    const entryBase = resolvedEntryFile.replace(/\.(?:py|js|ts)$/i, '');
 
     const smokeHarness =
       language === 'python'
-        ? buildPythonQuickRunHarness(sanitizedFixtures)
+        ? buildPythonQuickRunHarness(sanitizedFixtures, resolvedEntryFile)
         : language === 'typescript'
-          ? `import * as mod from './solution';\nconst tests = [{ name: 'module loads', fn: () => { if (!mod) throw new Error('Module failed to load'); } }];\n`
-          : `const mod = require('./solution.js');\nconst tests = [{ name: 'module loads', fn: () => { if (!mod) throw new Error('Module failed to load'); } }];\n`;
+          ? `import * as mod from './${entryBase}';\nconst tests = [{ name: 'module loads', fn: () => { if (!mod) throw new Error('Module failed to load'); } }];\n`
+          : `const mod = require('./${resolvedEntryFile}');\nconst tests = [{ name: 'module loads', fn: () => { if (!mod) throw new Error('Module failed to load'); } }];\n`;
 
     const result = await executePracticeCodeInSandbox({
       submissionId: reqExecId,
       language,
       learnerCode: code,
       harnessCode: smokeHarness,
+      entryFileName: resolvedEntryFile,
       timeoutMs: 4000,
     });
 

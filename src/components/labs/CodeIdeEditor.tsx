@@ -1843,6 +1843,14 @@ export const CodeIdeEditor: React.FC<CodeIdeEditorProps> = ({
 
                 {activeTestResults.length > 0 ? (
                   <div className="space-y-1.5">
+                    {usingSubmittedResults && terminalOutput?.status === 'executed_no_tests' && (
+                      <div
+                        data-testid="ide-stale-submitted-divider"
+                        className="px-2.5 py-1 rounded-md border border-slate-500/25 bg-slate-800/60 text-[11px] text-slate-300"
+                      >
+                        Last submitted grading results (for reference — click Submit to re-grade)
+                      </div>
+                    )}
                     {activeTestResults.map((tr) => (
                       <div
                         key={tr.id}

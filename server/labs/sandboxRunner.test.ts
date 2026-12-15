@@ -654,3 +654,58 @@ test('sandboxRunner safely rewrites allowlisted __import__("pkg") in harnesses w
   assert.equal(blockedLearner.status, 'security_blocked');
   assert.match(blockedLearner.blockedReason ?? '', /^\[solution\.py\]/);
 });
+
+test('sandboxRunner materializes explicit entryFileName (main.py), isolates runs, and blocks private harness/sys.modules tampering', async () => {
+  const { detectRuntimeCapabilities } = await import('./exercises');
+  const caps = detectRuntimeCapabilities();
+  if (!caps.python.supported) return;
+
+  // 1. Explicit entryFileName: main.py writes main.py and lets harness import main cleanly
+  const mainRun = await executePracticeCodeInSandbox({
+    submissionId: 'sub-py-entry-main',
+    language: 'python',
+    entryFileName: 'main.py',
+    learnerCode: 'TITLE = "Text-Image Generator"\n',
+    harnessCode: [
+      'import importlib',
+      'm = importlib.import_module("main")',
+      'assert m.TITLE == "Text-Image Generator"',
+    ].join('\n'),
+    allowDevSubprocessInTest: true,
+  });
+  assert.equal(mainRun.passed, true);
+  assert.equal(mainRun.totalTests, 1);
+
+  // 2. Subsequent legacy run using default solution.py has zero stale module contamination from main.py
+  const legacyRun = await executePracticeCodeInSandbox({
+    submissionId: 'sub-py-entry-solution',
+    language: 'python',
+    learnerCode: 'TITLE = "Legacy App"\n',
+    harnessCode: 'import solution\nassert solution.TITLE == "Legacy App"\n',
+    allowDevSubprocessInTest: true,
+  });
+  assert.equal(legacyRun.passed, true);
+
+  // 3. Untrusted learner code attempting to read __harness__ or tamper with sys.modules is strictly blocked
+  const harnessReadAttempt = await executePracticeCodeInSandbox({
+    submissionId: 'sub-py-tamper-harness',
+    language: 'python',
+    entryFileName: 'main.py',
+    learnerCode: 'data = open("__harness__.py").read()\n',
+    harnessCode: 'assert True\n',
+    allowDevSubprocessInTest: true,
+  });
+  assert.equal(harnessReadAttempt.status, 'security_blocked');
+  assert.match(harnessReadAttempt.blockedReason ?? '', /^\[main\.py\]/);
+
+  const sysModulesAttempt = await executePracticeCodeInSandbox({
+    submissionId: 'sub-py-tamper-sysmodules',
+    language: 'python',
+    entryFileName: 'main.py',
+    learnerCode: 'import sys\nsys.modules["x"] = None\n',
+    harnessCode: 'assert True\n',
+    allowDevSubprocessInTest: true,
+  });
+  assert.equal(sysModulesAttempt.status, 'security_blocked');
+  assert.match(sysModulesAttempt.blockedReason ?? '', /^\[main\.py\]/);
+});

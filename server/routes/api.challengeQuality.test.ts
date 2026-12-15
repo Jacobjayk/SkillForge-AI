@@ -5,10 +5,12 @@ import express from 'express';
 import type {
   Lesson,
   LearningPath,
+  PracticeExerciseFull,
   PracticeSessionActionResponse,
   PracticeSessionPublic,
   WorkspaceSnapshot,
 } from '../../shared/types';
+import { evaluatePracticeSubmission } from '../adaptive/practiceEvaluator';
 import { createApiRouter } from './api';
 import { createIsolatedTestDataDir } from './testDataDir';
 
@@ -1016,6 +1018,273 @@ test('POST /lessons/enrich with mode: "simplified" preserves original lesson con
     else process.env.SKILLFORGE_DATA_DIR = prevDataDir;
     cleanup();
   }
+});
+
+test('FastAPI Initialize instance challenge: Run evaluates main.py public checks cleanly and Submit grades authoritatively', async () => {
+  const { detectRuntimeCapabilities, resolvePythonInterpreter } = await import(
+    '../labs/exercises'
+  );
+  const { execFileSync } = await import('node:child_process');
+  const pythonCaps = detectRuntimeCapabilities().python;
+  let hasFastApi = false;
+  if (pythonCaps.supported) {
+    try {
+      const py = resolvePythonInterpreter();
+      if (py.ok) {
+        execFileSync(py.cmd, [...py.prefixArgs, '-c', 'import fastapi, httpx'], {
+          stdio: 'ignore',
+        });
+        hasFastApi = true;
+      }
+    } catch {
+      hasFastApi = false;
+    }
+  }
+
+  const validCode = [
+    'from fastapi import FastAPI',
+    '',
+    'app = FastAPI(',
+    '    title="Text-Image Generator"',
+    ')',
+  ].join('\n');
+
+  const fastApiExercise: PracticeExerciseFull = {
+    id: 'ex-fastapi-init-repro',
+    mode: 'application',
+    difficulty: 'Developing',
+    format: 'code_writing',
+    title: 'Initialize the Root FastAPI Application Object',
+    prompt: "Set up the root FastAPI application instance within a provided 'main.py' layout.",
+    instructions: [
+      'The import statement exactly matches: from fastapi import FastAPI',
+      "The variable name is globally assigned as 'app'",
+      'The FastAPI() constructor is called without any syntax errors',
+      "The app.title attribute returns the exact text: 'Text-Image Generator'",
+    ],
+    estimatedMinutes: 5,
+    targetCompetencyId: 'comp-fastapi-101',
+    targetCompetencyCode: 'FASTAPI-101',
+    targetCompetencyTitle: 'FastAPI Fundamentals',
+    selectionRationale: 'FastAPI regression check',
+    patternFingerprint: 'fastapi-init-repro',
+    codeLanguage: 'python',
+    entryFileName: 'main.py',
+    targetSignature: 'main.py exports variable: app (FastAPI)',
+    visibleChecks: [
+      {
+        id: 'ex-chk-1',
+        label: 'A script that inspects the title attribute of the app instance.',
+        input: 'import main; print(main.app.title)',
+        expectedOutput: 'Text-Image Generator',
+      },
+      {
+        id: 'ex-chk-2',
+        label: 'Checking that the instance is specifically of the FastAPI type.',
+        input: 'import main; print(type(main.app).__name__)',
+        expectedOutput: 'FastAPI',
+      },
+    ],
+    starterCode:
+      '# TODO: Import FastAPI from fastapi\n# TODO: Create an object assigned to app',
+    hints: [],
+    expectedAnswer: validCode,
+    referenceSolution: validCode,
+    sandboxTestCode: [
+      'import pytest',
+      'import main',
+      'from fastapi.testclient import TestClient',
+      'tests = [',
+      '    (lambda: getattr(main, "app", None) is None, "ensure the main module contains the variable \'app\'"),',
+      '    (lambda: not isinstance(main.app, __import__("fastapi").FastAPI), "ensure the \'app\' variable is of type FastAPI"),',
+      '    (lambda: main.app.title != "Text-Image Generator", f"ensure the title is set. Current value: \'{main.app.title}\'"),',
+      ']',
+      'def test_app_initialization():',
+      '    for check, desc in tests:',
+      '        assert not check(), desc',
+      '    with TestClient(main.app) as client:',
+      '        response = client.get("/")',
+      '        assert response.status_code == 404',
+    ].join('\n'),
+    rubricCriteria: [
+      { id: 'c1', description: 'Import FastAPI', weight: 25, requiredForFullCredit: true },
+      { id: 'c2', description: 'Assign app', weight: 25, requiredForFullCredit: true },
+      { id: 'c3', description: 'Valid constructor', weight: 25, requiredForFullCredit: true },
+      { id: 'c4', description: 'Set exact title', weight: 25, requiredForFullCredit: true },
+    ],
+    partialCreditGuidance: 'Partial credit when partially accurate.',
+    explanation: 'Evaluates FastAPI app setup.',
+    generatedByModel: 'test',
+    generatedAt: '2026-12-15T00:00:00Z',
+  };
+
+  // 1. Live Run & Submit checks when Python + FastAPI are installed
+  if (hasFastApi) {
+    await withTestServer(async (baseUrl) => {
+      const publicChecks = [
+        {
+          id: 'ex-chk-1',
+          name: 'Inspect app.title',
+          input: 'import main; print(main.app.title)',
+          expectedOutput: 'Text-Image Generator',
+        },
+        {
+          id: 'ex-chk-2',
+          name: 'Inspect FastAPI type name',
+          input: 'import main; print(type(main.app).__name__)',
+          expectedOutput: 'FastAPI',
+        },
+      ];
+
+      // Run with valid solution passes both public inspection checks
+      const runPass = await reqJson<{
+        status: string;
+        passed: boolean;
+        executed: boolean;
+        passedTests: number;
+        totalTests: number;
+        limitationNote?: string;
+        testResults: Array<{ passed: boolean; expected?: string; actual?: string }>;
+      }>(baseUrl, '/labs/quick-run', {
+        method: 'POST',
+        body: JSON.stringify({
+          language: 'python',
+          entryFileName: 'main.py',
+          code: validCode,
+          fixtures: publicChecks,
+        }),
+      });
+      assert.equal(runPass.status, 200);
+      assert.equal(runPass.body.status, 'passed');
+      assert.equal(runPass.body.passed, true);
+      assert.equal(runPass.body.executed, true);
+      assert.equal(runPass.body.passedTests, 2);
+      assert.equal(runPass.body.totalTests, 2);
+      assert.equal(runPass.body.limitationNote, undefined);
+      assert.equal(runPass.body.testResults[0]?.actual, 'Text-Image Generator');
+      assert.equal(runPass.body.testResults[1]?.actual, 'FastAPI');
+
+      // Run with wrong title fails check 1 while passing check 2
+      const runWrongTitle = await reqJson<{
+        status: string;
+        passed: boolean;
+        passedTests: number;
+        totalTests: number;
+        testResults: Array<{ passed: boolean; actual?: string }>;
+      }>(baseUrl, '/labs/quick-run', {
+        method: 'POST',
+        body: JSON.stringify({
+          language: 'python',
+          entryFileName: 'main.py',
+          code: 'from fastapi import FastAPI\napp = FastAPI(title="Other")\n',
+          fixtures: publicChecks,
+        }),
+      });
+      assert.equal(runWrongTitle.status, 200);
+      assert.equal(runWrongTitle.body.passed, false);
+      assert.equal(runWrongTitle.body.testResults[0]?.passed, false);
+      assert.equal(runWrongTitle.body.testResults[0]?.actual, 'Other');
+      assert.equal(runWrongTitle.body.testResults[1]?.passed, true);
+    });
+
+    // Submit authoritative grading: valid solution passes
+    const submitPass = await evaluatePracticeSubmission({
+      exercise: fastApiExercise,
+      submission: { codeResponse: validCode },
+      attemptId: 'att-fastapi-pass',
+      subject: 'FastAPI',
+    });
+    assert.equal(submitPass.passed, true);
+    assert.equal(submitPass.outcome, 'correct');
+    assert.equal(submitPass.scorePercent, 100);
+    assert.equal(submitPass.verificationMethod, 'sandbox_execution');
+    assert.equal(submitPass.sandboxSummary?.passedTests, 1);
+
+    // Submit missing app fails with clear assertion reason
+    const submitMissingApp = await evaluatePracticeSubmission({
+      exercise: fastApiExercise,
+      submission: { codeResponse: 'from fastapi import FastAPI\nother = FastAPI()\n' },
+      attemptId: 'att-fastapi-missing-app',
+      subject: 'FastAPI',
+    });
+    assert.equal(submitMissingApp.passed, false);
+    assert.equal(submitMissingApp.outcome, 'incorrect');
+    assert.match(
+      submitMissingApp.criterionResults[0]?.feedback ?? '',
+      /(?:contains the variable 'app'|has no attribute 'app')/i
+    );
+
+    // Submit wrong title fails with clear assertion reason
+    const submitWrongTitle = await evaluatePracticeSubmission({
+      exercise: fastApiExercise,
+      submission: {
+        codeResponse: 'from fastapi import FastAPI\napp = FastAPI(title="Wrong")\n',
+      },
+      attemptId: 'att-fastapi-wrong-title',
+      subject: 'FastAPI',
+    });
+    assert.equal(submitWrongTitle.passed, false);
+    assert.match(
+      submitWrongTitle.criterionResults[0]?.feedback ?? '',
+      /ensure the title is set/i
+    );
+
+    // Submit wrong import fails cleanly rather than passing
+    const submitWrongImport = await evaluatePracticeSubmission({
+      exercise: fastApiExercise,
+      submission: {
+        codeResponse: 'class FastAPI:\n    def __init__(self, title=""): self.title = title\napp = FastAPI(title="Text-Image Generator")\n',
+      },
+      attemptId: 'att-fastapi-wrong-type',
+      subject: 'FastAPI',
+    });
+    assert.equal(submitWrongImport.passed, false);
+    assert.match(
+      submitWrongImport.criterionResults[0]?.feedback ?? '',
+      /type FastAPI/i
+    );
+  }
+
+  // 2. Harness security defect is never misreported as learner security violation
+  const mockFallbackAi = {
+    models: {
+      generateContent: async () => ({
+        text: JSON.stringify({
+          outcome: 'correct',
+          scorePercent: 95,
+          feedbackSummary: 'Static review: code matches requirements.',
+          criterionResults: [
+            {
+              criterionId: 'c1',
+              description: 'Import FastAPI',
+              met: 'full',
+              scorePercent: 100,
+              feedback: 'Good.',
+            },
+          ],
+          reasoningGaps: [],
+          detectedMisconceptions: [],
+          suggestedNextSteps: [],
+        }),
+      }),
+    },
+  };
+  const harnessBlockedEval = await evaluatePracticeSubmission({
+    exercise: {
+      ...fastApiExercise,
+      sandboxTestCode: 'assert eval("1+1") == 2\n',
+    },
+    submission: { codeResponse: validCode },
+    attemptId: 'att-harness-infra-block',
+    subject: 'FastAPI',
+    client: mockFallbackAi,
+  });
+  assert.equal(harnessBlockedEval.verificationMethod, 'ai_advisory_unexecuted');
+  assert.equal(harnessBlockedEval.sandboxSummary?.status, 'security_blocked');
+  assert.doesNotMatch(
+    harnessBlockedEval.feedbackSummary,
+    /Sandbox blocked execution for security policy reasons/i
+  );
 });
 
 test('POST /lessons/enrich deduplicates concurrent in-flight standard requests for the same lesson', async () => {

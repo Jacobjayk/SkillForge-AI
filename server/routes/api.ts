@@ -6633,6 +6633,37 @@ apiRouter.post(
       attemptId,
     });
 
+    // Verify-resolve open misconceptions when the learner proves mastery via a clean passing attempt
+    if (
+      evaluation.passed &&
+      evaluation.outcome === 'correct' &&
+      evaluation.detectedMisconceptions.length === 0 &&
+      assistanceLevel !== 'worked_solution' &&
+      evidenceSpec.shouldRecord &&
+      evidenceSpec.passed
+    ) {
+      const openMisconceptions = await repo.listMisconceptions({
+        competencyId: exercise.targetCompetencyId,
+        includeResolved: false,
+      });
+      if (openMisconceptions.length > 0) {
+        const sessionMisconceptionIds = new Set(
+          session.attempts.flatMap((a) => a.misconceptionIdsRecorded)
+        );
+        for (const m of openMisconceptions) {
+          if (
+            m.id === exercise.targetMisconceptionId ||
+            sessionMisconceptionIds.has(m.id) ||
+            (assistanceLevel === 'independent' &&
+              (evidenceSpec.verificationType === 'sandbox_execution' ||
+                evidenceSpec.verificationType === 'ai_rubric'))
+          ) {
+            await repo.transitionMisconception(m.id, 'verify_resolved', nowIso);
+          }
+        }
+      }
+    }
+
     let evidenceRecorded: CompetencyEvidence | undefined;
     let updatedKnowledgeNode: PersistedKnowledgeNode | undefined;
 

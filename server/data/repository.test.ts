@@ -4,6 +4,8 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { FileLearningRepository } from './repository';
+import { evaluatePrerequisiteHealth } from '../adaptive/knowledgeModel';
+import { DEFAULT_SUBJECT_ADAPTERS } from '../adaptive/subjectAdapters';
 import { executeLabInSandbox } from '../labs/sandboxRunner';
 import * as pgSchema from '../../src/db/schema';
 
@@ -328,6 +330,22 @@ test('Phase 4.0 knowledge projection is authoritative for Competency.status acro
     assert.notEqual(withActiveMisc.proficiency, 'mastered');
     assert.notEqual(compWithMisc.status, 'mastered');
     assert.equal(compWithMisc.status, withActiveMisc.legacyStatusProjection);
+
+    // Active misconception with healthy proficiency/confidence produces accurate misconception reason (not "is below required")
+    const prereqReport = evaluatePrerequisiteHealth(
+      [{ competencyId: compId }],
+      new Map([[compId, withActiveMisc]]),
+      DEFAULT_SUBJECT_ADAPTERS[0].prerequisitePolicy
+    );
+    assert.equal(prereqReport.allHealthy, false);
+    assert.match(
+      prereqReport.unhealthyPrerequisites[0]?.reason ?? '',
+      /unresolved misconception\(s\)/i
+    );
+    assert.doesNotMatch(
+      prereqReport.unhealthyPrerequisites[0]?.reason ?? '',
+      /is below required/i
+    );
 
     // 6. Resolve active misconception on a clean spaced competency with established transfer -> legitimate mastery across BOTH KnowledgeNode and Competency.status
     const cleanComp = snap0.competencies[1] ?? targetComp;

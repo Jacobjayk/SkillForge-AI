@@ -10,6 +10,8 @@ import type {
   WorkspaceSnapshot,
 } from '../../shared/types';
 import type { PracticeGeminiClientLike } from '../ai/services/adaptivePracticeService';
+import { evaluatePrerequisiteHealth } from '../adaptive/knowledgeModel';
+import { DEFAULT_SUBJECT_ADAPTERS } from '../adaptive/subjectAdapters';
 import { createApiRouter } from './api';
 import { createIsolatedTestDataDir } from './testDataDir';
 
@@ -649,6 +651,135 @@ test('Adaptive Practice API: auth/tenant isolation, zero answer leakage, hints, 
       (await completeRes.json()) as PracticeSessionActionResponse;
     assert.equal(completeBody.session.status, 'completed');
     assert.ok(completeBody.session.completedAt);
+  } finally {
+    await srv.close();
+  }
+});
+
+test('POST /practice/sessions/:id/submit resolves open misconceptions on clean independent pass (never on worked_solution)', async () => {
+  const { client } = createStatefulMockPracticeAi();
+  const srv = await startPracticeTestServer(client);
+  const headers = { 'Content-Type': 'application/json', Authorization: 'Bearer token-alice' };
+  try {
+    const ws = (await (await fetch(`${srv.baseUrl}/workspace`, { headers })).json()) as WorkspaceSnapshot;
+    const lp = ws.learningPaths[0];
+    const mod = lp.milestones[0].modules[0];
+    const les = mod.lessons[0];
+    const compId = mod.competencyIds[0];
+
+    const startRes = await fetch(`${srv.baseUrl}/practice/sessions`, {
+      method: 'POST',
+      headers,
+      body: JSON.stringify({
+        learningPathId: lp.id,
+        moduleId: mod.id,
+        lessonId: les.id,
+        competencyId: compId,
+        preferredMode: 'retention',
+        clientRequestId: 'misc-start',
+      }),
+    });
+    assert.equal(startRes.status, 201);
+    const started = (await startRes.json()) as PracticeSessionActionResponse;
+    assert.ok(started.session.currentExercise);
+
+    // 1. Failing attempt creates open misconception and blocks prerequisite health with clear reason
+    const failRes = await fetch(`${srv.baseUrl}/practice/sessions/${started.session.id}/submit`, {
+      method: 'POST',
+      headers,
+      body: JSON.stringify({
+        submission: { textResponse: 'WRONG' },
+        expectedVersion: started.session.version,
+        clientRequestId: 'misc-fail-1',
+      }),
+    });
+    assert.equal(failRes.status, 200);
+    const failed = (await failRes.json()) as PracticeSessionActionResponse;
+    assert.equal(failed.updatedKnowledgeNode?.activeMisconceptionIds.length, 1);
+    const misGateReq = {
+      competencyId: compId,
+      minProficiency: failed.updatedKnowledgeNode!.proficiency,
+      minConfidence: 0,
+    };
+    const blockedHealth = evaluatePrerequisiteHealth(
+      [misGateReq],
+      new Map([[compId, failed.updatedKnowledgeNode!]]),
+      DEFAULT_SUBJECT_ADAPTERS[0].prerequisitePolicy
+    );
+    assert.equal(blockedHealth.allHealthy, false);
+    assert.match(blockedHealth.unhealthyPrerequisites[0]?.reason ?? '', /unresolved misconception/i);
+
+    // 2. Retry with worked_solution revealed -> pass does NOT resolve open misconception
+    const retryWorkedRes = await fetch(`${srv.baseUrl}/practice/sessions/${started.session.id}/next`, {
+      method: 'POST',
+      headers,
+      body: JSON.stringify({
+        retryCurrent: true,
+        expectedVersion: failed.session.version,
+        clientRequestId: 'misc-retry-worked',
+      }),
+    });
+    const retryWorked = (await retryWorkedRes.json()) as PracticeSessionActionResponse;
+    const revealRes = await fetch(`${srv.baseUrl}/practice/sessions/${started.session.id}/hint`, {
+      method: 'POST',
+      headers,
+      body: JSON.stringify({
+        requestWorkedSolution: true,
+        expectedVersion: retryWorked.session.version,
+        clientRequestId: 'misc-worked-sol',
+      }),
+    });
+    const revealed = (await revealRes.json()) as PracticeSessionActionResponse;
+    const validSub = buildValidSubmissionForExercise(revealed.session.currentExercise);
+    const submitWorkedRes = await fetch(`${srv.baseUrl}/practice/sessions/${started.session.id}/submit`, {
+      method: 'POST',
+      headers,
+      body: JSON.stringify({
+        submission: validSub,
+        expectedVersion: revealed.session.version,
+        clientRequestId: 'misc-submit-worked',
+      }),
+    });
+    const workedSubmit = (await submitWorkedRes.json()) as PracticeSessionActionResponse;
+    assert.equal(workedSubmit.latestAttempt?.assistanceLevel, 'worked_solution');
+    const wsStillBlocked = (await (await fetch(`${srv.baseUrl}/workspace`, { headers })).json()) as WorkspaceSnapshot;
+    assert.equal((wsStillBlocked.misconceptions ?? []).filter((m) => m.competencyId === compId && m.status !== 'resolved').length, 1);
+
+    // 3. Clean independent retry pass resolves the open misconception and makes prerequisite healthy
+    const retryCleanRes = await fetch(`${srv.baseUrl}/practice/sessions/${started.session.id}/next`, {
+      method: 'POST',
+      headers,
+      body: JSON.stringify({
+        retryCurrent: true,
+        expectedVersion: workedSubmit.session.version,
+        clientRequestId: 'misc-retry-clean',
+      }),
+    });
+    const retryClean = (await retryCleanRes.json()) as PracticeSessionActionResponse;
+    const passRes = await fetch(`${srv.baseUrl}/practice/sessions/${started.session.id}/submit`, {
+      method: 'POST',
+      headers,
+      body: JSON.stringify({
+        submission: buildValidSubmissionForExercise(retryClean.session.currentExercise),
+        expectedVersion: retryClean.session.version,
+        clientRequestId: 'misc-pass-clean',
+      }),
+    });
+    assert.equal(passRes.status, 200);
+    const passed = (await passRes.json()) as PracticeSessionActionResponse;
+    assert.equal(passed.latestAttempt?.assistanceLevel, 'independent');
+    assert.deepEqual(passed.updatedKnowledgeNode?.activeMisconceptionIds, []);
+
+    const wsAfterResolve = (await (await fetch(`${srv.baseUrl}/workspace`, { headers })).json()) as WorkspaceSnapshot;
+    const resolvedMisc = (wsAfterResolve.misconceptions ?? []).find((m) => m.competencyId === compId);
+    assert.equal(resolvedMisc?.status, 'resolved');
+
+    const healthyAfter = evaluatePrerequisiteHealth(
+      [misGateReq],
+      new Map([[compId, passed.updatedKnowledgeNode!]]),
+      DEFAULT_SUBJECT_ADAPTERS[0].prerequisitePolicy
+    );
+    assert.equal(healthyAfter.allHealthy, true);
   } finally {
     await srv.close();
   }

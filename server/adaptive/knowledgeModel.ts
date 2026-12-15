@@ -356,14 +356,30 @@ export function evaluatePrerequisiteHealth(
 
     if (
       !meetsProficiencyThreshold(node.proficiency, minProf) ||
-      node.confidenceScore < minConf ||
-      node.retentionFailureStreak >= 2 ||
-      node.activeMisconceptionIds.length > 0
+      node.confidenceScore < minConf
     ) {
       unhealthyPrerequisites.push({
         competencyId: req.competencyId,
         status: 'unmet',
         reason: `Prerequisite ${node.code} at ${node.proficiency} (rank ${getProficiencyRank(node.proficiency)}, confidence ${node.confidenceScore}%) is below required ${minProf} (>= ${minConf}%).`,
+      });
+      continue;
+    }
+
+    if (node.retentionFailureStreak >= 2) {
+      unhealthyPrerequisites.push({
+        competencyId: req.competencyId,
+        status: 'unmet',
+        reason: `Prerequisite ${node.code} has ${node.retentionFailureStreak} consecutive retention check failures — complete a review check to re-verify.`,
+      });
+      continue;
+    }
+
+    if (node.activeMisconceptionIds.length > 0) {
+      unhealthyPrerequisites.push({
+        competencyId: req.competencyId,
+        status: 'unmet',
+        reason: `Prerequisite ${node.code} has ${node.activeMisconceptionIds.length} unresolved misconception(s) — pass an independent practice check on ${node.code} to resolve.`,
       });
       continue;
     }

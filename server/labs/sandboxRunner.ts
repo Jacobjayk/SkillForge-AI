@@ -999,26 +999,84 @@ const BLOCKED_HARNESS_IMPORTS = new Set([
 
 function hasTopLevelPythonAssertion(code: string): boolean {
   const lines = code.split(/\r?\n/);
-  let inMainBlock = false;
+  let blockType: 'none' | 'def' | 'class' | 'main' | 'compound' = 'none';
+  let currentDefName: string | null = null;
+  let hasDirectTopAssert = false;
+  const defsWithAssert = new Set<string>();
+  const mainCalledNames = new Set<string>();
+
   for (const rawLine of lines) {
     const trimmed = rawLine.trim();
     if (!trimmed || trimmed.startsWith('#')) continue;
     const indent = rawLine.length - rawLine.trimStart().length;
+
     if (indent === 0) {
-      inMainBlock = /^if\s+__name__\s*==\s*['"]__main__['"]\s*:/.test(trimmed);
-      if (
-        /^assert\b/.test(trimmed) ||
-        /^if\s+__name__\s*==\s*['"]__main__['"]\s*:\s*assert\b/.test(trimmed)
-      ) {
-        return true;
+      currentDefName = null;
+      const defMatch = trimmed.match(/^def\s+([A-Za-z_][A-Za-z0-9_]*)\s*\(/);
+      if (defMatch) {
+        blockType = 'def';
+        currentDefName = defMatch[1];
+        const colonIdx = trimmed.indexOf(':');
+        const inlineBody = colonIdx >= 0 ? trimmed.slice(colonIdx + 1).trim() : '';
+        if (/^assert\b/.test(inlineBody)) {
+          defsWithAssert.add(currentDefName);
+        }
+        continue;
+      }
+      if (/^class\s+/.test(trimmed)) {
+        blockType = 'class';
+        continue;
+      }
+      if (/^if\s+__name__\s*==\s*['"]__main__['"]\s*:/.test(trimmed)) {
+        blockType = 'main';
+        const colonIdx = trimmed.indexOf(':');
+        const inlineBody = colonIdx >= 0 ? trimmed.slice(colonIdx + 1).trim() : '';
+        if (/^assert\b/.test(inlineBody)) {
+          hasDirectTopAssert = true;
+        }
+        for (const m of inlineBody.matchAll(/\b([A-Za-z_][A-Za-z0-9_]*)\s*\(/g)) {
+          mainCalledNames.add(m[1]);
+        }
+        continue;
+      }
+      if (/^(?:for|while|with|if|try|elif|else|except|finally)\b/.test(trimmed)) {
+        blockType = 'compound';
+        const colonIdx = trimmed.indexOf(':');
+        const inlineBody = colonIdx >= 0 ? trimmed.slice(colonIdx + 1).trim() : '';
+        if (/^assert\b/.test(inlineBody)) {
+          hasDirectTopAssert = true;
+        }
+        continue;
+      }
+      blockType = 'none';
+      if (/^assert\b/.test(trimmed)) {
+        hasDirectTopAssert = true;
       }
       continue;
     }
-    if (inMainBlock && /^assert\b/.test(trimmed)) {
-      return true;
+
+    if (blockType === 'def' && currentDefName) {
+      if (/^assert\b/.test(trimmed)) {
+        defsWithAssert.add(currentDefName);
+      }
+    } else if (blockType === 'main') {
+      if (/^assert\b/.test(trimmed)) {
+        hasDirectTopAssert = true;
+      }
+      for (const m of trimmed.matchAll(/\b([A-Za-z_][A-Za-z0-9_]*)\s*\(/g)) {
+        mainCalledNames.add(m[1]);
+      }
+    } else if (blockType === 'compound') {
+      if (/^assert\b/.test(trimmed)) {
+        hasDirectTopAssert = true;
+      }
     }
   }
-  return false;
+
+  return (
+    hasDirectTopAssert ||
+    Array.from(mainCalledNames).some((fn) => defsWithAssert.has(fn))
+  );
 }
 
 function hasTopLevelJsAssertion(code: string): boolean {
@@ -1290,6 +1348,8 @@ _sf_reserved = {
     "json", "sys", "time", "unittest", "importlib", "resource",
     "TESTS", "results", "_sf_sol", "_sf_alias", "_sf_reserved", "_sf_sym", "_sf_val",
     "_sf_import", "_sf_blocked_imports", "_sf_pytest_shim",
+    "_sf_start_t0", "_sf_results_emitted", "_sf_prev_excepthook", "_sf_harness_excepthook",
+    "_sf_is_callable_test_list", "_sf_raw_tests", "_sf_runnable_tests",
 }
 for _sf_sym, _sf_val in vars(_sf_sol).items():
     if not _sf_sym.startswith("_") and _sf_sym not in _sf_reserved:
@@ -1326,9 +1386,43 @@ if "pytest" not in sys.modules and importlib.util.find_spec("pytest") is None:
 # Prevent unittest.main() inside generated harnesses from exiting before structured results print
 unittest.main = lambda *a, **kw: None
 
+_sf_start_t0 = time.monotonic()
+_sf_results_emitted = False
+_sf_prev_excepthook = sys.excepthook
+
+def _sf_harness_excepthook(exc_type, exc_value, exc_tb):
+    if not _sf_results_emitted and isinstance(exc_value, AssertionError):
+        _sf_fail_msg = str(exc_value).strip() or "Assertion failed"
+        print("${RESULT_MARKER}" + json.dumps([{
+            "name": "Verification assertions",
+            "passed": False,
+            "message": f"AssertionError: {_sf_fail_msg}",
+            "durationMs": int((time.monotonic() - _sf_start_t0) * 1000),
+        }]))
+    _sf_prev_excepthook(exc_type, exc_value, exc_tb)
+
+sys.excepthook = _sf_harness_excepthook
+
 ${normalizedHarnessCode}
 
-if "TESTS" not in globals() or not TESTS:
+def _sf_is_callable_test_list(val):
+    return (
+        isinstance(val, (list, tuple))
+        and len(val) > 0
+        and all(
+            isinstance(item, (list, tuple))
+            and len(item) == 2
+            and isinstance(item[0], str)
+            and callable(item[1])
+            for item in val
+        )
+    )
+
+_sf_raw_tests = globals().get("TESTS")
+_sf_runnable_tests = []
+if _sf_is_callable_test_list(_sf_raw_tests):
+    _sf_runnable_tests = list(_sf_raw_tests)
+else:
     _sf_collected = [
         (name.replace("_", " ").strip(), obj)
         for name, obj in list(globals().items())
@@ -1349,11 +1443,24 @@ if "TESTS" not in globals() or not TESTS:
                         return _run_tc
                     _sf_collected.append((f"{_sf_cls_name}.{_sf_m_name}", _make_tc_runner()))
     if not _sf_collected and ${hasTopLevelPyAssert ? 'True' : 'False'}:
-        _sf_collected = [("Verification assertions", lambda: None)]
-    TESTS = _sf_collected
+        if isinstance(_sf_raw_tests, (list, tuple)) and len(_sf_raw_tests) > 0 and all(isinstance(item, dict) for item in _sf_raw_tests):
+            _sf_collected = [
+                (
+                    str(item.get("name") or item.get("path") or item.get("url") or f"Test case {idx + 1}"),
+                    lambda: None,
+                )
+                for idx, item in enumerate(_sf_raw_tests)
+            ]
+        else:
+            _sf_collected = [("Verification assertions", lambda: None)]
+    elif not _sf_collected:
+        _sf_run_tests_fn = globals().get("run_tests")
+        if callable(_sf_run_tests_fn) and getattr(_sf_run_tests_fn, "__module__", None) == "__main__":
+            _sf_collected = [("run tests", _sf_run_tests_fn)]
+    _sf_runnable_tests = _sf_collected
 
 results = []
-for name, fn in TESTS:
+for name, fn in _sf_runnable_tests:
     t0 = time.monotonic()
     try:
         meta = fn()
@@ -1380,6 +1487,7 @@ for name, fn in TESTS:
                 entry[k] = str(val)
         results.append(entry)
 
+_sf_results_emitted = True
 print("${RESULT_MARKER}" + json.dumps(results))
 if len(results) == 0 or any(not r["passed"] for r in results):
     sys.exit(1)

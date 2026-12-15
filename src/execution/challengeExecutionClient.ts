@@ -89,9 +89,34 @@ export function normalizeHttpFixtureInput(candidate?: string): string | null {
   return `${method} ${path}`;
 }
 
+const NON_RUNNABLE_TEST_ROOTS = new Set([
+  'client',
+  'test_client',
+  'testclient',
+  'response',
+  'resp',
+  'res',
+  'req',
+  'request',
+  'curl',
+  'http',
+  'httpx',
+  'requests',
+  'uvicorn',
+  'pytest',
+  'session',
+  'browser',
+  'page',
+]);
+
 export function isRunnableExpressionFixture(candidate?: string): boolean {
   const trimmed = candidate?.trim() ?? '';
-  return Boolean(trimmed && CALLABLE_EXPRESSION_RE.test(trimmed));
+  if (!trimmed || !CALLABLE_EXPRESSION_RE.test(trimmed)) return false;
+  const dotMatch = trimmed.match(/^([A-Za-z_$][\w$]*)\s*\./);
+  if (dotMatch && NON_RUNNABLE_TEST_ROOTS.has(dotMatch[1].toLowerCase())) {
+    return false;
+  }
+  return true;
 }
 
 export function isRunnableHttpFixture(candidate?: string): boolean {
@@ -451,6 +476,7 @@ export async function executeChallengeInBestRuntime(params: {
   language: LabLanguage;
   scopeKey: string;
   executionId: string;
+  practiceSessionId?: string;
   serverRuntimes?: Partial<Record<LabLanguage, boolean>>;
   onProgress?: (event: ExecutionProgressEvent) => void;
 }): Promise<BrowserManagedExecutionResult> {
@@ -535,7 +561,31 @@ export async function executeChallengeInBestRuntime(params: {
       code: params.sourceCode,
       entryFileName,
       executionId: params.executionId,
+      ...(params.practiceSessionId ? { practiceSessionId: params.practiceSessionId } : {}),
       ...(combinedFixtures.length > 0 ? { fixtures: combinedFixtures } : {}),
+    });
+    return {
+      ...srvRes,
+      executionId: params.executionId,
+    };
+  }
+
+  if (
+    (request.fixtures?.length ?? 0) === 0 &&
+    params.practiceSessionId &&
+    params.serverRuntimes?.[params.language]
+  ) {
+    params.onProgress?.({
+      executionId: params.executionId,
+      phase: 'running',
+      detail: 'Executing against server test harness...',
+    });
+    const srvRes: CodeExecutionResult = await apiClient.quickRunCode({
+      language: params.language,
+      code: params.sourceCode,
+      entryFileName: request.entryPoint,
+      executionId: params.executionId,
+      practiceSessionId: params.practiceSessionId,
     });
     return {
       ...srvRes,

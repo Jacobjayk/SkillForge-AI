@@ -709,3 +709,93 @@ test('sandboxRunner materializes explicit entryFileName (main.py), isolates runs
   assert.equal(sysModulesAttempt.status, 'security_blocked');
   assert.match(sysModulesAttempt.blockedReason ?? '', /^\[main\.py\]/);
 });
+
+test('sandboxRunner handles dict-list TESTS harnesses, run_tests() entrypoints, and top-level AssertionError failures cleanly', async () => {
+  const { detectRuntimeCapabilities } = await import('./exercises');
+  if (!detectRuntimeCapabilities().python.supported) return;
+
+  // 1. Dict-list TESTS with for-loop assertions (pass & fail)
+  const dictLoopHarness = [
+    'from solution import greet',
+    'TESTS = [',
+    '    {"name": "default greeting", "arg": "World", "expected": "Hello, World!"},',
+    '    {"name": "custom greeting", "arg": "Alice", "expected": "Hello, Alice!"},',
+    ']',
+    'for t in TESTS:',
+    '    assert greet(t["arg"]) == t["expected"], f"Mismatch for {t[\'name\']}"',
+  ].join('\n');
+
+  const dictLoopPass = await executePracticeCodeInSandbox({
+    submissionId: 'sub-py-dict-loop-pass',
+    language: 'python',
+    learnerCode: 'def greet(name):\n    return f"Hello, {name}!"\n',
+    harnessCode: dictLoopHarness,
+    allowDevSubprocessInTest: true,
+  });
+  assert.equal(dictLoopPass.passed, true);
+  assert.equal(dictLoopPass.status, 'passed');
+  assert.equal(dictLoopPass.passedTests, 2);
+  assert.equal(dictLoopPass.totalTests, 2);
+
+  const dictLoopFail = await executePracticeCodeInSandbox({
+    submissionId: 'sub-py-dict-loop-fail',
+    language: 'python',
+    learnerCode: 'def greet(name):\n    return "Wrong"\n',
+    harnessCode: dictLoopHarness,
+    allowDevSubprocessInTest: true,
+  });
+  assert.equal(dictLoopFail.passed, false);
+  assert.equal(dictLoopFail.status, 'failed');
+  assert.equal(dictLoopFail.passedTests, 0);
+  assert.equal(dictLoopFail.totalTests, 1);
+  assert.match(dictLoopFail.testResults[0]?.message ?? '', /Mismatch for default greeting/);
+
+  // 2. Dict-list TESTS + def run_tests() + if __name__ == "__main__": run_tests()
+  const runTestsHarness = [
+    'from solution import status',
+    'TESTS = [{"name": "status ok", "expected": {"status": "ok"}}]',
+    'def run_tests():',
+    '    for t in TESTS:',
+    '        assert status() == t["expected"], "status payload mismatch"',
+    'if __name__ == "__main__":',
+    '    run_tests()',
+  ].join('\n');
+
+  const runTestsPass = await executePracticeCodeInSandbox({
+    submissionId: 'sub-py-run-tests-pass',
+    language: 'python',
+    learnerCode: 'def status():\n    return {"status": "ok"}\n',
+    harnessCode: runTestsHarness,
+    allowDevSubprocessInTest: true,
+  });
+  assert.equal(runTestsPass.passed, true);
+  assert.equal(runTestsPass.passedTests, 1);
+  assert.equal(runTestsPass.totalTests, 1);
+
+  const runTestsFail = await executePracticeCodeInSandbox({
+    submissionId: 'sub-py-run-tests-fail',
+    language: 'python',
+    learnerCode: 'def status():\n    return {"status": "down"}\n',
+    harnessCode: runTestsHarness,
+    allowDevSubprocessInTest: true,
+  });
+  assert.equal(runTestsFail.passed, false);
+  assert.equal(runTestsFail.status, 'failed');
+  assert.equal(runTestsFail.totalTests, 1);
+  assert.match(runTestsFail.testResults[0]?.message ?? '', /status payload mismatch/);
+
+  // 3. Top-level AssertionError produces structured failed test result instead of 0/0 runtime_error
+  const topAssertFail = await executePracticeCodeInSandbox({
+    submissionId: 'sub-py-top-assert-fail',
+    language: 'python',
+    learnerCode: 'def hello():\n    return {"message": "Wrong"}\n',
+    harnessCode:
+      'from solution import hello\nassert hello() == {"message": "Hello, World!"}, "greeting mismatch"\n',
+    allowDevSubprocessInTest: true,
+  });
+  assert.equal(topAssertFail.passed, false);
+  assert.equal(topAssertFail.status, 'failed');
+  assert.equal(topAssertFail.passedTests, 0);
+  assert.equal(topAssertFail.totalTests, 1);
+  assert.match(topAssertFail.testResults[0]?.message ?? '', /greeting mismatch/);
+});

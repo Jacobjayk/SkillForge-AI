@@ -1845,7 +1845,7 @@ Strict Expansion Requirements:
          * Every TODO inside exerciseStarterCode MUST be a single-line comment ("# TODO: ..." or "// TODO: ...") naming concrete inputs, constraints, and return format directly where the learner writes code (DomeTrain style, without verbose multi-line docstrings). NEVER place raw multiline prose or "- " bullets outside comments!
          * Emit atomic single-line exerciseAcceptanceCriteria items (one check per array element, never inline "- " bullet chains).
          * Use modern datetime.now(timezone.utc) in Python (never datetime.utcnow()).
-         * Include exerciseTargetSignature, 2 concrete exerciseExpectedExamples ({input, output}), and a private exerciseReferenceSolution when writing coding tasks.
+         * Include exerciseTargetSignature, 2 concrete exerciseExpectedExamples ({input, output} such as "GET /hello" -> '{"message": "Hello, World!"}' or "fn(args)" -> "result", NEVER undeclared test variables like "client.get(...)" or "response.status_code"), and a private exerciseReferenceSolution when writing coding tasks.
        - DOMETRAIN-STYLE GUIDED STARTER CODE (REQUIRED whenever exerciseResponseFormat is "code_writing" or "debugging"):
          * Provide clean pre-written boilerplate in exerciseStarterCode: required imports, class/function/model signatures, type hints, and a runnable self-check block at the bottom (e.g., \`if __name__ == "__main__":\` in Python or sample calls/assertions in JS/TS) so the learner can click Run immediately.
          * Leave the core implementation incomplete with concrete TODO comments (e.g. \`# TODO: Extract name and return f"Hello, {name}"\`) explaining WHAT to implement and exact return format without giving away the answer.

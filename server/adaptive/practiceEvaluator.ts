@@ -315,7 +315,7 @@ export function evaluateNumericalSubmission(params: {
   };
 }
 
-function sanitizeSandboxTextForLearner(
+export function sanitizeSandboxTextForLearner(
   rawText: string,
   harnessCode?: string,
   learnerCode?: string

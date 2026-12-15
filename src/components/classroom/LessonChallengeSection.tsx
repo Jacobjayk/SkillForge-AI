@@ -568,6 +568,7 @@ export function LessonChallengeSection({
         language: lang,
         scopeKey,
         executionId,
+        practiceSessionId: session?.id,
         serverRuntimes,
         onProgress: (evt) => {
           if (activeExecutionIdRef.current !== evt.executionId) return;

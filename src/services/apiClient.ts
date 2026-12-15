@@ -1013,6 +1013,7 @@ export const apiClient = {
     code: string;
     entryFileName?: string;
     executionId?: string;
+    practiceSessionId?: string;
     fixtures?: ExecutionTestFixture[];
   }): Promise<CodeExecutionResult & { unavailableReason?: string }> {
     return request('/api/labs/quick-run', {

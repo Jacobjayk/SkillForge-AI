@@ -41,7 +41,10 @@ import type {
   TutoringSessionActionResponse,
   TutoringStage,
 } from '../../shared/types';
-import { sanitizeEntryFileName } from '../../shared/challengeUtils';
+import {
+  resolveChallengeEntryFileName,
+  sanitizeEntryFileName,
+} from '../../shared/challengeUtils';
 import { toCodeExecutionResultFromLabResult } from '../../shared/executionContract';
 import { classifyScheduleStatus } from '../../src/utils/retention';
 import {
@@ -75,6 +78,7 @@ import { buildAdaptiveLearningOrchestrationPlan } from '../adaptive/learningOrch
 import { buildAdaptivePracticeContext } from '../adaptive/practiceContextBuilder';
 import {
   evaluatePracticeSubmission,
+  sanitizeSandboxTextForLearner,
   type PracticeSandboxRunnerFn,
 } from '../adaptive/practiceEvaluator';
 import {
@@ -5319,12 +5323,20 @@ else:
 apiRouter.post(
   '/labs/quick-run',
   asyncHandler(async (req, res) => {
-    const { language, code, entryFileName, executionId, fixtures } = (req.body ?? {}) as {
+    const {
+      language,
+      code,
+      entryFileName,
+      executionId,
+      fixtures,
+      practiceSessionId,
+    } = (req.body ?? {}) as {
       language?: LabLanguage;
       code?: string;
       entryFileName?: string;
       executionId?: string;
       fixtures?: unknown;
+      practiceSessionId?: string;
     };
     const allowed: LabLanguage[] = ['python', 'javascript', 'typescript'];
     if (!language || !allowed.includes(language)) {
@@ -5346,6 +5358,114 @@ apiRouter.post(
       typeof executionId === 'string' && executionId.trim()
         ? executionId.trim()
         : `qrun-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
+
+    const trimmedSessionId =
+      typeof practiceSessionId === 'string' ? practiceSessionId.trim() : '';
+    const sessionExercise = trimmedSessionId
+      ? (await getRepositoryForRequest(req).getPracticeSession(trimmedSessionId))
+          ?.currentExercise
+      : undefined;
+    const sessionHarnessCode =
+      sessionExercise &&
+      (!sessionExercise.codeLanguage || sessionExercise.codeLanguage === language)
+        ? sessionExercise.sandboxTestCode?.trim()
+        : undefined;
+
+    if (sessionExercise && sessionHarnessCode) {
+      const resolvedEntryFile = resolveChallengeEntryFileName({
+        language,
+        entryFileName: sessionExercise.entryFileName ?? entryFileName,
+        targetSignature: sessionExercise.targetSignature,
+        prompt: sessionExercise.prompt,
+        visibleChecks: sessionExercise.visibleChecks,
+        publicExamples:
+          sessionExercise.publicExamples ?? sessionExercise.expectedExamples,
+      });
+
+      const result = await executePracticeCodeInSandbox({
+        submissionId: reqExecId,
+        language,
+        learnerCode: code,
+        harnessCode: sessionHarnessCode,
+        entryFileName: resolvedEntryFile,
+        timeoutMs: 4000,
+        allowDevSubprocessInTest: process.env.NODE_ENV === 'test',
+      });
+
+      const sanitizeField = (val?: string): string | undefined => {
+        const trimmed = val?.trim();
+        if (!trimmed) return undefined;
+        const sanitized = sanitizeSandboxTextForLearner(
+          trimmed,
+          sessionHarnessCode,
+          code
+        ).trim();
+        if (!sanitized || sanitized.includes('[private test harness redacted]')) {
+          return undefined;
+        }
+        return sanitized;
+      };
+
+      const sanitizedLabResult: typeof result = {
+        ...result,
+        stderr: sanitizeSandboxTextForLearner(
+          result.stderr,
+          sessionHarnessCode,
+          code
+        ),
+        ...(result.blockedReason
+          ? {
+              blockedReason: sanitizeSandboxTextForLearner(
+                result.blockedReason,
+                sessionHarnessCode,
+                code
+              ),
+            }
+          : {}),
+        testResults: result.testResults.map((t) => {
+          const safeInput = sanitizeField(t.input);
+          const safeExpected = sanitizeField(t.expected);
+          const safeActual = sanitizeField(t.actual);
+          const safeMessage = t.message
+            ? sanitizeSandboxTextForLearner(t.message, sessionHarnessCode, code)
+            : undefined;
+          return {
+            name: t.name,
+            passed: t.passed,
+            durationMs: t.durationMs,
+            ...(safeMessage ? { message: safeMessage } : {}),
+            ...(safeInput ? { input: safeInput } : {}),
+            ...(safeExpected ? { expected: safeExpected } : {}),
+            ...(safeActual ? { actual: safeActual } : {}),
+          };
+        }),
+      };
+
+      const cap = detectRuntimeCapabilities()[language];
+      const unified = toCodeExecutionResultFromLabResult({
+        executionId: reqExecId,
+        mode: 'server_authoritative',
+        result: sanitizedLabResult,
+        runtimeName:
+          language === 'python'
+            ? 'Server Python Sandbox'
+            : language === 'typescript'
+              ? 'Server TypeScript Sandbox'
+              : 'Server Node.js Sandbox',
+        ...(cap?.version ? { runtimeVersion: cap.version } : {}),
+      });
+
+      const runtimeUnavailableReason =
+        !unified.executed || unified.status === 'unavailable_runtime'
+          ? result.sandboxIsolation?.containerUnavailableReason
+          : undefined;
+
+      res.json({
+        ...unified,
+        ...(runtimeUnavailableReason ? { unavailableReason: runtimeUnavailableReason } : {}),
+      });
+      return;
+    }
 
     const sanitizedFixtures = sanitizeQuickRunFixtures(fixtures);
     const resolvedEntryFile =

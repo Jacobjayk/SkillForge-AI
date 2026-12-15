@@ -17,6 +17,7 @@ import {
 } from '../runtimeRouting';
 import {
   collectServerPythonInspectionFixtures,
+  isRunnableExpressionFixture,
   isRunnablePythonInspectionFixture,
 } from '../../src/execution/challengeExecutionClient';
 
@@ -417,4 +418,13 @@ test('collectServerPythonInspectionFixtures extracts safe Python module inspecti
   assert.equal(extracted[0].expectedOutput, 'Text-Image Generator');
   assert.equal(extracted[1].input, 'import main; print(type(main.app).__name__)');
   assert.equal(extracted[1].expectedOutput, 'FastAPI');
+});
+
+test('isRunnableExpressionFixture rejects client/response prose examples while keeping direct calls', () => {
+  assert.equal(isRunnableExpressionFixture('client.get("/hello")'), false);
+  assert.equal(isRunnableExpressionFixture('response.json()'), false);
+  assert.equal(isRunnableExpressionFixture('response.status_code'), false);
+  assert.equal(isRunnableExpressionFixture('httpx.get("http://localhost:8000")'), false);
+  assert.equal(isRunnableExpressionFixture('hello()'), true);
+  assert.equal(isRunnableExpressionFixture('add(2, 3)'), true);
 });

@@ -6,6 +6,7 @@ import type {
   Lesson,
   LearningPath,
   PracticeExerciseFull,
+  PracticeSession,
   PracticeSessionActionResponse,
   PracticeSessionPublic,
   WorkspaceSnapshot,
@@ -1285,6 +1286,188 @@ test('FastAPI Initialize instance challenge: Run evaluates main.py public checks
     harnessBlockedEval.feedbackSummary,
     /Sandbox blocked execution for security policy reasons/i
   );
+});
+
+test('POST /labs/quick-run with practiceSessionId executes private session harness cleanly without leaking secrets or mutating attempts', async () => {
+  const { detectRuntimeCapabilities, resolvePythonInterpreter } = await import(
+    '../labs/exercises'
+  );
+  const { execFileSync } = await import('node:child_process');
+  if (!detectRuntimeCapabilities().python.supported) return;
+  let hasFastApi = false;
+  try {
+    const py = resolvePythonInterpreter();
+    if (py.ok) {
+      execFileSync(py.cmd, [...py.prefixArgs, '-c', 'import fastapi, httpx'], {
+        stdio: 'ignore',
+      });
+      hasFastApi = true;
+    }
+  } catch {
+    hasFastApi = false;
+  }
+  if (!hasFastApi) return;
+
+  const { resolveRepositoryForLearner } = await import('../data/repositoryFactory');
+  const { dataDir, cleanup } = createIsolatedTestDataDir('skillforge-quickrun-session-');
+  const prevDataDir = process.env.SKILLFORGE_DATA_DIR;
+  process.env.SKILLFORGE_DATA_DIR = dataDir;
+
+  const app = express();
+  app.use(express.json());
+  app.use('/api', createApiRouter({}));
+  const server = http.createServer(app);
+  await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+  const address = server.address();
+  const port = typeof address === 'object' && address ? address.port : 0;
+  const baseUrl = `http://127.0.0.1:${port}/api`;
+
+  try {
+    const ws = await reqJson<WorkspaceSnapshot>(baseUrl, '/workspace');
+    assert.equal(ws.status, 200);
+    const lp = ws.body.learningPaths[0];
+    const mod = lp.milestones[0].modules[0];
+    const les = mod.lessons[0];
+    const compId = mod.competencyIds[0];
+
+    const repo = resolveRepositoryForLearner(undefined, process.env);
+    const sessionId = 'prac-hello-quickrun-repro';
+    const sessionExercise: PracticeExerciseFull = {
+      id: 'ex-hello-quickrun-repro',
+      mode: 'application',
+      difficulty: 'Developing',
+      format: 'debugging',
+      title: 'Define GET /hello route',
+      prompt: 'Implement a FastAPI GET endpoint at "/hello" that returns {"message": "Hello, World!"}.',
+      instructions: ['Returns JSON {"message": "Hello, World!"}', 'Responds with HTTP 200'],
+      estimatedMinutes: 5,
+      targetCompetencyId: compId,
+      targetCompetencyCode: 'FASTAPI-101',
+      targetCompetencyTitle: 'FastAPI Fundamentals',
+      selectionRationale: 'Regression test for client.get/response.status_code public examples',
+      patternFingerprint: 'hello-quickrun-repro',
+      codeLanguage: 'python',
+      targetSignature: 'def hello() -> dict:',
+      expectedExamples: [
+        { input: 'client.get("/hello")', output: '{"message": "Hello, World!"}' },
+        { input: 'response.status_code', output: '200' },
+      ],
+      visibleChecks: [
+        {
+          id: 'ex-chk-1',
+          label: 'The endpoint returns the greeting.',
+          input: 'client.get("/hello")',
+          expectedOutput: '{"message": "Hello, World!"}',
+        },
+      ],
+      starterCode: 'from fastapi import FastAPI\napp = FastAPI()\n@app.get("/hello")\nasync def hello():\n    pass\n',
+      hints: [],
+      expectedAnswer: SECRET_REF_SOL,
+      referenceSolution: SECRET_REF_SOL,
+      sandboxTestCode: [
+        'from fastapi.testclient import TestClient',
+        'from solution import app',
+        `# ${SECRET_TEST_CODE}`,
+        'client = TestClient(app)',
+        'response = client.get("/hello")',
+        'assert response.status_code == 200',
+        'assert response.json() == {"message": "Hello, World!"}, "Expected greeting payload"',
+      ].join('\n'),
+      rubricCriteria: [{ id: 'c1', description: 'GET /hello', weight: 100, requiredForFullCredit: true }],
+      partialCreditGuidance: 'Partial credit.',
+      explanation: 'Evaluates GET /hello.',
+      generatedByModel: 'test',
+      generatedAt: '2026-12-15T00:00:00Z',
+    };
+
+    const sessionRecord: PracticeSession = {
+      id: sessionId,
+      userId: 'default-user',
+      learningPathId: lp.id,
+      moduleId: mod.id,
+      lessonId: les.id,
+      competencyId: compId,
+      competencyCode: 'FASTAPI-101',
+      competencyTitle: 'FastAPI Fundamentals',
+      subject: 'FastAPI',
+      instructionalFormat: 'applied_case_and_analysis',
+      status: 'active',
+      currentMode: 'application',
+      currentDifficulty: 'Developing',
+      currentAssistanceLevel: 'independent',
+      currentHintIndex: 0,
+      workedSolutionRevealedForCurrent: false,
+      currentExerciseSubmitted: false,
+      currentExercise: sessionExercise,
+      attempts: [],
+      recentFingerprints: [],
+      version: 1,
+      processedRequestIds: [],
+      createdAt: '2026-12-15T00:00:00Z',
+      updatedAt: '2026-12-15T00:00:00Z',
+    };
+    await repo.createPracticeSession(sessionRecord);
+
+    // 1. Valid solution passes cleanly without NameError on client
+    const passRes = await reqJson<{
+      status: string;
+      passed: boolean;
+      executed: boolean;
+      passedTests: number;
+      totalTests: number;
+    }>(baseUrl, '/labs/quick-run', {
+      method: 'POST',
+      body: JSON.stringify({
+        language: 'python',
+        practiceSessionId: sessionId,
+        code: 'from fastapi import FastAPI\napp = FastAPI()\n@app.get("/hello")\nasync def hello():\n    return {"message": "Hello, World!"}\n',
+      }),
+    });
+    assert.equal(passRes.status, 200);
+    assert.equal(passRes.body.status, 'passed');
+    assert.equal(passRes.body.passed, true);
+    assert.equal(passRes.body.executed, true);
+    assert.equal(passRes.body.passedTests, 1);
+    assert.equal(passRes.body.totalTests, 1);
+
+    // 2. Wrong solution fails cleanly as 'failed' (1 test) and NEVER leaks harness or reference secrets
+    const failRes = await reqJson<{
+      status: string;
+      passed: boolean;
+      passedTests: number;
+      totalTests: number;
+      testResults: Array<{ message?: string }>;
+    }>(baseUrl, '/labs/quick-run', {
+      method: 'POST',
+      body: JSON.stringify({
+        language: 'python',
+        practiceSessionId: sessionId,
+        code: 'from fastapi import FastAPI\napp = FastAPI()\n@app.get("/hello")\nasync def hello():\n    return {"message": "Bye"}\n',
+      }),
+    });
+    assert.equal(failRes.status, 200);
+    assert.equal(failRes.body.status, 'failed');
+    assert.equal(failRes.body.passed, false);
+    assert.equal(failRes.body.totalTests, 1);
+    const rawFailJson = JSON.stringify(failRes.body);
+    assert.equal(rawFailJson.includes(SECRET_TEST_CODE), false);
+    assert.equal(rawFailJson.includes(SECRET_REF_SOL), false);
+    assert.equal(rawFailJson.includes('TestClient'), false);
+    assert.equal(rawFailJson.includes("name 'client' is not defined"), false);
+    assert.match(failRes.body.testResults[0]?.message ?? '', /Expected greeting payload/);
+
+    // 3. Formative quick-run must NOT mutate session attempts or submission state
+    const afterSession = await repo.getPracticeSession(sessionId);
+    assert.equal(afterSession?.attempts.length, 0);
+    assert.equal(afterSession?.currentExerciseSubmitted, false);
+  } finally {
+    await new Promise<void>((resolve, reject) =>
+      server.close((err) => (err ? reject(err) : resolve()))
+    );
+    if (prevDataDir === undefined) delete process.env.SKILLFORGE_DATA_DIR;
+    else process.env.SKILLFORGE_DATA_DIR = prevDataDir;
+    cleanup();
+  }
 });
 
 test('POST /lessons/enrich deduplicates concurrent in-flight standard requests for the same lesson', async () => {

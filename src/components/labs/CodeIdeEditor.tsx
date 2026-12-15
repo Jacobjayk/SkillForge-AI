@@ -166,9 +166,9 @@ function highlightCodeHtml(code: string, language: LabLanguage): string {
     const [full, comment, str, , , , num, ident] = match;
     if (comment) {
       if (/\bTODO\b/i.test(full)) {
-        out += `<span class="text-amber-300/95 bg-amber-500/10 rounded px-0.5 italic">${escapeHtml(full)}</span>`;
+        out += `<span class="text-amber-300/95 bg-amber-500/10 rounded">${escapeHtml(full)}</span>`;
       } else {
-        out += `<span class="text-slate-500 italic">${escapeHtml(full)}</span>`;
+        out += `<span class="text-slate-500">${escapeHtml(full)}</span>`;
       }
     } else if (str) {
       out += `<span class="text-emerald-300">${escapeHtml(full)}</span>`;
@@ -176,7 +176,7 @@ function highlightCodeHtml(code: string, language: LabLanguage): string {
       out += `<span class="text-amber-300">${escapeHtml(full)}</span>`;
     } else if (ident) {
       if (keywords.has(ident)) {
-        out += `<span class="text-violet-300 font-medium">${escapeHtml(full)}</span>`;
+        out += `<span class="text-violet-300">${escapeHtml(full)}</span>`;
       } else if (/^[A-Z][A-Za-z0-9_]*$/.test(ident)) {
         out += `<span class="text-cyan-300">${escapeHtml(full)}</span>`;
       } else {
@@ -1500,7 +1500,7 @@ export const CodeIdeEditor: React.FC<CodeIdeEditorProps> = ({
             autoCapitalize="off"
             autoComplete="off"
             autoCorrect="off"
-            className="absolute inset-0 w-full h-full resize-none bg-transparent p-3 text-transparent caret-blue-400 selection:bg-blue-500/30 font-mono text-[13px] leading-6 whitespace-pre overflow-auto focus:outline-none"
+            className="absolute inset-0 w-full h-full resize-none bg-transparent p-3 text-transparent caret-blue-400 selection:bg-blue-500/30 selection:text-transparent selection:[-webkit-text-fill-color:transparent] font-mono text-[13px] leading-6 whitespace-pre overflow-auto focus:outline-none"
           />
 
           {/* IntelliSense Autocomplete Popup */}

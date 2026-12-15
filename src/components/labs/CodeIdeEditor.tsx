@@ -1270,9 +1270,12 @@ export const CodeIdeEditor: React.FC<CodeIdeEditorProps> = ({
       }
     >
       {/* Top Workbench Tab Bar */}
-      <div className="h-11 shrink-0 px-3 border-b border-white/8 bg-[#0B0E15] flex items-center justify-between gap-2">
-        <div className="flex items-center gap-2 min-w-0">
-          <span className="px-2.5 py-1 rounded-md bg-[#07090E] border border-white/10 text-xs font-mono text-slate-100 whitespace-nowrap">
+      <div
+        data-testid="ide-top-toolbar"
+        className="min-h-11 shrink-0 px-3 py-1.5 border-b border-white/8 bg-[#0B0E15] flex flex-wrap items-center justify-between gap-x-2 gap-y-1.5"
+      >
+        <div className="flex items-center gap-1.5 min-w-0 max-w-full flex-wrap">
+          <span className="px-2.5 py-1 rounded-md bg-[#07090E] border border-white/10 text-xs font-mono text-slate-100 whitespace-nowrap shrink-0">
             {fileName}
           </span>
           <span className="text-[10px] font-mono uppercase px-1.5 py-0.5 rounded-full bg-cyan-500/12 border border-cyan-400/20 text-cyan-300 shrink-0">
@@ -1287,7 +1290,7 @@ export const CodeIdeEditor: React.FC<CodeIdeEditorProps> = ({
                   ? 'Formative browser execution using public examples only'
                   : 'Server sandbox execution')
               }
-              className={`hidden md:inline-flex items-center gap-1 text-[10px] font-mono px-2 py-0.5 rounded-full border whitespace-nowrap ${
+              className={`hidden md:inline-flex items-center gap-1 text-[10px] font-mono px-2 py-0.5 rounded-full border whitespace-nowrap max-w-full min-w-0 ${
                 runtimeBadge.supported
                   ? runtimeBadge.mode === 'browser_formative'
                     ? 'bg-emerald-500/10 border-emerald-400/25 text-emerald-300'
@@ -1296,7 +1299,7 @@ export const CodeIdeEditor: React.FC<CodeIdeEditorProps> = ({
               }`}
             >
               <span
-                className={`w-1.5 h-1.5 rounded-full ${
+                className={`w-1.5 h-1.5 rounded-full shrink-0 ${
                   runtimeBadge.supported
                     ? runtimeBadge.mode === 'browser_formative'
                       ? 'bg-emerald-400'
@@ -1304,7 +1307,7 @@ export const CodeIdeEditor: React.FC<CodeIdeEditorProps> = ({
                     : 'bg-amber-400'
                 }`}
               />
-              {runtimeBadge.label}
+              <span className="truncate">{runtimeBadge.label}</span>
             </span>
           )}
           {todoItems.length > 0 && (
@@ -1315,7 +1318,7 @@ export const CodeIdeEditor: React.FC<CodeIdeEditorProps> = ({
                 todoCursorRef.current = idx + 1;
                 jumpToLine(todoItems[idx].line);
               }}
-              className="hidden sm:inline-flex text-[11px] font-mono px-1.5 py-0.5 rounded bg-amber-500/15 text-amber-300 hover:bg-amber-500/25 transition-colors whitespace-nowrap"
+              className="hidden sm:inline-flex text-[11px] font-mono px-1.5 py-0.5 rounded bg-amber-500/15 text-amber-300 hover:bg-amber-500/25 transition-colors whitespace-nowrap shrink-0"
               title="Jump to next TODO"
             >
               ☐ {todoItems.length} TODO{todoItems.length === 1 ? '' : 's'}
@@ -1328,7 +1331,7 @@ export const CodeIdeEditor: React.FC<CodeIdeEditorProps> = ({
                 setPanelTab('problems');
                 setConsoleCollapsed(false);
               }}
-              className="text-[11px] font-mono text-red-300 hover:underline whitespace-nowrap"
+              className="text-[11px] font-mono text-red-300 hover:underline whitespace-nowrap shrink-0"
             >
               ● {errorCount} error{errorCount === 1 ? '' : 's'}
             </button>
@@ -1340,14 +1343,14 @@ export const CodeIdeEditor: React.FC<CodeIdeEditorProps> = ({
                 setPanelTab('problems');
                 setConsoleCollapsed(false);
               }}
-              className="text-[11px] font-mono text-amber-300 hover:underline whitespace-nowrap"
+              className="text-[11px] font-mono text-amber-300 hover:underline whitespace-nowrap shrink-0"
             >
               ▲ {warningCount}
             </button>
           )}
         </div>
 
-        <div className="flex items-center gap-1.5 shrink-0">
+        <div className="flex items-center gap-1.5 shrink-0 ml-auto flex-wrap">
           {extraToolbarActions}
           {canResetStarter && (
             <button

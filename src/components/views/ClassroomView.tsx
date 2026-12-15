@@ -63,7 +63,11 @@ import {
 } from '../classroom/AITutorDrawer';
 import { LessonChallengeSection } from '../classroom/LessonChallengeSection';
 import { CodeBlock } from '../common/CodeBlock';
-import { renderInline, RichText } from '../common/RichText';
+import {
+  expandInlineNumberedSteps,
+  renderInline,
+  RichText,
+} from '../common/RichText';
 
 interface ClassroomViewProps {
   workspace: WorkspaceSnapshot;
@@ -1469,7 +1473,7 @@ export function ClassroomView({
           Key Takeaway
         </h2>
         <p className="text-sm text-slate-300 leading-relaxed">
-          {displayedLesson.summary}
+          {renderInline(displayedLesson.summary)}
         </p>
       </div>
 
@@ -1641,9 +1645,7 @@ export function ClassroomView({
                   </h3>
                 )}
               </div>
-              <p className="text-sm text-slate-200 leading-relaxed">
-                {renderInline(activeChallengePrompt)}
-              </p>
+              <RichText compact text={expandInlineNumberedSteps(activeChallengePrompt)} />
             </div>
 
             {activeChallengeCriteria.length > 0 && (
@@ -1680,7 +1682,7 @@ export function ClassroomView({
                     <div key={idx} className="flex flex-wrap items-baseline gap-2">
                       <span className="text-cyan-300">{ex.input}</span>
                       <span className="text-slate-500">-&gt;</span>
-                      <span className="text-emerald-300">{ex.output}</span>
+                      <span className="text-emerald-300">{renderInline(ex.output)}</span>
                     </div>
                   ))}
                 </div>
@@ -1721,7 +1723,7 @@ export function ClassroomView({
                           <span className="font-semibold text-amber-300">
                             Hint {h.level}:{' '}
                           </span>
-                          {h.guidance}
+                          {renderInline(h.guidance)}
                         </div>
                       ))
                     ) : (
@@ -1757,7 +1759,7 @@ export function ClassroomView({
             Key Takeaway
           </h3>
           <p className="text-sm text-slate-300 leading-relaxed">
-            {displayedLesson.summary}
+            {renderInline(displayedLesson.summary)}
           </p>
         </div>
 

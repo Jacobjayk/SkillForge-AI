@@ -1629,11 +1629,11 @@ export const CodeIdeEditor: React.FC<CodeIdeEditorProps> = ({
                   }`}
                 >
                   <span>
-                    Test Cases (
                     {activeTestResults.length > 0
-                      ? activeTestResults.length
-                      : effectiveChecksCount}
-                    )
+                      ? `Executable Tests (${activeTestResults.length})`
+                      : visibleChecks.length > 0
+                        ? `Public Checks (${visibleChecks.length})`
+                        : `Rubric Criteria (${testCriteria.length})`}
                   </span>
                   {activeTestResults.length > 0 && (
                     <span
@@ -1769,21 +1769,32 @@ export const CodeIdeEditor: React.FC<CodeIdeEditorProps> = ({
                         terminalOutput.passed &&
                         terminalOutput.executed !== false &&
                         terminalOutput.status !== 'executed_no_tests'
-                          ? 'text-emerald-300'
+                          ? 'text-emerald-300 inline-flex flex-wrap items-center gap-2'
                           : terminalOutput.status === 'executed_no_tests'
-                            ? 'text-cyan-300'
-                            : 'text-red-300'
+                            ? 'text-cyan-300 inline-flex flex-wrap items-center gap-2'
+                            : 'text-red-300 inline-flex flex-wrap items-center gap-2'
                       }
                     >
-                      {terminalOutput.passed &&
-                      terminalOutput.executed !== false &&
-                      terminalOutput.status !== 'executed_no_tests'
-                        ? `✓ All ${terminalOutput.totalTests ?? 0} tests passed · ${terminalOutput.durationMs}ms — Click Submit to complete.`
-                        : terminalOutput.status === 'executed_no_tests'
-                          ? `Ran cleanly (${terminalOutput.durationMs}ms) — no runnable public checks; inspect Console or click Submit.`
-                          : terminalOutput.totalTests && terminalOutput.totalTests > 0
-                            ? `✕ ${terminalOutput.passedTests ?? 0}/${terminalOutput.totalTests} tests passed — Compare Expected vs Your Output below.`
-                            : `✕ Run did not pass (${terminalOutput.status}) — inspect Console below.`}
+                      <span>
+                        {terminalOutput.passed &&
+                        terminalOutput.executed !== false &&
+                        terminalOutput.status !== 'executed_no_tests'
+                          ? `✓ All ${terminalOutput.totalTests ?? 0} tests passed · ${terminalOutput.durationMs}ms — Click Submit to complete.`
+                          : terminalOutput.status === 'executed_no_tests'
+                            ? `Ran cleanly (${terminalOutput.durationMs}ms) — no runnable public checks; inspect Console or click Submit.`
+                            : terminalOutput.totalTests && terminalOutput.totalTests > 0
+                              ? `✕ ${terminalOutput.passedTests ?? 0}/${terminalOutput.totalTests} tests passed — Compare Expected vs Your Output below.`
+                              : `✕ Run did not pass (${terminalOutput.status}) — inspect Console below.`}
+                      </span>
+                      <span
+                        data-testid="ide-execution-provenance-badge"
+                        className="px-1.5 py-0.5 rounded bg-white/5 border border-white/10 text-[10px] font-mono text-slate-300"
+                      >
+                        {terminalOutput.mode === 'server_authoritative' &&
+                        liveRunResults.length > 0
+                          ? 'Formative Run · Private Server Suite'
+                          : 'Formative Run · Public Checks'}
+                      </span>
                     </span>
                     <button
                       type="button"
@@ -1799,17 +1810,25 @@ export const CodeIdeEditor: React.FC<CodeIdeEditorProps> = ({
                     className="flex flex-wrap items-center justify-between gap-2 px-1 py-0.5 text-[11px] font-medium"
                   >
                     <span
-                      className={
+                      className={`${
                         submittedTestSummary.passed ? 'text-emerald-300' : 'text-red-300'
-                      }
+                      } inline-flex flex-wrap items-center gap-2`}
                     >
-                      {submittedTestSummary.passed
-                        ? `✓ Passed ${submittedTestSummary.passedTests}/${submittedTestSummary.totalTests} sandbox tests${
-                            submittedTestSummary.durationMs !== undefined
-                              ? ` · ${submittedTestSummary.durationMs}ms`
-                              : ''
-                          } (${Math.round(submittedTestSummary.scorePercent ?? 100)}%)`
-                        : `✕ ${submittedTestSummary.passedTests}/${submittedTestSummary.totalTests} sandbox tests passed`}
+                      <span>
+                        {submittedTestSummary.passed
+                          ? `✓ Passed ${submittedTestSummary.passedTests}/${submittedTestSummary.totalTests} sandbox tests${
+                              submittedTestSummary.durationMs !== undefined
+                                ? ` · ${submittedTestSummary.durationMs}ms`
+                                : ''
+                            } (${Math.round(submittedTestSummary.scorePercent ?? 100)}%)`
+                          : `✕ ${submittedTestSummary.passedTests}/${submittedTestSummary.totalTests} sandbox tests passed`}
+                      </span>
+                      <span
+                        data-testid="ide-execution-provenance-badge"
+                        className="px-1.5 py-0.5 rounded bg-indigo-500/10 border border-indigo-400/25 text-[10px] font-mono text-indigo-200"
+                      >
+                        Authoritative Grading · Private Server Suite
+                      </span>
                     </span>
                     {resultTabContent && (
                       <button
@@ -1930,9 +1949,36 @@ export const CodeIdeEditor: React.FC<CodeIdeEditorProps> = ({
                         )}
                       </div>
                     ))}
+                    {testCriteria.length > 0 && (
+                      <details
+                        data-testid="ide-rubric-criteria-disclosure"
+                        className="mt-1.5 rounded-lg border border-white/8 bg-[#0c111d] px-3 py-2 text-[11px] text-slate-300"
+                      >
+                        <summary className="cursor-pointer font-medium text-slate-200 select-none">
+                          Rubric Requirements ({testCriteria.length}) — verified by the private server test suite
+                        </summary>
+                        <ol className="mt-2 space-y-1 pl-4 list-decimal text-slate-300">
+                          {testCriteria.map((criterion, idx) => (
+                            <li key={idx} className="leading-snug">
+                              {criterion}
+                            </li>
+                          ))}
+                        </ol>
+                      </details>
+                    )}
                   </div>
                 ) : (
                   <div className="space-y-1.5">
+                    {visibleChecks.length > 0 && (
+                      <div className="text-[10px] font-mono uppercase tracking-wider text-slate-400 px-0.5">
+                        Public Examples ({visibleChecks.length}) — private server tests execute on Run & Submit
+                      </div>
+                    )}
+                    {visibleChecks.length === 0 && testCriteria.length > 0 && (
+                      <div className="text-[10px] font-mono uppercase tracking-wider text-slate-400 px-0.5">
+                        Rubric Criteria ({testCriteria.length}) — verified by private server tests on Run & Submit
+                      </div>
+                    )}
                     {visibleChecks.length > 0
                       ? visibleChecks.map((tc, idx) => (
                           <div

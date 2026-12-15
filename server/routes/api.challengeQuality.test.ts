@@ -1456,10 +1456,44 @@ test('POST /labs/quick-run with practiceSessionId executes private session harne
     assert.equal(rawFailJson.includes("name 'client' is not defined"), false);
     assert.match(failRes.body.testResults[0]?.message ?? '', /Expected greeting payload/);
 
-    // 3. Formative quick-run must NOT mutate session attempts or submission state
+    // 3. Learner attempts to use prohibited dynamic execution remain blocked even with trusted harness
+    for (const payloadCode of [
+      'x = eval("1+1")\n',
+      'exec("x = 1")\n',
+      'c = compile("1", "", "eval")\n',
+      'fastapi = __import__("fastapi")\napp = fastapi.FastAPI()\n',
+    ]) {
+      const secRes = await reqJson<{
+        status: string;
+        passed: boolean;
+        executed: boolean;
+        unsupportedReason?: string;
+        stderr: string;
+      }>(baseUrl, '/labs/quick-run', {
+        method: 'POST',
+        body: JSON.stringify({
+          language: 'python',
+          practiceSessionId: sessionId,
+          code: payloadCode,
+        }),
+      });
+      assert.equal(secRes.status, 200);
+      assert.equal(secRes.body.passed, false);
+      assert.equal(secRes.body.executed, false);
+      assert.equal(secRes.body.status, 'unsupported_challenge');
+      assert.match(
+        `${secRes.body.unsupportedReason ?? ''} ${secRes.body.stderr}`,
+        /\[solution\.py\].*Dynamic code execution primitives are blocked in sandbox/i
+      );
+    }
+
+    // 4. Formative quick-run must NOT mutate session attempts, submission state, or competency evidence
     const afterSession = await repo.getPracticeSession(sessionId);
     assert.equal(afterSession?.attempts.length, 0);
     assert.equal(afterSession?.currentExerciseSubmitted, false);
+    const wsAfter = await reqJson<WorkspaceSnapshot>(baseUrl, '/workspace');
+    assert.equal(wsAfter.status, 200);
+    assert.equal(wsAfter.body.competencyEvidence.length, ws.body.competencyEvidence.length);
   } finally {
     await new Promise<void>((resolve, reject) =>
       server.close((err) => (err ? reject(err) : resolve()))

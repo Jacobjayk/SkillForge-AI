@@ -5493,11 +5493,33 @@ apiRouter.post(
       timeoutMs: 4000,
     });
 
+    const sanitizedStatelessResult: typeof result = {
+      ...result,
+      stderr: sanitizeSandboxTextForLearner(result.stderr, smokeHarness, code),
+      ...(result.blockedReason
+        ? {
+            blockedReason: sanitizeSandboxTextForLearner(
+              result.blockedReason,
+              smokeHarness,
+              code
+            ),
+          }
+        : {}),
+      testResults: result.testResults.map((t) => ({
+        ...t,
+        ...(t.message
+          ? {
+              message: sanitizeSandboxTextForLearner(t.message, smokeHarness, code),
+            }
+          : {}),
+      })),
+    };
+
     const cap = detectRuntimeCapabilities()[language];
     const unified = toCodeExecutionResultFromLabResult({
       executionId: reqExecId,
       mode: 'server_authoritative',
-      result,
+      result: sanitizedStatelessResult,
       runtimeName:
         language === 'python'
           ? 'Server Python Sandbox'

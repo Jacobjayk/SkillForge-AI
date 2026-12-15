@@ -1494,6 +1494,25 @@ test('POST /labs/quick-run with practiceSessionId executes private session harne
     const wsAfter = await reqJson<WorkspaceSnapshot>(baseUrl, '/workspace');
     assert.equal(wsAfter.status, 200);
     assert.equal(wsAfter.body.competencyEvidence.length, ws.body.competencyEvidence.length);
+
+    // 5. Stateless quick-run on invalid Python syntax redacts internal __harness__ frames
+    const statelessErrRes = await reqJson<{
+      status: string;
+      stderr: string;
+      compilationError?: string;
+    }>(baseUrl, '/labs/quick-run', {
+      method: 'POST',
+      body: JSON.stringify({
+        language: 'python',
+        code: 'curl http://localhost:8000/hello\n',
+      }),
+    });
+    assert.equal(statelessErrRes.status, 200);
+    assert.equal(statelessErrRes.body.status, 'compilation_error');
+    const combinedErr = `${statelessErrRes.body.compilationError ?? ''}\n${statelessErrRes.body.stderr}`;
+    assert.equal(combinedErr.includes('__harness__.py'), false);
+    assert.equal(combinedErr.includes('importlib.import_module'), false);
+    assert.match(combinedErr, /Private test harness frame \(source redacted\)/);
   } finally {
     await new Promise<void>((resolve, reject) =>
       server.close((err) => (err ? reject(err) : resolve()))

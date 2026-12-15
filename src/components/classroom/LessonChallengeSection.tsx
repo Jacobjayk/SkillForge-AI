@@ -257,6 +257,7 @@ export function LessonChallengeSection({
   // Edit & Retry, browser refresh, and navigating away/returning.
   useEffect(() => {
     setSelectedHistoryId(null);
+    setPreferCodeEditor(null);
     if (activeExecutionIdRef.current) {
       getSharedBrowserExecutionManager().cancel(activeExecutionIdRef.current);
       activeExecutionIdRef.current = null;
@@ -332,14 +333,11 @@ export function LessonChallengeSection({
       ? session?.attempts.find((a) => a.id === selectedHistoryId)
       : null) ?? currentAttempt;
 
-  const defaultToCodeEditor =
-    exercise !== null &&
-    !isObjectivePracticeFormat(exercise.format) &&
-    exercise.format !== 'numerical' &&
-    !isCodePracticeFormat(exercise.format) &&
-    session?.instructionalFormat === 'coding_and_debugging';
+  const isRunnableCodeExercise = Boolean(
+    exercise && isCodePracticeFormat(exercise.format)
+  );
   const useCodeEditorForText =
-    preferCodeEditor !== null ? preferCodeEditor : defaultToCodeEditor;
+    preferCodeEditor !== null ? preferCodeEditor : false;
 
   const inferredEditorLanguage: LabLanguage = (() => {
     const rawLang = (exercise?.codeLanguage ?? lessonExercise?.language ?? '').toLowerCase();
@@ -1049,14 +1047,20 @@ export function LessonChallengeSection({
             }}
             readOnly={editorState.isReadOnly}
             submissionBanner={submissionBanner}
-            terminalOutput={terminalOutput}
-            runningCode={quickRunning}
-            executionPhase={executionPhase}
-            executionPhaseDetail={executionPhaseDetail}
-            onRunCode={() => void handleQuickRunCode()}
-            onCancelRun={handleCancelRun}
-            onClearTerminal={() => setTerminalOutput(null)}
-            runtimeBadge={runtimeBadge}
+            terminalOutput={isRunnableCodeExercise ? terminalOutput : null}
+            runningCode={isRunnableCodeExercise ? quickRunning : false}
+            executionPhase={isRunnableCodeExercise ? executionPhase : null}
+            executionPhaseDetail={
+              isRunnableCodeExercise ? executionPhaseDetail : null
+            }
+            onRunCode={
+              isRunnableCodeExercise ? () => void handleQuickRunCode() : undefined
+            }
+            onCancelRun={isRunnableCodeExercise ? handleCancelRun : undefined}
+            onClearTerminal={
+              isRunnableCodeExercise ? () => setTerminalOutput(null) : undefined
+            }
+            runtimeBadge={isRunnableCodeExercise ? runtimeBadge : null}
             starterCode={exercise.starterCode}
             onResetStarter={() => {
               const starter = exercise.starterCode ?? '';
@@ -1517,14 +1521,26 @@ export function LessonChallengeSection({
                     expectedExamples={exercise.publicExamples ?? exercise.expectedExamples}
                     submittedTestResults={submittedTestResults}
                     submittedTestSummary={submittedTestSummary}
-                    terminalOutput={terminalOutput}
-                    runningCode={quickRunning}
-                    executionPhase={executionPhase}
-                    executionPhaseDetail={executionPhaseDetail}
-                    onRunCode={() => void handleQuickRunCode()}
-                    onCancelRun={handleCancelRun}
-                    onClearTerminal={() => setTerminalOutput(null)}
-                    runtimeBadge={runtimeBadge}
+                    terminalOutput={isRunnableCodeExercise ? terminalOutput : null}
+                    runningCode={isRunnableCodeExercise ? quickRunning : false}
+                    executionPhase={isRunnableCodeExercise ? executionPhase : null}
+                    executionPhaseDetail={
+                      isRunnableCodeExercise ? executionPhaseDetail : null
+                    }
+                    onRunCode={
+                      isRunnableCodeExercise
+                        ? () => void handleQuickRunCode()
+                        : undefined
+                    }
+                    onCancelRun={
+                      isRunnableCodeExercise ? handleCancelRun : undefined
+                    }
+                    onClearTerminal={
+                      isRunnableCodeExercise
+                        ? () => setTerminalOutput(null)
+                        : undefined
+                    }
+                    runtimeBadge={isRunnableCodeExercise ? runtimeBadge : null}
                     starterCode={exercise.starterCode}
                     onResetStarter={() => {
                       const starter = exercise.starterCode ?? '';

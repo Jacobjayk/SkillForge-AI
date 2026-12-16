@@ -91,7 +91,7 @@ export async function executeWithZodValidation<T>(params: {
   operationName: string;
   schema: z.ZodType<T>;
   generate: (correctionHint?: string) => Promise<{ text?: string }>;
-  semanticValidate?: (value: T) => string | null;
+  semanticValidate?: (value: T) => string | null | Promise<string | null>;
   maxAttempts?: number;
 }): Promise<T> {
   const maxAttempts = Math.max(1, params.maxAttempts ?? 2);
@@ -149,7 +149,7 @@ export async function executeWithZodValidation<T>(params: {
     }
 
     if (params.semanticValidate) {
-      const semanticError = params.semanticValidate(parsed.data);
+      const semanticError = await params.semanticValidate(parsed.data);
       if (semanticError) {
         lastReason = semanticError;
         correctionHint = `Previous JSON failed semantic validation (${semanticError}). Fix this defect and return valid JSON.`;

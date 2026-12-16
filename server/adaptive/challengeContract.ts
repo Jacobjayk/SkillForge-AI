@@ -26,6 +26,7 @@ import {
   splitStructuredCriteria,
 } from '../../shared/challengeUtils';
 import { synthesizeGuidedStarterCode } from './starterCodeScaffold';
+import { verifyNumericalChallengeAnswer } from './mathVerifier';
 
 export type StarterCodeValidationKind = 'syntax' | 'structural' | 'execution';
 
@@ -1053,6 +1054,9 @@ export interface GeneratedChallengeValidationInput {
   expectedNumericValue?: number;
   numericTolerance?: number;
   numericUnit?: string;
+  calculationExpression?: string;
+  roundingInstruction?: string;
+  requireVerifiedExpression?: boolean;
   terminalPrompt?: string;
   acceptedCommands?: ReadonlyArray<string>;
   sequenceItems?: ReadonlyArray<PracticeExerciseOption>;
@@ -1415,6 +1419,26 @@ export function validateGeneratedChallenge(
     if (input.starterCode?.trim()) {
       errors.push('numerical challenge must not include code starterCode.');
     }
+    if (
+      (input.requireVerifiedExpression || input.calculationExpression !== undefined) &&
+      typeof input.expectedNumericValue === 'number' &&
+      Number.isFinite(input.expectedNumericValue) &&
+      typeof input.numericTolerance === 'number' &&
+      Number.isFinite(input.numericTolerance) &&
+      input.numericTolerance >= 0
+    ) {
+      const mathCheck = verifyNumericalChallengeAnswer({
+        calculationExpression: input.calculationExpression,
+        expectedNumericValue: input.expectedNumericValue,
+        numericTolerance: input.numericTolerance,
+        numericUnit: input.numericUnit,
+        roundingInstruction: input.roundingInstruction,
+        prompt: promptText,
+      });
+      if (!mathCheck.verified) {
+        errors.push(...mathCheck.errors);
+      }
+    }
   } else if (parsedType === 'sequence') {
     const items = (input.sequenceItems ?? []).filter(
       (it) => it?.id?.trim() && it?.label?.trim()
@@ -1554,6 +1578,9 @@ export function toPublicLessonExercise(exe: Exercise): PublicLessonExercise {
     ...(exe.responseFormat !== undefined ? { responseFormat: exe.responseFormat } : {}),
     ...(exe.options ? { options: exe.options.map((o) => ({ id: o.id, label: o.label })) } : {}),
     ...(exe.numericUnit !== undefined ? { numericUnit: exe.numericUnit } : {}),
+    ...(exe.roundingInstruction !== undefined
+      ? { roundingInstruction: exe.roundingInstruction }
+      : {}),
     ...(exe.terminalPrompt !== undefined ? { terminalPrompt: exe.terminalPrompt } : {}),
     ...(exe.starterCommand !== undefined ? { starterCommand: exe.starterCommand } : {}),
     ...(exe.sequenceItems

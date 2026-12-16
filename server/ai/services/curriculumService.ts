@@ -35,9 +35,14 @@ import {
 import { isSetupConfirmationLesson } from '../../adaptive/practiceSelector';
 import {
   extractAndNormalizeChallengeTask,
+  repairStarterCode,
   validateAndPrepareStarterCode,
   validateGeneratedChallenge,
 } from '../../adaptive/challengeContract';
+import {
+  auditCodeChallengeDependencies,
+  verifyExecutableCodeChallenge,
+} from '../../adaptive/codeChallengeVerifier';
 
 const INSTRUCTIONAL_FORMATS = [
   'coding_and_debugging',
@@ -1307,6 +1312,8 @@ export const ExpandedModuleSchema = z.preprocess(
         exerciseExpectedNumericValue: z.number().finite().optional(),
         exerciseNumericTolerance: z.number().finite().min(0).optional(),
         exerciseNumericUnit: z.string().trim().max(64).optional(),
+        exerciseCalculationExpression: z.string().trim().max(500).optional(),
+        exerciseRoundingInstruction: z.string().trim().max(200).optional(),
         exerciseTerminalPrompt: z.string().trim().max(120).optional(),
         exerciseAcceptedCommands: z.array(z.string().trim().min(1).max(400)).max(8).optional(),
         exerciseSimulatedStdout: z.string().max(2000).optional(),
@@ -1490,6 +1497,8 @@ interface RawExpandedModulePayload {
     exerciseExpectedNumericValue?: number;
     exerciseNumericTolerance?: number;
     exerciseNumericUnit?: string;
+    exerciseCalculationExpression?: string;
+    exerciseRoundingInstruction?: string;
     exerciseTerminalPrompt?: string;
     exerciseAcceptedCommands?: string[];
     exerciseSimulatedStdout?: string;
@@ -1841,7 +1850,7 @@ Strict Pass-A Standards:
       },
     })
   ),
-    semanticValidate: (data) => {
+    semanticValidate: async (data) => {
       const compCodes = new Set(data.competencies.map((c) => c.code));
       if (compCodes.size !== data.competencies.length) {
         return 'competencies must have unique code values.';
@@ -2173,6 +2182,8 @@ ${mod.lessonOutlines
                   exerciseExpectedNumericValue: { type: Type.NUMBER },
                   exerciseNumericTolerance: { type: Type.NUMBER },
                   exerciseNumericUnit: { type: Type.STRING },
+                  exerciseCalculationExpression: { type: Type.STRING },
+                  exerciseRoundingInstruction: { type: Type.STRING },
                   exerciseTerminalPrompt: { type: Type.STRING },
                   exerciseAcceptedCommands: {
                     type: Type.ARRAY,
@@ -2295,7 +2306,7 @@ ${mod.lessonOutlines
       },
     })
   ),
-    semanticValidate: (data) => {
+    semanticValidate: async (data) => {
       if (data.lessons.length < mod.lessonOutlines.length) {
         if (data.lessons.length >= 1) {
           options?.onPartialValid?.(data);
@@ -2334,6 +2345,9 @@ ${mod.lessonOutlines
           expectedNumericValue: l.exerciseExpectedNumericValue,
           numericTolerance: l.exerciseNumericTolerance,
           numericUnit: l.exerciseNumericUnit,
+          calculationExpression: l.exerciseCalculationExpression,
+          roundingInstruction: l.exerciseRoundingInstruction,
+          requireVerifiedExpression: resolvedLessonInteraction === 'numerical',
           terminalPrompt: l.exerciseTerminalPrompt,
           acceptedCommands: l.exerciseAcceptedCommands,
           sequenceItems: l.exerciseSequenceItems,
@@ -2364,6 +2378,49 @@ ${mod.lessonOutlines
         });
         if (!challengeCheck.valid) {
           return `Lesson "${l.title}" challenge validation failed: ${challengeCheck.errors.join(' | ')}`;
+        }
+        if (
+          (resolvedLessonInteraction === 'code_editor' ||
+            resolvedLessonInteraction === 'debugging') &&
+          l.exerciseStarterCode?.trim()
+        ) {
+          const rawLang = (l.codeExampleLanguage || 'python').trim().toLowerCase();
+          const labLang: LabLanguage =
+            rawLang === 'typescript' || rawLang === 'ts'
+              ? 'typescript'
+              : rawLang === 'javascript' || rawLang === 'js'
+                ? 'javascript'
+                : rawLang === 'go'
+                  ? 'go'
+                  : rawLang === 'csharp' || rawLang === 'c#'
+                    ? 'csharp'
+                    : 'python';
+          const repairedStarter = repairStarterCode(l.exerciseStarterCode, labLang);
+          const depAudit = auditCodeChallengeDependencies({
+            language: labLang,
+            starterCode: repairedStarter,
+            referenceSolution: l.exerciseReferenceSolution,
+            sandboxTestCode: l.exerciseSandboxTestCode,
+            targetSignature: l.exerciseTargetSignature,
+            lessonContextText: `${params.subject} ${l.title} ${l.objectiveStatement} ${l.exercisePrompt}`,
+          });
+          if (!depAudit.valid) {
+            return `Lesson "${l.title}" failed dependency audit: ${depAudit.errors.join(' | ')}`;
+          }
+          if (l.exerciseSandboxTestCode?.trim()) {
+            const refVerify = await verifyExecutableCodeChallenge({
+              language: labLang,
+              starterCode: repairedStarter,
+              referenceSolution: l.exerciseReferenceSolution,
+              sandboxTestCode: l.exerciseSandboxTestCode,
+              targetSignature: l.exerciseTargetSignature,
+              lessonContextText: `${params.subject} ${l.title} ${l.objectiveStatement} ${l.exercisePrompt}`,
+              prompt: l.exercisePrompt,
+            });
+            if (!refVerify.verified && refVerify.status !== 'unavailable_runtime') {
+              return `Lesson "${l.title}" failed reference-solution verification (${refVerify.status}): ${refVerify.errors.join(' | ')}`;
+            }
+          }
         }
         const nodeIds = new Set(l.diagramNodes.map((n) => n.id));
         const labelToId = new Map(
@@ -3252,6 +3309,12 @@ export async function generateStructuredCurriculum(params: {
                         numericTolerance: les.exerciseNumericTolerance ?? 0.01,
                         ...(les.exerciseNumericUnit
                           ? { numericUnit: les.exerciseNumericUnit }
+                          : {}),
+                        ...(les.exerciseRoundingInstruction
+                          ? { roundingInstruction: les.exerciseRoundingInstruction }
+                          : {}),
+                        ...(les.exerciseCalculationExpression
+                          ? { calculationExpression: les.exerciseCalculationExpression }
                           : {}),
                       }
                     : {}),

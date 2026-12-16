@@ -22,6 +22,11 @@ import {
   validateGeneratedChallenge,
   validateStarterCodeSyntax,
 } from '../../adaptive/challengeContract';
+import { verifyNumericalChallengeAnswer } from '../../adaptive/mathVerifier';
+import {
+  auditCodeChallengeDependencies,
+  verifyExecutableCodeChallenge,
+} from '../../adaptive/codeChallengeVerifier';
 import {
   resolveChallengeInteractionType,
 } from '../../../shared/challengeUtils';
@@ -67,6 +72,8 @@ const GeneratedExerciseSchema = z.object({
   expectedNumericValue: z.number().finite().optional(),
   numericTolerance: z.number().finite().min(0).max(1e9).optional(),
   numericUnit: z.string().trim().max(64).optional(),
+  calculationExpression: z.string().trim().max(500).optional(),
+  roundingInstruction: z.string().trim().max(200).optional(),
   terminalPrompt: z.string().trim().max(120).optional(),
   starterCommand: z.string().trim().max(400).optional(),
   acceptedCommands: z.array(z.string().trim().min(1).max(400)).max(8).optional(),
@@ -250,7 +257,7 @@ function validateGeneratedExerciseSemantics(params: {
     }
   }
 
-  // Numerical coherence
+  // Numerical coherence + independent deterministic math verification
   if (format === 'numerical') {
     if (
       typeof parsed.expectedNumericValue !== 'number' ||
@@ -259,6 +266,20 @@ function validateGeneratedExerciseSemantics(params: {
       return {
         valid: false,
         reason: 'numerical exercise must include a finite expectedNumericValue.',
+      };
+    }
+    const mathCheck = verifyNumericalChallengeAnswer({
+      calculationExpression: parsed.calculationExpression,
+      expectedNumericValue: parsed.expectedNumericValue,
+      numericTolerance: parsed.numericTolerance ?? 0.01,
+      numericUnit: parsed.numericUnit,
+      roundingInstruction: parsed.roundingInstruction,
+      prompt: parsed.prompt,
+    });
+    if (!mathCheck.verified) {
+      return {
+        valid: false,
+        reason: mathCheck.errors.join(' | '),
       };
     }
   }
@@ -422,7 +443,7 @@ function getFormatGenerationInstructions(
     case 'multiple_select':
       return '- Include 4 to 5 plausible options with IDs "A", "B", "C", "D" (and optionally "E").\n- Include correctOptionIds with 2 or 3 option IDs.\n- Clearly state in instructions that multiple options apply.';
     case 'numerical':
-      return '- Provide a quantitative problem with an exact expectedNumericValue (finite number), numericTolerance (>= 0, e.g., 0.01 or 1% of answer), and numericUnit if applicable.\n- Ask the learner to provide the final numerical value cleanly.';
+      return '- Provide a quantitative problem with an explicit calculationExpression (pure arithmetic/math formula like "0.0049 / (0.0049 + 0.0199)" using numbers, +, -, *, /, ^, %, pi, e, sqrt, ln, log10, exp, round, comb, factorial), an exact expectedNumericValue matching that expression in the exact same scale/unit, numericTolerance (>= 0), numericUnit if applicable, and roundingInstruction if rounding applies.\n- Ask the learner to provide the final numerical value cleanly.';
     case 'mathematical_derivation':
       return '- Require step-by-step mathematical reasoning and justification of transformations.\n- Rubric criteria must award partial credit for valid setup, intermediate derivations, and final conclusion.';
     case 'code_writing':
@@ -488,6 +509,8 @@ const EXERCISE_RESPONSE_SCHEMA = {
     expectedNumericValue: { type: Type.NUMBER },
     numericTolerance: { type: Type.NUMBER },
     numericUnit: { type: Type.STRING },
+    calculationExpression: { type: Type.STRING },
+    roundingInstruction: { type: Type.STRING },
     terminalPrompt: { type: Type.STRING },
     starterCommand: { type: Type.STRING },
     acceptedCommands: { type: Type.ARRAY, items: { type: Type.STRING } },
@@ -766,6 +789,36 @@ export async function generateAdaptivePracticeExercise(params: {
         lastValidationError = codeValidation.errors.join('; ');
         continue;
       }
+      if (codeLanguage && normalized.starterCode) {
+        const ctxSubject = params.context.baseContext.subject;
+        const depAudit = auditCodeChallengeDependencies({
+          language: codeLanguage,
+          starterCode: normalized.starterCode,
+          referenceSolution: parsed.referenceSolution,
+          sandboxTestCode: parsed.sandboxTestCode,
+          targetSignature: normalized.targetSignature,
+          lessonContextText: `${ctxSubject} ${params.decision.targetCompetencyTitle} ${normalized.prompt}`,
+        });
+        if (!depAudit.valid) {
+          lastValidationError = depAudit.errors.join('; ');
+          continue;
+        }
+        if (parsed.sandboxTestCode?.trim()) {
+          const refVerify = await verifyExecutableCodeChallenge({
+            language: codeLanguage,
+            starterCode: normalized.starterCode,
+            referenceSolution: parsed.referenceSolution,
+            sandboxTestCode: parsed.sandboxTestCode,
+            targetSignature: normalized.targetSignature,
+            lessonContextText: `${ctxSubject} ${params.decision.targetCompetencyTitle} ${normalized.prompt}`,
+            prompt: normalized.prompt,
+          });
+          if (!refVerify.verified && refVerify.status !== 'unavailable_runtime') {
+            lastValidationError = refVerify.errors.join('; ');
+            continue;
+          }
+        }
+      }
     }
 
     return {
@@ -807,6 +860,12 @@ export async function generateAdaptivePracticeExercise(params: {
             expectedNumericValue: parsed.expectedNumericValue,
             numericTolerance: parsed.numericTolerance ?? 0.01,
             ...(parsed.numericUnit ? { numericUnit: parsed.numericUnit } : {}),
+            ...(parsed.roundingInstruction
+              ? { roundingInstruction: parsed.roundingInstruction }
+              : {}),
+            ...(parsed.calculationExpression
+              ? { calculationExpression: parsed.calculationExpression }
+              : {}),
           }
         : {}),
       ...(params.decision.format === 'terminal_command' &&

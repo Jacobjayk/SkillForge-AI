@@ -1222,6 +1222,9 @@ export function sanitizeExerciseForLearner(
     ...(exercise.noveltyNote ? { noveltyNote: exercise.noveltyNote } : {}),
     ...(exercise.options ? { options: exercise.options.map((o) => ({ ...o })) } : {}),
     ...(exercise.numericUnit ? { numericUnit: exercise.numericUnit } : {}),
+    ...(exercise.roundingInstruction
+      ? { roundingInstruction: exercise.roundingInstruction }
+      : {}),
     ...(exercise.terminalPrompt ? { terminalPrompt: exercise.terminalPrompt } : {}),
     ...(exercise.starterCommand ? { starterCommand: exercise.starterCommand } : {}),
     ...(exercise.sequenceItems
@@ -1577,6 +1580,12 @@ export function buildPracticeExerciseFromLessonExercise(params: {
           expectedNumericValue: exercise.expectedNumericValue,
           numericTolerance: exercise.numericTolerance ?? 0.01,
           ...(exercise.numericUnit ? { numericUnit: exercise.numericUnit } : {}),
+          ...(exercise.roundingInstruction
+            ? { roundingInstruction: exercise.roundingInstruction }
+            : {}),
+          ...(exercise.calculationExpression
+            ? { calculationExpression: exercise.calculationExpression }
+            : {}),
         }
       : {}),
     ...(inferredFormat === 'terminal_command'

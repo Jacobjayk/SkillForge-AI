@@ -22,6 +22,7 @@ import {
   validateGeneratedChallenge,
   validateStarterCodeSyntax,
 } from '../../adaptive/challengeContract';
+import { verifyExecutableCodeChallenge } from '../../adaptive/codeChallengeVerifier';
 import {
   isCliCommandLesson,
   isGenericPlaceholderExercise,
@@ -90,6 +91,8 @@ function preprocessEnrichedLesson(raw: unknown): unknown {
       'expectedNumericValue',
       'numericTolerance',
       'numericUnit',
+      'calculationExpression',
+      'roundingInstruction',
       'terminalPrompt',
       'acceptedCommands',
       'sequenceItems',
@@ -422,6 +425,8 @@ const RawEnrichedLessonSchema = z.object({
         expectedNumericValue: z.number().finite().optional(),
         numericTolerance: z.number().finite().min(0).optional(),
         numericUnit: z.string().trim().max(64).optional(),
+        calculationExpression: z.string().trim().max(500).optional(),
+        roundingInstruction: z.string().trim().max(200).optional(),
         terminalPrompt: z.string().trim().max(120).optional(),
         starterCommand: z.string().trim().max(400).optional(),
         acceptedCommands: z.array(z.string().trim().min(1).max(400)).max(8).optional(),
@@ -554,10 +559,10 @@ Pedagogical & Domain Standards:
    - Required fields by \`interactionType\` (omit unused optional fields — NEVER set them to \`null\`):
      * \`multiple_choice\` / \`multiple_select\`: provide 4 distinct \`options\` ([{id:"a",label:"..."},{id:"b",label:"..."},{id:"c",label:"..."},{id:"d",label:"..."}]), \`correctOptionIds\` (1 id for multiple_choice, 2-3 for multiple_select), \`explanation\`, and set \`starterCode: ""\`. Every distractor MUST be genuinely incorrect (never an alternative valid CLI flag ordering).
      * \`terminal_command\`: provide \`acceptedCommands\` (array of >= 1 valid CLI command equivalents, e.g. ["source .venv/bin/activate", ". .venv/bin/activate"] or ["docker build -t myapp:1.0 .", "docker build . -t myapp:1.0"]), optional \`terminalPrompt\` (e.g. "$"), \`explanation\`, and set \`starterCode: ""\`. Never use \`terminal_command\` for writing application source code.
-     * \`numerical\`: provide \`expectedNumericValue\` (number), \`numericTolerance\` (>= 0), optional \`numericUnit\`, \`explanation\`, and \`starterCode: ""\`.
+     * \`numerical\`: provide \`calculationExpression\` (REQUIRED pure mathematical arithmetic/function formula using only numbers, operators \`+ - * / ^\`, parentheses, \`%\`, \`pi\`, \`e\`, and standard math functions like \`sqrt\`, \`ln\`, \`log10\`, \`exp\`, \`round\`, \`comb\`, \`factorial\` — e.g. \`"0.0049 / (0.0049 + 0.0199)"\` or \`"((120 - 80) / 80) * 100"\` — whose exact result matches \`expectedNumericValue\` in the exact same scale/unit!), \`expectedNumericValue\` (number), \`numericTolerance\` (>= 0), optional \`numericUnit\`, optional \`roundingInstruction\` (e.g. \`"Round to 4 decimal places"\`), \`explanation\`, and \`starterCode: ""\`.
      * \`sequence\`: provide 3-6 \`sequenceItems\` ([{id:"s1",label:"..."}, ...]) and \`correctSequenceIds\` in exact valid execution order, plus \`starterCode: ""\`.
      * \`scenario\` / \`short_text\` / \`structured_response\`: provide \`scenarioContext\` (for scenario), >= 2 measurable \`acceptanceCriteria\`, \`referenceSolution\`, \`explanation\`, and \`starterCode: ""\`.
-     * \`code_editor\` / \`debugging\`: provide clean minimal \`starterCode\` with \`# TODO:\` / \`// TODO:\` comments on the exact indented lines to implement/fix, domain-accurate \`targetSignature\`, 2-3 concrete testable \`expectedExamples\` ({input, output} — NEVER prose descriptions like "HTML page containing..." or "instance with provided values", and NEVER undeclared test variables like "client.get(...)"), a self-contained \`sandboxTestCode\` harness (\`from solution import ...\` + \`TESTS = [("test name", lambda: ...)]\` or \`def test_<name>(): ...\` / \`async def test_<name>(): ...\`, no eval/exec/__import__/subprocess), and \`referenceSolution\`.
+     * \`code_editor\` / \`debugging\`: provide clean minimal \`starterCode\` with \`# TODO:\` / \`// TODO:\` comments on the exact indented lines to implement/fix, domain-accurate \`targetSignature\`, 2-3 concrete testable \`expectedExamples\` ({input, output} — NEVER prose descriptions like "HTML page containing..." or "instance with provided values", and NEVER undeclared test variables like "client.get(...)"), a self-contained \`sandboxTestCode\` harness (\`from solution import ...\` + \`TESTS = [("test name", lambda: ...)]\` or \`def test_<name>(): ...\` / \`async def test_<name>(): ...\`, no eval/exec/__import__/subprocess), and a complete \`referenceSolution\` that passes every test in \`sandboxTestCode\`. RUNTIME DEPENDENCY RULE: For Python, use ONLY Python standard library modules (\`asyncio\`, \`json\`, \`math\`, \`datetime\`, \`re\`, etc.) unless the lesson specifically requires an installed third-party package (\`pydantic\`, \`fastapi\`, \`httpx\`, \`numpy\`, \`scipy\`). NEVER import unnecessary or unavailable packages like \`aiohttp\`, \`pandas\`, or \`torch\`.
    - Include EXACTLY 1 focused, high-craft exercise (\`exercises\` array of length 1) with 2-3 progressive \`hints\` that directly help solve the chosen \`interactionType\` — always include top-level \`summary\` and \`acceptanceCriteria\`.`;
 
   const prevContext =
@@ -738,6 +743,8 @@ Pedagogical & Domain Standards:
                     expectedNumericValue: { type: Type.NUMBER },
                     numericTolerance: { type: Type.NUMBER },
                     numericUnit: { type: Type.STRING },
+                    calculationExpression: { type: Type.STRING },
+                    roundingInstruction: { type: Type.STRING },
                     terminalPrompt: { type: Type.STRING },
                     starterCommand: { type: Type.STRING },
                     acceptedCommands: {
@@ -801,7 +808,7 @@ Pedagogical & Domain Standards:
         },
       })
     ),
-    semanticValidate: (data) => {
+    semanticValidate: async (data) => {
       const nodeIds = new Set(data.diagram.nodes.map((n) => n.id));
       const labelToId = new Map(
         data.diagram.nodes.map((n) => [n.label.toLowerCase(), n.id])
@@ -858,6 +865,9 @@ Pedagogical & Domain Standards:
           expectedNumericValue: primary.expectedNumericValue,
           numericTolerance: primary.numericTolerance,
           numericUnit: primary.numericUnit,
+          calculationExpression: primary.calculationExpression,
+          roundingInstruction: primary.roundingInstruction,
+          requireVerifiedExpression: primary.interactionType === 'numerical',
           terminalPrompt: primary.terminalPrompt,
           acceptedCommands: primary.acceptedCommands,
           sequenceItems: primary.sequenceItems,
@@ -886,6 +896,43 @@ Pedagogical & Domain Standards:
         });
         if (!challengeCheck.valid) {
           return `exercises[0] failed challenge validation: ${challengeCheck.errors.join(' | ')}`;
+        }
+        if (
+          primary.interactionType === 'code_editor' ||
+          primary.interactionType === 'debugging'
+        ) {
+          const rawLang = (primary.language || 'python').trim().toLowerCase();
+          const labLang: LabLanguage =
+            rawLang === 'typescript' || rawLang === 'ts'
+              ? 'typescript'
+              : rawLang === 'javascript' || rawLang === 'js'
+                ? 'javascript'
+                : rawLang === 'go'
+                  ? 'go'
+                  : rawLang === 'csharp' || rawLang === 'c#'
+                    ? 'csharp'
+                    : 'python';
+          const repairedStarter = repairStarterCode(primary.starterCode ?? '', labLang);
+          const repairedRef = primary.referenceSolution
+            ? repairStarterCode(primary.referenceSolution, labLang)
+            : undefined;
+          const codeVerify = await verifyExecutableCodeChallenge({
+            language: labLang,
+            starterCode: repairedStarter,
+            referenceSolution: repairedRef,
+            sandboxTestCode: primary.sandboxTestCode,
+            targetSignature: primary.targetSignature,
+            lessonContextText: [
+              params.learningPath.subject,
+              params.lesson.title,
+              ...params.lesson.objectives.map((o) => `${o.statement} ${o.measurableCriteria}`),
+              primary.prompt,
+            ].join(' '),
+            prompt: primary.prompt,
+          });
+          if (!codeVerify.verified && codeVerify.status !== 'unavailable_runtime') {
+            return `exercises[0] failed executable verification (${codeVerify.status}): ${codeVerify.errors.join(' | ')}`;
+          }
         }
       }
       return null;
@@ -1071,6 +1118,12 @@ Pedagogical & Domain Standards:
             expectedNumericValue: exe.expectedNumericValue,
             numericTolerance: exe.numericTolerance ?? 0.01,
             ...(exe.numericUnit?.trim() ? { numericUnit: exe.numericUnit.trim() } : {}),
+            ...(exe.roundingInstruction?.trim()
+              ? { roundingInstruction: exe.roundingInstruction.trim() }
+              : {}),
+            ...(exe.calculationExpression?.trim()
+              ? { calculationExpression: exe.calculationExpression.trim() }
+              : {}),
           }
         : {}),
       ...(interactionType === 'terminal_command'

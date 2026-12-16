@@ -226,6 +226,7 @@ export interface PublicLessonExercise {
   responseFormat?: PracticeExerciseFormat;
   options?: PracticeExerciseOption[];
   numericUnit?: string;
+  roundingInstruction?: string;
   terminalPrompt?: string;
   starterCommand?: string;
   sequenceItems?: PracticeExerciseOption[];
@@ -249,6 +250,7 @@ export interface Exercise extends PublicLessonExercise {
   correctOptionIds?: string[];
   expectedNumericValue?: number;
   numericTolerance?: number;
+  calculationExpression?: string;
   acceptedCommands?: string[];
   requiredCommandTokens?: string[];
   simulatedStdout?: string;
@@ -1726,6 +1728,7 @@ export interface PracticeExerciseFull {
   noveltyNote?: string;
   options?: PracticeExerciseOption[];
   numericUnit?: string;
+  roundingInstruction?: string;
   terminalPrompt?: string;
   starterCommand?: string;
   sequenceItems?: PracticeExerciseOption[];
@@ -1744,6 +1747,7 @@ export interface PracticeExerciseFull {
   correctOptionIds?: string[];
   expectedNumericValue?: number;
   numericTolerance?: number;
+  calculationExpression?: string;
   acceptedCommands?: string[];
   requiredCommandTokens?: string[];
   simulatedStdout?: string;
@@ -1778,6 +1782,7 @@ export interface PracticeExercisePublic {
   noveltyNote?: string;
   options?: PracticeExerciseOption[];
   numericUnit?: string;
+  roundingInstruction?: string;
   terminalPrompt?: string;
   starterCommand?: string;
   sequenceItems?: PracticeExerciseOption[];
@@ -2194,6 +2199,7 @@ export interface AssessmentItemFull {
   requiresTransferNovelty: boolean;
   options?: PracticeExerciseOption[];
   numericUnit?: string;
+  roundingInstruction?: string;
   starterCode?: string;
   codeLanguage?: LabLanguage;
   hints?: PracticeExerciseHint[];
@@ -2201,6 +2207,7 @@ export interface AssessmentItemFull {
   correctOptionIds?: string[];
   expectedNumericValue?: number;
   numericTolerance?: number;
+  calculationExpression?: string;
   expectedAnswer: string;
   rubricCriteria: PracticeRubricCriterion[];
   partialCreditGuidance: string;
@@ -2235,6 +2242,7 @@ export interface AssessmentItemPublic {
   requiresTransferNovelty: boolean;
   options?: PracticeExerciseOption[];
   numericUnit?: string;
+  roundingInstruction?: string;
   starterCode?: string;
   codeLanguage?: LabLanguage;
   entryFileName?: string;

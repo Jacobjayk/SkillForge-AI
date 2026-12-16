@@ -140,6 +140,7 @@ function createStatefulMockPracticeAi() {
                 expectedNumericValue: 42.5,
                 numericTolerance: 0.5,
                 numericUnit: 'ms',
+                calculationExpression: '85 / 2',
               }),
             };
           }
@@ -150,6 +151,7 @@ function createStatefulMockPracticeAi() {
                 ...base,
                 codeLanguage: 'javascript',
                 starterCode: 'function isolate(x) { return x; }\nmodule.exports = { isolate };',
+                referenceSolution: `/* ${base.referenceSolution} */\nfunction isolate(x) { return x * 2; }\nmodule.exports = { isolate };`,
                 sandboxTestCode: `/* ${SECRET_TEST_HARNESS_MARKER} */\nconst assert = require('assert');\nconst { isolate } = require('./solution.js');\nconst tests = [{ name: 'isolates', fn: () => assert.strictEqual(isolate(2), 4) }];`,
               }),
             };

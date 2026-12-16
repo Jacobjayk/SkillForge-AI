@@ -1003,7 +1003,14 @@ function hasTopLevelPythonAssertion(code: string): boolean {
   let currentDefName: string | null = null;
   let hasDirectTopAssert = false;
   const defsWithAssert = new Set<string>();
-  const mainCalledNames = new Set<string>();
+  const defCallGraph = new Map<string, Set<string>>();
+  const topLevelCalledNames = new Set<string>();
+
+  const recordCalls = (target: Set<string>, snippet: string) => {
+    for (const m of snippet.matchAll(/\b([A-Za-z_][A-Za-z0-9_]*)\s*\(/g)) {
+      target.add(m[1]);
+    }
+  };
 
   for (const rawLine of lines) {
     const trimmed = rawLine.trim();
@@ -1012,15 +1019,19 @@ function hasTopLevelPythonAssertion(code: string): boolean {
 
     if (indent === 0) {
       currentDefName = null;
-      const defMatch = trimmed.match(/^def\s+([A-Za-z_][A-Za-z0-9_]*)\s*\(/);
+      const defMatch = trimmed.match(/^(?:async\s+)?def\s+([A-Za-z_][A-Za-z0-9_]*)\s*\(/);
       if (defMatch) {
         blockType = 'def';
         currentDefName = defMatch[1];
+        if (!defCallGraph.has(currentDefName)) {
+          defCallGraph.set(currentDefName, new Set());
+        }
         const colonIdx = trimmed.indexOf(':');
         const inlineBody = colonIdx >= 0 ? trimmed.slice(colonIdx + 1).trim() : '';
         if (/^assert\b/.test(inlineBody)) {
           defsWithAssert.add(currentDefName);
         }
+        recordCalls(defCallGraph.get(currentDefName)!, inlineBody);
         continue;
       }
       if (/^class\s+/.test(trimmed)) {
@@ -1034,9 +1045,7 @@ function hasTopLevelPythonAssertion(code: string): boolean {
         if (/^assert\b/.test(inlineBody)) {
           hasDirectTopAssert = true;
         }
-        for (const m of inlineBody.matchAll(/\b([A-Za-z_][A-Za-z0-9_]*)\s*\(/g)) {
-          mainCalledNames.add(m[1]);
-        }
+        recordCalls(topLevelCalledNames, inlineBody);
         continue;
       }
       if (/^(?:for|while|with|if|try|elif|else|except|finally)\b/.test(trimmed)) {
@@ -1046,12 +1055,14 @@ function hasTopLevelPythonAssertion(code: string): boolean {
         if (/^assert\b/.test(inlineBody)) {
           hasDirectTopAssert = true;
         }
+        recordCalls(topLevelCalledNames, inlineBody);
         continue;
       }
       blockType = 'none';
       if (/^assert\b/.test(trimmed)) {
         hasDirectTopAssert = true;
       }
+      recordCalls(topLevelCalledNames, trimmed);
       continue;
     }
 
@@ -1059,24 +1070,38 @@ function hasTopLevelPythonAssertion(code: string): boolean {
       if (/^assert\b/.test(trimmed)) {
         defsWithAssert.add(currentDefName);
       }
+      recordCalls(defCallGraph.get(currentDefName)!, trimmed);
     } else if (blockType === 'main') {
       if (/^assert\b/.test(trimmed)) {
         hasDirectTopAssert = true;
       }
-      for (const m of trimmed.matchAll(/\b([A-Za-z_][A-Za-z0-9_]*)\s*\(/g)) {
-        mainCalledNames.add(m[1]);
-      }
+      recordCalls(topLevelCalledNames, trimmed);
     } else if (blockType === 'compound') {
       if (/^assert\b/.test(trimmed)) {
         hasDirectTopAssert = true;
       }
+      recordCalls(topLevelCalledNames, trimmed);
     }
   }
 
-  return (
-    hasDirectTopAssert ||
-    Array.from(mainCalledNames).some((fn) => defsWithAssert.has(fn))
-  );
+  if (hasDirectTopAssert) return true;
+
+  // Transitive reachability: e.g. if __name__ == "__main__": asyncio.run(main()) -> await _test_two() -> assert
+  const visited = new Set<string>();
+  const queue = Array.from(topLevelCalledNames);
+  while (queue.length > 0) {
+    const fn = queue.shift()!;
+    if (visited.has(fn)) continue;
+    visited.add(fn);
+    if (defsWithAssert.has(fn)) return true;
+    const callees = defCallGraph.get(fn);
+    if (callees) {
+      for (const callee of callees) {
+        if (!visited.has(callee)) queue.push(callee);
+      }
+    }
+  }
+  return false;
 }
 
 function hasTopLevelJsAssertion(code: string): boolean {
@@ -1460,10 +1485,14 @@ else:
     _sf_runnable_tests = _sf_collected
 
 results = []
+import inspect as _sf_inspect
 for name, fn in _sf_runnable_tests:
     t0 = time.monotonic()
     try:
         meta = fn()
+        if _sf_inspect.iscoroutine(meta):
+            import asyncio as _sf_asyncio
+            meta = _sf_asyncio.run(meta)
         entry = {
             "name": name,
             "passed": True,

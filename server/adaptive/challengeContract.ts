@@ -132,16 +132,66 @@ export function repairStarterCode(
   });
   repaired = lines.join('\n');
 
-  if (language === 'python' && repaired.includes('datetime.utcnow()')) {
-    repaired = repaired.replace(/datetime\.utcnow\(\)/g, 'datetime.now(timezone.utc)');
-    if (
-      /from datetime import datetime\b/.test(repaired) &&
-      !/from datetime import [^\n]*timezone\b/.test(repaired)
-    ) {
-      repaired = repaired.replace(
-        /from datetime import datetime\b/,
-        'from datetime import datetime, timezone'
-      );
+  if (language === 'python') {
+    // Mechanical repair: if a Python class/def header has ONLY indented # comments
+    // in its body (common LLM scaffold omission), append an indented `pass` so it
+    // parses cleanly without altering genuine syntax errors or empty broken headers.
+    const pyLines = repaired.split('\n');
+    const outLines: string[] = [];
+    const blockHeaderRe = /^(\s*)(?:async\s+def|def|class)\s+[A-Za-z_][A-Za-z0-9_]*[^#\n]*:\s*(?:#.*)?$/;
+    let i = 0;
+    while (i < pyLines.length) {
+      const line = pyLines[i];
+      outLines.push(line);
+      const headerMatch = line.match(blockHeaderRe);
+      if (headerMatch) {
+        const headerIndent = headerMatch[1].length;
+        let j = i + 1;
+        let lastCommentIdx = -1;
+        let commentIndent = headerMatch[1] + '    ';
+        let hasExecutableStmt = false;
+        while (j < pyLines.length) {
+          const nextLine = pyLines[j];
+          const trimmed = nextLine.trim();
+          if (!trimmed) {
+            j += 1;
+            continue;
+          }
+          const nextIndent = nextLine.length - nextLine.trimStart().length;
+          if (nextIndent <= headerIndent) break;
+          if (trimmed.startsWith('#')) {
+            lastCommentIdx = j;
+            commentIndent = nextLine.slice(0, nextIndent);
+          } else {
+            hasExecutableStmt = true;
+            break;
+          }
+          j += 1;
+        }
+        if (!hasExecutableStmt && lastCommentIdx >= i + 1) {
+          for (let k = i + 1; k <= lastCommentIdx; k++) {
+            outLines.push(pyLines[k]);
+          }
+          outLines.push(`${commentIndent}pass`);
+          i = lastCommentIdx + 1;
+          continue;
+        }
+      }
+      i += 1;
+    }
+    repaired = outLines.join('\n');
+
+    if (repaired.includes('datetime.utcnow()')) {
+      repaired = repaired.replace(/datetime\.utcnow\(\)/g, 'datetime.now(timezone.utc)');
+      if (
+        /from datetime import datetime\b/.test(repaired) &&
+        !/from datetime import [^\n]*timezone\b/.test(repaired)
+      ) {
+        repaired = repaired.replace(
+          /from datetime import datetime\b/,
+          'from datetime import datetime, timezone'
+        );
+      }
     }
   }
 

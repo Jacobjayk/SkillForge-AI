@@ -77,6 +77,29 @@ function preprocessEnrichedLesson(raw: unknown): unknown {
     if (!item || typeof item !== 'object' || Array.isArray(item)) return item;
     const ex = { ...(item as Record<string, unknown>) };
 
+    // Strip explicit `null` values emitted by OpenAI-compatible models for unused optional fields
+    for (const optKey of [
+      'scenarioContext',
+      'targetSignature',
+      'expectedExamples',
+      'sandboxTestCode',
+      'referenceSolution',
+      'explanation',
+      'options',
+      'correctOptionIds',
+      'expectedNumericValue',
+      'numericTolerance',
+      'numericUnit',
+      'terminalPrompt',
+      'acceptedCommands',
+      'sequenceItems',
+      'correctSequenceIds',
+    ]) {
+      if (ex[optKey] === null) {
+        delete ex[optKey];
+      }
+    }
+
     const rawTitle =
       typeof ex.title === 'string' && ex.title.trim()
         ? ex.title.trim()
@@ -479,17 +502,22 @@ CORE AUTHORING RULES (CRITICAL):
   * Core Syntax / Keywords / Key Primitives (short rule + inline code)
   * When comparing 2-3 core primitives or variants (e.g., \`def\` vs \`async def\`, \`Task\` vs \`Task<T>\`, \`Query\` vs \`Path\`), include a clean 2-3 row markdown table.
 - ALIGN 100% WITH THE CHALLENGE: Every single concept, import, parameter, decorator, and return shape required by the lesson's exercise MUST be taught and demonstrated in the examples BEFORE the learner attempts the task.
-- NEVER paste starter code inside \`exercise.prompt\` — put starter code ONLY in \`starterCode\`.
+${
+  nonCodeFormat
+    ? `- NEVER paste code or artificial starter-code stubs into \`exercise.prompt\` or \`starterCode\` (keep \`starterCode: ""\`).
+- Emit atomic single-line \`acceptanceCriteria\` array items (one check per array element, never cram multiple \`- \` bullets into one string).`
+    : `- NEVER paste starter code inside \`exercise.prompt\` — put starter code ONLY in \`starterCode\`.
 - LESSON-SPECIFIC & CLEAN STARTER CODE RULES:
   * Every coding exercise MUST be specific to THIS lesson's title — zero unrelated imports (do NOT import unused HTTPException/BaseModel/Field), classes, or generic placeholder TODOs like "Solution meets all functional and validation requirements".
   * Follow DomeTrain-style clean starter code: place each \`# TODO: ...\` or \`// TODO: ...\` comment **directly on the exact indented line inside the specific function, method, class, or route body where the learner writes that code** — never put one vague comment at the top of a stub function like \`def apply_...(data):\`.
   * Example of exact-line TODO placement in \`starterCode\`:
     from pydantic import BaseModel\\n\\nclass ItemPayload(BaseModel):\\n    # TODO: Add required name: str field\\n    # TODO: Add optional tags: list[str] defaulting to []\\n    pass
-  * Every TODO inside \`starterCode\` MUST be a valid single-line language comment (\`# TODO: ...\` or \`// TODO: ...\`). NEVER place raw multiline prose or \`- \` bullet lines outside comments!
+  * Every TODO inside \`starterCode\` MUST be a valid single-line language comment (\`# TODO: ...\` or \`// TODO: ...\`). ALWAYS include \`pass\` inside comment-only Python class/function bodies so the file compiles cleanly! NEVER place raw multiline prose or \`- \` bullet lines outside comments!
   * Starter code MUST parse/compile cleanly with valid indentation and exact function/route/class signatures matching the task.
   * Use modern \`datetime.now(timezone.utc)\` in Python (never deprecated \`datetime.utcnow()\`).
   * Emit atomic single-line \`acceptanceCriteria\` array items (one check per array element, never cram multiple \`- \` bullets into one string).
-  * Include explicit \`targetSignature\`, 2 concrete \`expectedExamples\` (\`input\` and \`output\`), and a complete server-private \`referenceSolution\` for coding challenges.
+  * Include explicit \`targetSignature\`, 2 concrete \`expectedExamples\` (\`input\` and \`output\` using concrete literal values, NEVER prose like "instance with provided values"), and a complete server-private \`referenceSolution\` for coding challenges.`
+}
 - VALID JSON OUTPUT: Emit standard JSON strings (never double-escape newlines as literal \`\\\\n\` inside code blocks).
 
 Pedagogical & Domain Standards:
@@ -509,24 +537,27 @@ Pedagogical & Domain Standards:
        ? 'This is a REAL-WORLD SETUP lesson (installing tools/packages, initializing a project, or authenticating a CLI/account). Provide 2-3 clear, copy-pasteable terminal/config examples (with `language: "bash"`, `# comment` on each line, and the expected terminal output to look for so the learner can verify it worked on their own machine).'
        : isCliLesson
          ? 'This is a CLI / TERMINAL COMMAND lesson (such as `git` or `curl`). Provide 2-3 short, well-commented `bash` command examples showing the exact flags, arguments, and expected output — do NOT generate unrelated Python boilerplate.'
+         : isNonProgramming
+           ? 'This is a NON-PROGRAMMING subject. NEVER use `"python"`, `"javascript"`, `"typescript"`, `"java"`, `"csharp"`, `"go"`, or `"rust"` as `codeExamples[].language` and NEVER write application source code. Set `language: "markdown"` or `"text"` and provide 2-3 worked domain examples (step-by-step mathematical derivations, decision frameworks, primary vs secondary source excerpts, or structured checklists) progressing from simplest to real-world.'
          : nonCodeFormat
-         ? 'This is NOT a generic coding lesson. Do NOT write Python/JS/Java application boilerplate. Provide 2-3 small, scannable, well-commented examples (system contracts, diagnostic commands, YAML/config snippets, or worked step-by-step calculations) progressing from simplest to real-world.'
+         ? 'This is NOT a generic coding lesson. Do NOT write Python/JS/Java application boilerplate. Provide 2-3 small, scannable, well-commented examples (HTTP request/response traces, system contracts, diagnostic commands, YAML/config snippets, or worked step-by-step calculations) progressing from simplest to real-world.'
          : 'Provide 2 to 4 progressive, bite-sized codeExamples (4-10 lines EACH — NEVER one giant uncommented dump):\n   * Example 1: Smallest working building block (creating/defining it, with crisp inline comments).\n   * Example 2: Key option, parameter, or contrast (e.g., synchronous vs asynchronous, or adding type validation).\n   * Example 3: Common real-world pattern or error handling in action.\n   Keep each example explanation to 1-2 direct sentences.'
    }
 3. Structural Flow Diagram:
    - Provide 3-5 clear nodes with short unique IDs (n1, n2, n3...) and edges whose from/to strictly reference those exact node IDs.
 4. Objective-Driven Challenge Interaction Selection (CRITICAL):
    - Recommended interactionType for THIS lesson objective: "${objectiveProfile.recommendedInteractionType}" (Allowed: ${objectiveProfile.allowedInteractionTypes.join(', ')}). Rationale: ${objectiveProfile.rationale}
+   - STRONGLY PREFER \`interactionType: "${objectiveProfile.recommendedInteractionType}"\` (especially \`terminal_command\` for CLI command tasks and \`numerical\` for quantitative math calculations — do NOT lazily fall back to \`multiple_choice\` when \`terminal_command\`, \`numerical\`, \`sequence\`, or \`scenario\` directly tests the skill).
    - Explicitly declare \`interactionType\` on \`exercises[0]\` as one of: ${objectiveProfile.allowedInteractionTypes.join(', ')}.
    - NEVER force a Python/JS code_editor IDE onto non-coding tasks (such as virtual environment creation/activation, pip/npm installation, CLI usage, or conceptual protocol questions). NEVER invent artificial functions like \`def verify_...(data):\`.
    - When teaching virtual environments (\`venv\`), explicitly distinguish Unix/macOS activation (\`source .venv/bin/activate\`) from Windows activation (\`.venv\\Scripts\\activate\` in CMD / \`.venv\\Scripts\\Activate.ps1\` in PowerShell).
-   - Required fields by \`interactionType\`:
-     * \`multiple_choice\` / \`multiple_select\`: provide 4 distinct \`options\` ([{id:"a",label:"..."},{id:"b",label:"..."},{id:"c",label:"..."},{id:"d",label:"..."}]), \`correctOptionIds\` (1 id for multiple_choice, 2-3 for multiple_select), \`explanation\`, and set \`starterCode: ""\`.
-     * \`terminal_command\`: provide \`acceptedCommands\` (array of >= 1 valid CLI command equivalents, e.g. ["source .venv/bin/activate", ". .venv/bin/activate"] or ["curl -i http://localhost:8000/hello"]), optional \`terminalPrompt\` (e.g. "$"), \`explanation\`, and set \`starterCode: ""\`. Never use \`terminal_command\` for writing application source code.
+   - Required fields by \`interactionType\` (omit unused optional fields — NEVER set them to \`null\`):
+     * \`multiple_choice\` / \`multiple_select\`: provide 4 distinct \`options\` ([{id:"a",label:"..."},{id:"b",label:"..."},{id:"c",label:"..."},{id:"d",label:"..."}]), \`correctOptionIds\` (1 id for multiple_choice, 2-3 for multiple_select), \`explanation\`, and set \`starterCode: ""\`. Every distractor MUST be genuinely incorrect (never an alternative valid CLI flag ordering).
+     * \`terminal_command\`: provide \`acceptedCommands\` (array of >= 1 valid CLI command equivalents, e.g. ["source .venv/bin/activate", ". .venv/bin/activate"] or ["docker build -t myapp:1.0 .", "docker build . -t myapp:1.0"]), optional \`terminalPrompt\` (e.g. "$"), \`explanation\`, and set \`starterCode: ""\`. Never use \`terminal_command\` for writing application source code.
      * \`numerical\`: provide \`expectedNumericValue\` (number), \`numericTolerance\` (>= 0), optional \`numericUnit\`, \`explanation\`, and \`starterCode: ""\`.
      * \`sequence\`: provide 3-6 \`sequenceItems\` ([{id:"s1",label:"..."}, ...]) and \`correctSequenceIds\` in exact valid execution order, plus \`starterCode: ""\`.
      * \`scenario\` / \`short_text\` / \`structured_response\`: provide \`scenarioContext\` (for scenario), >= 2 measurable \`acceptanceCriteria\`, \`referenceSolution\`, \`explanation\`, and \`starterCode: ""\`.
-     * \`code_editor\` / \`debugging\`: provide clean minimal \`starterCode\` with \`# TODO:\` / \`// TODO:\` comments on the exact indented lines to implement/fix, domain-accurate \`targetSignature\`, 2-3 concrete testable \`expectedExamples\` ({input, output} — NEVER prose descriptions like "HTML page containing..." or undeclared test variables like "client.get(...)"), a self-contained \`sandboxTestCode\` harness (\`from solution import ...\` + \`TESTS = [("test name", lambda: ...)]\` or \`def test_<name>(): ...\`, no eval/exec/__import__/subprocess), and \`referenceSolution\`.
+     * \`code_editor\` / \`debugging\`: provide clean minimal \`starterCode\` with \`# TODO:\` / \`// TODO:\` comments on the exact indented lines to implement/fix, domain-accurate \`targetSignature\`, 2-3 concrete testable \`expectedExamples\` ({input, output} — NEVER prose descriptions like "HTML page containing..." or "instance with provided values", and NEVER undeclared test variables like "client.get(...)"), a self-contained \`sandboxTestCode\` harness (\`from solution import ...\` + \`TESTS = [("test name", lambda: ...)]\` or \`def test_<name>(): ...\` / \`async def test_<name>(): ...\`, no eval/exec/__import__/subprocess), and \`referenceSolution\`.
    - Include EXACTLY 1 focused, high-craft exercise (\`exercises\` array of length 1) with 2-3 progressive \`hints\` that directly help solve the chosen \`interactionType\` — always include top-level \`summary\` and \`acceptanceCriteria\`.`;
 
   const prevContext =
@@ -786,6 +817,32 @@ Pedagogical & Domain Standards:
       });
       if (!hasValidEdge) {
         return 'diagram.edges must reference valid node IDs from diagram.nodes.';
+      }
+      if (isNonProgramming) {
+        const bannedCodeLangs = new Set([
+          'python',
+          'py',
+          'javascript',
+          'js',
+          'typescript',
+          'ts',
+          'java',
+          'csharp',
+          'c#',
+          'go',
+          'golang',
+          'rust',
+          'cpp',
+          'c++',
+          'ruby',
+          'php',
+        ]);
+        const badExample = (data.codeExamples ?? []).find((ex) =>
+          bannedCodeLangs.has((ex.language ?? '').trim().toLowerCase())
+        );
+        if (badExample) {
+          return `Non-programming subject "${params.learningPath.subject}" must not emit "${badExample.language}" codeExamples ("${badExample.title}"). Use language: "markdown" or "text" for worked derivations, frameworks, or domain excerpts.`;
+        }
       }
       const primary = data.exercises[0];
       if (primary) {

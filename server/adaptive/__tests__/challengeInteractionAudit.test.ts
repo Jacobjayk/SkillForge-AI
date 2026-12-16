@@ -16,9 +16,12 @@ import {
   resolveChallengeInteractionType,
 } from '../../../shared/challengeUtils';
 import {
+  repairStarterCode,
   toPublicLessonExercise,
   validateGeneratedChallenge,
+  validateStarterCodeSyntax,
 } from '../challengeContract';
+import { executePracticeCodeInSandbox } from '../../labs/sandboxRunner';
 import {
   buildPracticeExerciseFromLessonExercise,
   mapPracticeAttemptToEvidenceSpec,
@@ -711,11 +714,15 @@ test('Grading, sanitization, and Phase 4.0 evidence provenance work accurately f
     attemptId: 'att-term-1',
   });
   assert.equal(termEvidence.shouldRecord, true);
+  assert.equal(termEvidence.sourceType, 'exercise');
   assert.equal(termEvidence.verificationType, 'deterministic');
-  assert.equal(termEvidence.dimension, 'practical_implementation');
+  assert.equal(termEvidence.evidenceScope, 'objective_only');
+  assert.equal(termEvidence.dimension, 'conceptual_understanding');
+  assert.match(termEvidence.reason, /simulated terminal command|no real shell executed/i);
+  assert.match(termEvidence.summary, /simulated terminal command|no real shell executed/i);
 
-  // Verify single pass does NOT automatically grant Phase 4.0 mastery
-  const singlePassProjection = projectKnowledgeNode({
+  // Verify repeated simulated terminal passes stay strictly objective_only (confidence <= 65, never independent mastery)
+  const repeatedTermProjection = projectKnowledgeNode({
     competency: {
       id: 'comp-env',
       learningPathId: 'lp-1',
@@ -740,13 +747,43 @@ test('Grading, sanitization, and Phase 4.0 evidence provenance work accurately f
         dimension: termEvidence.dimension,
         createdAt: '2026-12-15T10:00:00Z',
       },
+      {
+        id: 'ev-term-2',
+        competencyId: 'comp-env',
+        sourceType: termEvidence.sourceType,
+        sourceId: 'att-term-2',
+        verificationType: termEvidence.verificationType,
+        score: 100,
+        passed: true,
+        assisted: false,
+        evidenceScope: termEvidence.evidenceScope,
+        dimension: termEvidence.dimension,
+        createdAt: '2026-12-15T10:02:00Z',
+      },
+      {
+        id: 'ev-term-3',
+        competencyId: 'comp-env',
+        sourceType: termEvidence.sourceType,
+        sourceId: 'att-term-3',
+        verificationType: termEvidence.verificationType,
+        score: 100,
+        passed: true,
+        assisted: false,
+        evidenceScope: termEvidence.evidenceScope,
+        dimension: termEvidence.dimension,
+        createdAt: '2026-12-15T10:04:00Z',
+      },
     ],
     nowIso: '2026-12-15T10:05:00Z',
   });
-  assert.notEqual(
-    singlePassProjection.proficiency,
-    'mastered',
-    'A single challenge completion must never automatically grant mastery'
+  assert.ok(
+    repeatedTermProjection.confidenceScore <= 65,
+    `Simulated terminal commands must cap confidence at <= 65, got ${repeatedTermProjection.confidenceScore}`
+  );
+  assert.equal(
+    repeatedTermProjection.proficiency,
+    'practising',
+    'Simulated terminal commands alone must never promote past practising to demonstrated_independently or mastered'
   );
 
   // 2. Sequence ordering grading & public shuffling
@@ -1159,4 +1196,318 @@ test('Curriculum generation never synthesizes artificial def apply_* Python stub
     undefined,
     'Unexpanded outline placeholders must never have synthesized def apply_* / async def using(data) stubs'
   );
+});
+
+test('repairStarterCode mechanically appends pass to comment-only Python class/def TODO skeletons while still rejecting genuine syntax errors', () => {
+  const pydanticCommentOnly = [
+    'from pydantic import BaseModel, Field',
+    '',
+    'class InferenceRequest(BaseModel):',
+    '    # TODO: Add prompt: str field',
+    '    # TODO: Add max_tokens: int = Field(128, ge=1, le=1024)',
+  ].join('\n');
+
+  const repaired = repairStarterCode(pydanticCommentOnly, 'python');
+  assert.match(repaired, /\n    pass(?:\n|$)/);
+  const syntaxOk = validateStarterCodeSyntax(repaired, 'python');
+  assert.equal(syntaxOk.valid, true, `Repaired class skeleton must parse: ${syntaxOk.errors.join('; ')}`);
+
+  // Genuine syntax errors MUST still be rejected (unclosed string, empty header with no body, missing colon)
+  const unclosedString = 'def greet() -> str:\n    return "unterminated\n';
+  assert.equal(validateStarterCodeSyntax(repairStarterCode(unclosedString, 'python'), 'python').valid, false);
+
+  const emptyDefNoComments = 'def broken():\n';
+  assert.equal(validateStarterCodeSyntax(repairStarterCode(emptyDefNoComments, 'python'), 'python').valid, false);
+
+  const missingColon = 'class Broken(BaseModel)\n    pass\n';
+  assert.equal(validateStarterCodeSyntax(repairStarterCode(missingColon, 'python'), 'python').valid, false);
+});
+
+test('Python sandbox runner executes async def test_* and transitive if __name__ == "__main__": asyncio.run(main()) harnesses', async () => {
+  const validLearnerCode = [
+    'import asyncio',
+    'async def fetch(url: str) -> str:',
+    '    await asyncio.sleep(0.01)',
+    '    return f"data from {url}"',
+    'async def fetch_all(urls: list[str]) -> list[str]:',
+    '    return await asyncio.gather(*(fetch(u) for u in urls))',
+  ].join('\n');
+
+  // Pattern A: exact pattern produced by live LLM (async helpers invoked via if __name__ == "__main__": asyncio.run(main()))
+  const mainAsyncHarness = [
+    'import asyncio',
+    'from solution import fetch_all',
+    'async def _test_two():',
+    '    res = await fetch_all(["a", "b"])',
+    '    assert res == ["data from a", "data from b"]',
+    'async def main():',
+    '    await _test_two()',
+    'if __name__ == "__main__":',
+    '    asyncio.run(main())',
+  ].join('\n');
+
+  const mainRes = await executePracticeCodeInSandbox({
+    submissionId: 'sub-async-main-ok',
+    language: 'python',
+    learnerCode: validLearnerCode,
+    harnessCode: mainAsyncHarness,
+    allowDevSubprocessInTest: true,
+  });
+  if (mainRes.status !== 'unavailable_runtime') {
+    assert.equal(mainRes.passed, true, `Expected async main harness to pass, got: ${mainRes.status} ${mainRes.stderr}`);
+    assert.ok(mainRes.totalTests >= 1 && mainRes.passedTests === mainRes.totalTests);
+  }
+
+  // Pattern B: async def test_* functions must actually be awaited (so broken solution fails!)
+  const asyncDefTestHarness = [
+    'from solution import fetch_all',
+    'async def test_preserves_order():',
+    '    res = await fetch_all(["x", "y"])',
+    '    assert res == ["data from x", "data from y"]',
+  ].join('\n');
+
+  const asyncPass = await executePracticeCodeInSandbox({
+    submissionId: 'sub-async-def-ok',
+    language: 'python',
+    learnerCode: validLearnerCode,
+    harnessCode: asyncDefTestHarness,
+    allowDevSubprocessInTest: true,
+  });
+  if (asyncPass.status !== 'unavailable_runtime') {
+    assert.equal(asyncPass.passed, true, `Expected async def test_ to pass: ${asyncPass.stderr}`);
+    assert.equal(asyncPass.passedTests, 1);
+  }
+
+  const brokenLearnerCode = 'async def fetch_all(urls: list[str]) -> list[str]:\n    return []\n';
+  const asyncFail = await executePracticeCodeInSandbox({
+    submissionId: 'sub-async-def-fail',
+    language: 'python',
+    learnerCode: brokenLearnerCode,
+    harnessCode: asyncDefTestHarness,
+    allowDevSubprocessInTest: true,
+  });
+  if (asyncFail.status !== 'unavailable_runtime') {
+    assert.equal(asyncFail.passed, false, 'Broken async learner code must fail async def test_ assertions');
+    assert.equal(asyncFail.passedTests, 0);
+    assert.equal(asyncFail.totalTests, 1);
+  }
+});
+
+test('validateGeneratedChallenge catches incorrect answer keys, unsuitable runtimes, inconsistent hints, and Docker CLI prefers terminal_command', () => {
+  // Docker CLI classification now recommends terminal_command
+  const dockerProfile = classifyLessonObjectiveForChallenge({
+    subject: 'Docker & Containers',
+    lessonTitle: 'Build, Tag, and Run a Docker Container via CLI',
+    lessonFormat: 'coding_and_debugging',
+    objectives: ['Build a container image with docker build -t and run it with docker run.'],
+    exampleLanguages: ['bash'],
+  });
+  assert.equal(dockerProfile.recommendedInteractionType, 'terminal_command');
+  assert.equal(dockerProfile.forbidCodeEditor, true);
+
+  // Out-of-range MCQ answer key
+  const badKeyMcq = validateGeneratedChallenge({
+    interactionType: 'multiple_choice',
+    title: 'HTTP Status Codes',
+    prompt: 'Which status code means Not Found?',
+    options: [
+      { id: 'a', label: '200' },
+      { id: 'b', label: '404' },
+      { id: 'c', label: '500' },
+    ],
+    correctOptionIds: ['z'],
+    acceptanceCriteria: ['Selects 404'],
+    hints: ['Client errors start with 4xx.'],
+  });
+  assert.equal(badKeyMcq.valid, false);
+  assert.match(badKeyMcq.errors.join(' '), /does not match any option id/i);
+
+  // Duplicate/mismatched sequence answer key
+  const badSeq = validateGeneratedChallenge({
+    interactionType: 'sequence',
+    title: 'Order Steps',
+    prompt: 'Put steps in order.',
+    sequenceItems: [
+      { id: 's1', label: 'Step 1' },
+      { id: 's2', label: 'Step 2' },
+      { id: 's3', label: 'Step 3' },
+    ],
+    correctSequenceIds: ['s1', 's1', 's3'],
+    acceptanceCriteria: ['Orders all steps'],
+    hints: ['Start with step 1.'],
+  });
+  assert.equal(badSeq.valid, false);
+  assert.match(badSeq.errors.join(' '), /exact permutation/i);
+
+  // Unsuitable runtimeRequirements attached to MCQ or terminal_command
+  const runtimeOnTerminal = validateGeneratedChallenge({
+    interactionType: 'terminal_command',
+    title: 'Run Docker Build',
+    prompt: 'Build and tag myapp:1.0 from current directory.',
+    acceptedCommands: ['docker build -t myapp:1.0 .'],
+    runtimeRequirements: { language: 'python', executionMode: 'sandbox' },
+    acceptanceCriteria: ['Uses docker build -t'],
+    hints: ['Use the -t flag for tag.'],
+  });
+  assert.equal(runtimeOnTerminal.valid, false);
+  assert.match(runtimeOnTerminal.errors.join(' '), /runtimeRequirements/i);
+
+  // Inconsistent hints (MCQ option hint on code_editor; generic filler hint; function hint on terminal)
+  const inconsistentHints = validateGeneratedChallenge({
+    interactionType: 'terminal_command',
+    title: 'Activate venv',
+    prompt: 'Enter the Unix venv activation command.',
+    acceptedCommands: ['source .venv/bin/activate'],
+    acceptanceCriteria: ['Activates venv'],
+    hints: [
+      'Check the return type of your function carefully.',
+      'Solution meets all functional and validation requirements',
+    ],
+  });
+  assert.equal(inconsistentHints.valid, false);
+  assert.ok(inconsistentHints.errors.length >= 2);
+});
+
+test('enrichLessonContent strips null optional fields from OpenAI-compatible payloads and rejects Python codeExamples on non-programming subjects with bounded recovery', async () => {
+  let structuredAttempts = 0;
+  const mockAi = {
+    models: {
+      generateContent: async (req: { config?: { tools?: unknown[] } }) => {
+        if (req?.config?.tools) {
+          return { candidates: [] };
+        }
+        structuredAttempts++;
+        const isFirstAttempt = structuredAttempts === 1;
+        return {
+          text: JSON.stringify({
+            motivation: 'Bayes theorem updates prior belief with observed evidence.',
+            problemSolved: 'Prevents base-rate fallacy when interpreting noisy test results.',
+            relationToPrevious: 'Builds on conditional probability rules.',
+            conceptualExplanation: '### Bayes Formula\nP(A|B) = P(B|A) * P(A) / P(B).',
+            internalMechanics: '1. Multiply likelihood by prior. 2. Divide by total evidence probability.',
+            whenToUse: 'Whenever interpreting diagnostic or classification signals with low base rates.',
+            commonMistakes: ['Confusing P(A|B) with P(B|A).'],
+            practicalApplications: ['Medical diagnostics and spam detection.'],
+            tradeoffsAndAlternatives: [
+              {
+                approach: 'Frequency tree',
+                pros: 'Intuitive counts',
+                cons: 'Verbose for multi-stage updates',
+                whenToUse: 'Quick sanity checks',
+              },
+            ],
+            diagram: {
+              title: 'Bayesian Update',
+              nodes: [
+                { id: 'n1', label: 'Prior', role: 'Base rate' },
+                { id: 'n2', label: 'Posterior', role: 'Updated belief' },
+              ],
+              edges: [{ from: 'n1', to: 'n2', label: 'likelihood ratio' }],
+            },
+            codeExamples: [
+              {
+                title: 'Worked Bayes Calculation',
+                // Attempt 1 erroneously uses "python" on a Mathematics lesson; Attempt 2 fixes to "markdown"
+                language: isFirstAttempt ? 'python' : 'markdown',
+                code: 'P(Fault|Alarm) = (0.95 * 0.02) / (0.95 * 0.02 + 0.10 * 0.98) = 0.1624',
+                explanation: 'Computes the exact posterior probability step by step.',
+                engineeringContext: 'Diagnostic anomaly scoring.',
+              },
+            ],
+            practicalDemonstration: 'Work through a 2% base rate example.',
+            exercises: [
+              {
+                title: 'Compute Posterior Probability',
+                type: 'independent',
+                interactionType: 'numerical',
+                prompt: 'Given prior 0.02, sensitivity 0.95, and false positive rate 0.10, compute P(Fault|Alarm) as a percentage.',
+                starterCode: '',
+                language: '',
+                // Simulate OpenAI-compatible provider sending explicit null for unused optional fields
+                options: null,
+                correctOptionIds: null,
+                acceptedCommands: null,
+                sequenceItems: null,
+                correctSequenceIds: null,
+                scenarioContext: null,
+                expectedNumericValue: 16.24,
+                numericTolerance: 0.1,
+                numericUnit: '%',
+                explanation: '0.019 / (0.019 + 0.098) = 16.24%.',
+                acceptanceCriteria: ['Computes posterior probability within ±0.1% of 16.24%.'],
+                hints: ['Compute P(Alarm) = 0.95*0.02 + 0.10*0.98 first.'],
+              },
+            ],
+            summary: 'Always combine base rates with test sensitivity and false positive rates.',
+            acceptanceCriteria: ['Accurately computes posterior probability via Bayes theorem.'],
+          }),
+        };
+      },
+    },
+  };
+
+  const result = await enrichLessonContent({
+    learningPath: {
+      id: 'lp-math',
+      title: 'Probability & Statistics',
+      subject: 'Mathematics',
+      overallObjective: 'Apply Bayes theorem accurately',
+      startingProficiency: 'Beginner',
+      desiredProficiency: 'Applied',
+      status: 'active',
+      createdAt: '2026-12-16T00:00:00Z',
+      updatedAt: '2026-12-16T00:00:00Z',
+      suggestedDurationWeeks: 2,
+      prerequisites: [],
+      completionCriteria: [],
+      milestones: [],
+      projects: [],
+    } as unknown as LearningPath,
+    module: {
+      id: 'm-math',
+      title: 'Conditional Probability',
+      rationale: 'Core probabilistic inference',
+      estimatedMinutes: 30,
+      format: 'conceptual_and_mathematical',
+      lessons: [],
+    } as unknown as Module,
+    lesson: {
+      id: 'l-math',
+      moduleId: 'm-math',
+      title: "Calculating Conditional Probability with Bayes' Theorem",
+      format: 'conceptual_and_mathematical',
+      estimatedMinutes: 15,
+      status: 'not_started',
+      objectives: [
+        {
+          id: 'o1',
+          statement: "Calculate posterior probability using Bayes' theorem.",
+          measurableCriteria: 'Computes exact posterior within tolerance.',
+        },
+      ],
+      prerequisites: [],
+      motivation: '',
+      problemSolved: '',
+      relationToPrevious: '',
+      conceptualExplanation: '',
+      internalMechanics: '',
+      whenToUse: '',
+      commonMistakes: [],
+      practicalApplications: [],
+      tradeoffsAndAlternatives: [],
+      codeExamples: [],
+      practicalDemonstration: '',
+      exercises: [],
+      summary: '',
+      acceptanceCriteria: [],
+      resources: [],
+    } as unknown as Lesson,
+    client: mockAi as never,
+  });
+
+  assert.equal(structuredAttempts, 2, 'Should reject python codeExample on Attempt 1 and recover on Attempt 2');
+  assert.equal(result.codeExamples[0].language, 'markdown');
+  assert.equal(result.exercises[0].interactionType, 'numerical');
+  assert.equal(result.exercises[0].expectedNumericValue, 16.24);
+  assert.equal(result.exercises[0].numericTolerance, 0.1);
 });

@@ -31,6 +31,8 @@ const OBJECTIVE_ONLY_FORMATS = new Set<PracticeExerciseFormat>([
   'multiple_choice',
   'multiple_select',
   'numerical',
+  'sequence',
+  'terminal_command',
 ]);
 
 export class HumanReviewError extends Error {

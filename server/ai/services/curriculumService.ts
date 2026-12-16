@@ -1519,14 +1519,30 @@ function normalizeFormat(raw: string): InstructionalFormat {
 
 export function isNonProgrammingSubject(subject: string): boolean {
   const s = subject.toLowerCase();
-  return (
+  if (
+    s.includes('without writing application code') ||
     s.includes('system design') ||
     s.includes('networking') ||
     s.includes('threat modeling') ||
     s.includes('cybersecurity') ||
     s.includes('risk analysis') ||
-    s.includes('incident response') ||
-    s.includes('without writing application code')
+    s.includes('incident response')
+  ) {
+    return true;
+  }
+
+  // If the subject explicitly targets programming, software engineering, or DevOps/CLI tooling, treat as technical/programming.
+  if (
+    /\b(python|javascript|typescript|java|c#|csharp|c\+\+|cpp|rust|golang|go\s+programming|ruby|php|swift|kotlin|scala|elixir|haskell|fastapi|django|flask|react|next\.?js|vue|angular|svelte|node\.?js|express|sql|postgres|postgresql|mysql|mongodb|redis|graphql|docker|kubernetes|k8s|terraform|devops|mlops|ci\/cd|git\b|linux|bash|shell|programming|coding|software\s+engineering|web\s+dev(?:elopment)?|backend|frontend|full-?stack|ai\s+engineering|data\s+structures|algorithms|solidity|flutter|react\s+native)\b/i.test(
+      s
+    )
+  ) {
+    return false;
+  }
+
+  // Broad non-programming academic, quantitative, business, and humanities disciplines
+  return /\b(product\s+management|project\s+management|program\s+management|business|marketing|finance|financial|accounting|economics|management|leadership|sales|strategy|operations|supply\s+chain|human\s+resources|\bhr\b|mathematics|\bmath\b|calculus|algebra|geometry|trigonometry|probability|statistics|physics|chemistry|biology|biochemistry|medicine|medical|anatomy|nursing|healthcare|nutrition|psychology|sociology|anthropology|history|historical|literature|philosophy|ethics|law|legal|compliance|journalism|writing|copywriting|communication|rhetoric|linguistics|music|art\s+history|fine\s+arts|ux\s+research|graphic\s+design|geography|political\s+science|public\s+policy|education|pedagogy)\b/i.test(
+    s
   );
 }
 

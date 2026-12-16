@@ -53,6 +53,7 @@ const OBJECTIVE_ONLY_FORMATS = new Set<PracticeExerciseFormat>([
   'multiple_select',
   'numerical',
   'sequence',
+  'terminal_command',
 ]);
 
 export const SETUP_CONFIRMATION_OPTION_IDS = {
@@ -1040,6 +1041,16 @@ export function mapPracticeAttemptToEvidenceSpec(params: {
         : exercise.mode === 'retention'
           ? 'knowledge_retention'
           : 'practical_implementation';
+  } else if (exercise.format === 'terminal_command') {
+    // Simulated terminal command matching is NEVER classified as real shell execution or practical_lab.
+    sourceType = exercise.mode === 'retention' ? 'retention_review' : 'exercise';
+    verificationType =
+      evaluation.verificationMethod === 'deterministic' ? 'deterministic' : 'ai_rubric';
+    evidenceScope = 'objective_only';
+    dimension =
+      exercise.mode === 'retention'
+        ? 'knowledge_retention'
+        : 'conceptual_understanding';
   } else if (isObjectiveFormat) {
     sourceType = exercise.mode === 'retention' ? 'retention_review' : 'exercise';
     verificationType = 'deterministic';
@@ -1048,17 +1059,6 @@ export function mapPracticeAttemptToEvidenceSpec(params: {
       exercise.mode === 'retention'
         ? 'knowledge_retention'
         : 'conceptual_understanding';
-  } else if (
-    exercise.format === 'terminal_command' &&
-    evaluation.verificationMethod === 'deterministic'
-  ) {
-    sourceType = exercise.mode === 'retention' ? 'retention_review' : 'exercise';
-    verificationType = 'deterministic';
-    evidenceScope = 'mixed_or_practical';
-    dimension =
-      exercise.mode === 'retention'
-        ? 'knowledge_retention'
-        : 'practical_implementation';
   } else if (evaluation.verificationMethod === 'ai_advisory_unexecuted') {
     // Strictly never claim sandbox execution or practical lab credit for unexecuted code
     sourceType = exercise.mode === 'retention' ? 'retention_review' : 'exercise';
@@ -1095,13 +1095,15 @@ export function mapPracticeAttemptToEvidenceSpec(params: {
         ? ' (guided practice — scaffolded)'
         : ' (independent)';
   const verificationNote =
-    evaluation.verificationMethod === 'ai_advisory_unexecuted'
-      ? ' [AI advisory review — code not executed]'
-      : evaluation.verificationMethod === 'sandbox_execution'
-        ? evaluation.passed
-          ? ' [sandbox tests passed]'
-          : ' [sandbox tests failed]'
-        : '';
+    exercise.format === 'terminal_command'
+      ? ' [simulated terminal command check — no real shell executed]'
+      : evaluation.verificationMethod === 'ai_advisory_unexecuted'
+        ? ' [AI advisory review — code not executed]'
+        : evaluation.verificationMethod === 'sandbox_execution'
+          ? evaluation.passed
+            ? ' [sandbox tests passed]'
+            : ' [sandbox tests failed]'
+          : '';
 
   return {
     shouldRecord: true,
@@ -1109,9 +1111,11 @@ export function mapPracticeAttemptToEvidenceSpec(params: {
       ? isGuidedPractice && assistanceLevel === 'independent'
         ? `Recorded as assisted ${sourceType} evidence (${evidenceScope}, scaffolded guided practice); cannot establish independent mastery.`
         : `Recorded as assisted ${sourceType} evidence (${evidenceScope}); cannot establish independent mastery.`
-      : isObjectiveFormat
-        ? `Recorded as objective-only ${sourceType} evidence (capped at 65 confidence, cannot establish independent mastery alone).`
-        : `Recorded as independent ${sourceType} evidence (${dimension}, ${verificationType}).`,
+      : exercise.format === 'terminal_command'
+        ? `Recorded as objective-only simulated terminal command evidence (no real shell executed; capped at 65 confidence, cannot establish independent mastery alone).`
+        : isObjectiveFormat
+          ? `Recorded as objective-only ${sourceType} evidence (capped at 65 confidence, cannot establish independent mastery alone).`
+          : `Recorded as independent ${sourceType} evidence (${dimension}, ${verificationType}).`,
     competencyId: targetCompetencyId,
     sourceType,
     verificationType,

@@ -682,7 +682,7 @@ export function classifyLessonObjectiveForChallenge(params: {
 
   if ((envOrCliSignal && !explicitAppCodeSignal) || (allExamplesAreShellOrConfig && !explicitAppCodeSignal)) {
     const prefersTerminal =
-      /\b(curl\b|httpie\b|git\s+(?:init|add|commit|branch|status)|docker\s+(?:build|run)|kubectl\b|run\s+with\s+uvicorn|test\s+(?:via|with)\s+curl)\b/i.test(
+      /\b(curl\b|httpie\b|git\s+(?:init|add|commit|branch|status)|docker\s+(?:build|run|cli|command|container)|build,\s*tag,\s*and\s*run\s+a\s+docker|kubectl\b|run\s+with\s+uvicorn|test\s+(?:via|with)\s+curl|via\s+cli\b|command-line\s+operations?)\b/i.test(
         titleLower
       );
     return {

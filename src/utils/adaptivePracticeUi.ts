@@ -1,5 +1,6 @@
 import type {
   ChallengeExpectedExample,
+  ChallengeInteractionType,
   ChallengeVisibleCheck,
   PracticeAssistanceLevel,
   PracticeAttemptRecord,
@@ -49,6 +50,10 @@ export function formatPracticeFormatLabel(format: PracticeExerciseFormat): strin
       return 'Numerical Calculation';
     case 'mathematical_derivation':
       return 'Derivation';
+    case 'terminal_command':
+      return 'Terminal Command';
+    case 'sequence':
+      return 'Step Sequence';
     case 'scenario':
       return 'Scenario Analysis';
     case 'error_identification':
@@ -108,6 +113,33 @@ export function formatPracticeOutcomeLabel(outcome: PracticeOutcome): string {
       return 'Needs Revision';
     case 'ambiguous':
       return 'Ambiguous Response';
+  }
+}
+
+export function formatInteractionTypeLabel(
+  interactionType: ChallengeInteractionType
+): string {
+  switch (interactionType) {
+    case 'code_editor':
+      return 'Code Editor';
+    case 'debugging':
+      return 'Debugging';
+    case 'multiple_choice':
+      return 'Multiple Choice';
+    case 'multiple_select':
+      return 'Multi-Select';
+    case 'short_text':
+      return 'Short Text';
+    case 'numerical':
+      return 'Numerical';
+    case 'terminal_command':
+      return 'Terminal Command';
+    case 'sequence':
+      return 'Step Sequence';
+    case 'scenario':
+      return 'Scenario Decision';
+    case 'structured_response':
+      return 'Structured Response';
   }
 }
 
@@ -232,6 +264,8 @@ export interface ChallengeDraftValues {
   text?: string;
   numeric?: string;
   options?: string[];
+  command?: string;
+  orderedIds?: string[];
 }
 
 export interface ResolvedChallengeEditorState {
@@ -241,6 +275,8 @@ export interface ResolvedChallengeEditorState {
   initialText: string;
   initialNumeric: string;
   initialOptions: string[];
+  initialCommand: string;
+  initialOrderedIds: string[];
   attemptNumber: number;
   latestOutcome: PracticeOutcome | null;
   primaryActionLabel: 'Submit';
@@ -268,6 +304,8 @@ export function resolveChallengeEditorState(params: {
       initialText: '',
       initialNumeric: '',
       initialOptions: [],
+      initialCommand: '',
+      initialOrderedIds: [],
       attemptNumber: 0,
       latestOutcome: null,
       primaryActionLabel: 'Submit',
@@ -326,6 +364,34 @@ export function resolveChallengeEditorState(params: {
         ? latestSameChallengeAttempt.submission.selectedOptionIds
         : [];
 
+  const restoredCommand =
+    savedDraft?.command && savedDraft.command.trim().length > 0
+      ? savedDraft.command
+      : hasSubmittedAttempt &&
+          (latestSameChallengeAttempt?.submission.commandResponse ??
+            latestSameChallengeAttempt?.submission.textResponse)
+        ? (latestSameChallengeAttempt.submission.commandResponse ??
+            latestSameChallengeAttempt.submission.textResponse ??
+            '')
+        : exercise.starterCommand ?? '';
+
+  const defaultSeqIds = (exercise.sequenceItems ?? []).map((it) => it.id);
+  const validSeqIdSet = new Set(defaultSeqIds);
+  const candidateOrdered =
+    savedDraft?.orderedIds &&
+    savedDraft.orderedIds.length === defaultSeqIds.length &&
+    savedDraft.orderedIds.every((id) => validSeqIdSet.has(id))
+      ? savedDraft.orderedIds
+      : hasSubmittedAttempt &&
+          latestSameChallengeAttempt?.submission.orderedItemIds &&
+          latestSameChallengeAttempt.submission.orderedItemIds.length ===
+            defaultSeqIds.length &&
+          latestSameChallengeAttempt.submission.orderedItemIds.every((id) =>
+            validSeqIdSet.has(id)
+          )
+        ? latestSameChallengeAttempt.submission.orderedItemIds
+        : defaultSeqIds;
+
   return {
     isLockedSubmitted,
     isReadOnly,
@@ -333,6 +399,8 @@ export function resolveChallengeEditorState(params: {
     initialText: restoredText,
     initialNumeric: restoredNumeric,
     initialOptions: restoredOptions,
+    initialCommand: restoredCommand,
+    initialOrderedIds: candidateOrdered,
     attemptNumber: matchingAttempts.length,
     latestOutcome: latestSameChallengeAttempt?.evaluation.outcome ?? null,
     primaryActionLabel: 'Submit',

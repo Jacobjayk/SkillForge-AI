@@ -39,11 +39,13 @@ import { ApiRequestError, apiClient } from '../../services/apiClient';
 import { buildAdaptiveExplanationRequest } from '../../utils/adaptiveExplanationUi';
 import {
   extractStarterCodeAndCleanPrompt,
+  formatInteractionTypeLabel,
   getPracticeActionState,
   makePracticeClientRequestId,
   pickPreferredPracticeSession,
   splitStructuredCriteria,
 } from '../../utils/adaptivePracticeUi';
+import { resolveChallengeInteractionType } from '../../../shared/challengeUtils';
 import {
   getClassroomPresentation,
   type LessonExplanationMode,
@@ -1518,8 +1520,26 @@ export function ClassroomView({
         (item) => !/^partial credit:/i.test(item.trim())
       )
     );
-    const activeTargetSignature =
-      activeExercise?.targetSignature ?? lessonExercise0?.targetSignature;
+    const activeInteraction =
+      activeExercise || lessonExercise0
+        ? resolveChallengeInteractionType({
+            interactionType:
+              activeExercise?.interactionType ?? lessonExercise0?.interactionType,
+            format: activeExercise?.format,
+            responseFormat: lessonExercise0?.responseFormat,
+            options: activeExercise?.options ?? lessonExercise0?.options,
+            sequenceItems:
+              activeExercise?.sequenceItems ?? lessonExercise0?.sequenceItems,
+            starterCode:
+              activeExercise?.starterCode ?? lessonExercise0?.starterCode,
+            type: lessonExercise0?.type,
+          })
+        : null;
+    const isCodeTask =
+      activeInteraction === 'code_editor' || activeInteraction === 'debugging';
+    const activeTargetSignature = isCodeTask
+      ? activeExercise?.targetSignature ?? lessonExercise0?.targetSignature
+      : undefined;
     const activeExpectedExamples =
       activeExercise?.expectedExamples ?? lessonExercise0?.expectedExamples ?? [];
     const isSetupCheck = Boolean(
@@ -1639,6 +1659,14 @@ export function ClassroomView({
                 <span className="px-2 py-0.5 rounded-full bg-cyan-500/15 border border-cyan-400/30 text-[10px] font-semibold uppercase tracking-wider text-cyan-300">
                   {isSetupCheck ? 'Setup Check' : 'Your Task'}
                 </span>
+                {!isSetupCheck && activeInteraction && (
+                  <span
+                    data-testid="lesson-task-interaction-type"
+                    className="px-2 py-0.5 rounded-full bg-white/6 border border-white/10 text-[10px] font-mono text-slate-300"
+                  >
+                    {formatInteractionTypeLabel(activeInteraction)}
+                  </span>
+                )}
                 {activeChallengeTitle && (
                   <h3 className="font-display text-base font-semibold text-white">
                     {activeChallengeTitle}

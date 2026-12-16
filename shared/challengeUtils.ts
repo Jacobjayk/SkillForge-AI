@@ -1,4 +1,11 @@
-import type { LabLanguage } from './types';
+import {
+  CHALLENGE_INTERACTION_TYPES,
+  type ChallengeInteractionType,
+  type InstructionalFormat,
+  type LabLanguage,
+  type PracticeExerciseFormat,
+  type PracticeExerciseOption,
+} from './types';
 
 function unescapeCodeNewlines(raw: string): string {
   const normalized = raw.replace(/\r\n/g, '\n');
@@ -381,4 +388,450 @@ export function resolveChallengeEntryFileName(params: {
   }
 
   return DEFAULT_ENTRY_FILES[params.language];
+}
+
+const VALID_INTERACTION_TYPE_SET = new Set<string>(CHALLENGE_INTERACTION_TYPES);
+
+/**
+ * Normalizes loose/alias strings from AI output or legacy records into an
+ * explicit ChallengeInteractionType, or returns undefined if unrecognized.
+ */
+export function parseChallengeInteractionType(
+  raw?: string | null
+): ChallengeInteractionType | undefined {
+  const key = (raw ?? '').trim().toLowerCase().replace(/[\s-]+/g, '_');
+  if (!key) return undefined;
+  if (VALID_INTERACTION_TYPE_SET.has(key)) {
+    return key as ChallengeInteractionType;
+  }
+  switch (key) {
+    case 'code':
+    case 'code_writing':
+    case 'coding':
+    case 'ide':
+      return 'code_editor';
+    case 'debug':
+    case 'bug_fix':
+    case 'bugfix':
+      return 'debugging';
+    case 'mcq':
+    case 'single_choice':
+    case 'radio':
+      return 'multiple_choice';
+    case 'multi_select':
+    case 'checkbox':
+    case 'checkboxes':
+      return 'multiple_select';
+    case 'short_written':
+    case 'short_answer':
+    case 'concise_text':
+      return 'short_text';
+    case 'numeric':
+    case 'number':
+    case 'calculation':
+      return 'numerical';
+    case 'terminal':
+    case 'cli':
+    case 'cli_command':
+    case 'shell_command':
+    case 'bash_command':
+      return 'terminal_command';
+    case 'ordering':
+    case 'order':
+    case 'step_ordering':
+    case 'arrange_steps':
+      return 'sequence';
+    case 'case_study':
+    case 'error_identification':
+    case 'architecture_decision':
+      return 'scenario';
+    case 'practical_task':
+    case 'configuration_analysis':
+    case 'extended_written':
+    case 'mathematical_derivation':
+    case 'structured_analysis':
+      return 'structured_response';
+    default:
+      return undefined;
+  }
+}
+
+/**
+ * Maps an explicit ChallengeInteractionType to its corresponding PracticeExerciseFormat
+ * used by the Adaptive Practice session, evaluator, and evidence engine.
+ */
+export function interactionTypeToPracticeFormat(
+  interactionType: ChallengeInteractionType
+): PracticeExerciseFormat {
+  switch (interactionType) {
+    case 'code_editor':
+      return 'code_writing';
+    case 'debugging':
+      return 'debugging';
+    case 'multiple_choice':
+      return 'multiple_choice';
+    case 'multiple_select':
+      return 'multiple_select';
+    case 'short_text':
+      return 'short_written';
+    case 'numerical':
+      return 'numerical';
+    case 'terminal_command':
+      return 'terminal_command';
+    case 'sequence':
+      return 'sequence';
+    case 'scenario':
+      return 'scenario';
+    case 'structured_response':
+      return 'practical_task';
+  }
+}
+
+/**
+ * Resolves the explicit ChallengeInteractionType for any Exercise or PracticeExercise,
+ * honoring an explicit `interactionType` first and falling back cleanly to format/fields.
+ */
+export function resolveChallengeInteractionType(input: {
+  interactionType?: ChallengeInteractionType | string | null;
+  format?: PracticeExerciseFormat | string | null;
+  responseFormat?: PracticeExerciseFormat | string | null;
+  options?: ReadonlyArray<PracticeExerciseOption>;
+  correctOptionIds?: ReadonlyArray<string>;
+  expectedNumericValue?: number;
+  acceptedCommands?: ReadonlyArray<string>;
+  sequenceItems?: ReadonlyArray<PracticeExerciseOption>;
+  starterCode?: string;
+  type?: 'guided' | 'independent' | 'debugging' | 'design';
+}): ChallengeInteractionType {
+  const direct = parseChallengeInteractionType(input.interactionType);
+  if (direct) return direct;
+
+  if (input.sequenceItems && input.sequenceItems.length >= 2) {
+    return 'sequence';
+  }
+  if (input.acceptedCommands && input.acceptedCommands.length >= 1) {
+    return 'terminal_command';
+  }
+  if (input.options && input.options.length >= 2) {
+    const fromFmt = parseChallengeInteractionType(input.format ?? input.responseFormat);
+    if (fromFmt === 'multiple_select') return 'multiple_select';
+    if (input.correctOptionIds && input.correctOptionIds.length > 1) {
+      return 'multiple_select';
+    }
+    return 'multiple_choice';
+  }
+  if (typeof input.expectedNumericValue === 'number' && Number.isFinite(input.expectedNumericValue)) {
+    return 'numerical';
+  }
+
+  const fromFormat = parseChallengeInteractionType(
+    input.format ?? input.responseFormat
+  );
+  if (fromFormat) return fromFormat;
+
+  if (input.type === 'debugging' && input.starterCode?.trim()) {
+    return 'debugging';
+  }
+  if (input.starterCode?.trim()) {
+    return 'code_editor';
+  }
+  if (input.type === 'design') {
+    return 'scenario';
+  }
+  return 'structured_response';
+}
+
+export interface LessonObjectiveChallengeProfile {
+  category:
+    | 'environment_and_cli'
+    | 'conceptual_or_protocol'
+    | 'quantitative_calculation'
+    | 'workflow_sequence'
+    | 'non_programming_analysis'
+    | 'code_debugging'
+    | 'code_implementation';
+  recommendedInteractionType: ChallengeInteractionType;
+  allowedInteractionTypes: ChallengeInteractionType[];
+  forbidCodeEditor: boolean;
+  forbidTerminalSimulator: boolean;
+  rationale: string;
+}
+
+/**
+ * Classifies a lesson's actual learning objective to determine the pedagogically
+ * appropriate ChallengeInteractionType (and forbid inappropriate formats such as
+ * forcing a Python IDE / Pyodide function stub onto a virtualenv or CLI lesson,
+ * or using a terminal simulator for writing application code).
+ */
+export function classifyLessonObjectiveForChallenge(params: {
+  subject: string;
+  lessonTitle: string;
+  lessonFormat?: InstructionalFormat;
+  objectives?: string[];
+  exampleLanguages?: string[];
+  nonProgramming?: boolean;
+}): LessonObjectiveChallengeProfile {
+  const titleLower = (params.lessonTitle ?? '').trim().toLowerCase();
+  const objLower = (params.objectives ?? []).join(' ').toLowerCase();
+  const combined = `${titleLower} ${objLower}`;
+  const exLangs = (params.exampleLanguages ?? []).map((l) => l.trim().toLowerCase());
+  const allExamplesAreShellOrConfig =
+    exLangs.length > 0 &&
+    exLangs.every((l) =>
+      ['bash', 'sh', 'shell', 'zsh', 'powershell', 'cmd', 'console', 'terminal', 'yaml', 'yml', 'toml', 'ini', 'dockerfile', 'text'].includes(l)
+    );
+
+  // 1. Non-programming disciplines
+  if (params.nonProgramming) {
+    if (
+      /\b(calculate|compute|estimate\s+(?:cost|capacity|latency|throughput|tokens?)|formula|equation|probability|ratio|percentage|budget|sizing)\b/.test(
+        combined
+      )
+    ) {
+      return {
+        category: 'quantitative_calculation',
+        recommendedInteractionType: 'numerical',
+        allowedInteractionTypes: [
+          'numerical',
+          'multiple_choice',
+          'multiple_select',
+          'short_text',
+          'structured_response',
+        ],
+        forbidCodeEditor: true,
+        forbidTerminalSimulator: true,
+        rationale:
+          'Non-programming quantitative objective requires numerical calculation or structured analytical assessment, never a code IDE.',
+      };
+    }
+    if (
+      /\b(order\s+of|sequence\s+of|lifecycle\s+stages|arrange|pipeline\s+order|step-by-step\s+order|phases\s+of)\b/.test(
+        combined
+      )
+    ) {
+      return {
+        category: 'workflow_sequence',
+        recommendedInteractionType: 'sequence',
+        allowedInteractionTypes: [
+          'sequence',
+          'multiple_choice',
+          'multiple_select',
+          'scenario',
+          'structured_response',
+        ],
+        forbidCodeEditor: true,
+        forbidTerminalSimulator: true,
+        rationale:
+          'Process/ordering objective in a non-programming subject maps to sequence ordering or scenario selection.',
+      };
+    }
+    if (
+      params.lessonFormat === 'conceptual_and_mathematical' ||
+      /\b(define|distinguish|identify|compare|classify|what\s+is|difference\s+between)\b/.test(
+        titleLower
+      )
+    ) {
+      return {
+        category: 'non_programming_analysis',
+        recommendedInteractionType: 'multiple_choice',
+        allowedInteractionTypes: [
+          'multiple_choice',
+          'multiple_select',
+          'short_text',
+          'scenario',
+          'numerical',
+          'sequence',
+          'structured_response',
+        ],
+        forbidCodeEditor: true,
+        forbidTerminalSimulator: true,
+        rationale:
+          'Conceptual non-programming objective maps to knowledge check, short text, or scenario analysis.',
+      };
+    }
+    return {
+      category: 'non_programming_analysis',
+      recommendedInteractionType: 'scenario',
+      allowedInteractionTypes: [
+        'scenario',
+        'structured_response',
+        'short_text',
+        'multiple_choice',
+        'multiple_select',
+        'sequence',
+        'numerical',
+      ],
+      forbidCodeEditor: true,
+      forbidTerminalSimulator: true,
+      rationale:
+        'Applied non-programming objective maps to realistic scenario decision or structured response.',
+    };
+  }
+
+  // Detect genuine application-code authoring signals
+  const explicitAppCodeSignal =
+    /\b(write\s+(?:a\s+|an\s+)?(?:python|async|sync|js|ts|javascript|typescript|go|c#)?\s*(?:function|class|method|coroutine|generator|validator|decorator|middleware|endpoint|route|handler|model|schema|test)|implement\s+(?:a\s+|an\s+|the\s+)?(?!venv|virtual\s+env)(?:[a-z0-9_]+\s+){0,3}(?:function|class|method|endpoint|route|handler|model|schema|client|retry|backoff|parser|fetcher|pipeline|middleware|dependency)|define\s+(?:a\s+|an\s+|the\s+)?(?:get|post|put|delete|patch|pydantic|basemodel|dataclass|route|endpoint|class|function|model|schema)|pydantic\s+basemodel|basemodel|@app\.(?:get|post|put|delete|patch)|asyncio\.gather|async\s+def|streamingresponse|field_validator|model_validator|depends\(|httpexception)\b/i.test(
+      combined
+    );
+
+  // 2. Environment setup, virtualenv, package installation, CLI tools & shell operations
+  const envOrCliSignal =
+    /\b(venv|virtualenv|virtual\s+environment|\.venv|activate\b|pyenv|conda|poetry\s+(?:init|install|add|env)|pipenv|uv\s+(?:venv|pip|init|add)|pypi|pip\s+(?:install|list|freeze)|npm\s+(?:init|install)|pnpm\s+(?:add|install)|nvm\b|install\s+(?:python|git|node|docker|fastapi|uvicorn|packages|dependencies|vscode|vs\s*code|cli|sdk)|configure\s+(?:python\s+)?environment|git\s+(?:init|clone|add|commit|branch|push|rebase|merge)|curl\b|httpie\b|docker\s+(?:build|run|compose|ps|exec)|kubectl\b|terraform\s+(?:init|plan|apply)|auth\s+login|start(?:ing)?\s+(?:the\s+)?(?:dev\s+)?server\s+with\s+uvicorn|run(?:ning)?\s+(?:the\s+app\s+)?with\s+uvicorn)\b/i.test(
+      combined
+    );
+
+  if ((envOrCliSignal && !explicitAppCodeSignal) || (allExamplesAreShellOrConfig && !explicitAppCodeSignal)) {
+    const prefersTerminal =
+      /\b(curl\b|httpie\b|git\s+(?:init|add|commit|branch|status)|docker\s+(?:build|run)|kubectl\b|run\s+with\s+uvicorn|test\s+(?:via|with)\s+curl)\b/i.test(
+        titleLower
+      );
+    return {
+      category: 'environment_and_cli',
+      recommendedInteractionType: prefersTerminal ? 'terminal_command' : 'multiple_choice',
+      allowedInteractionTypes: [
+        'multiple_choice',
+        'multiple_select',
+        'terminal_command',
+        'sequence',
+        'short_text',
+      ],
+      forbidCodeEditor: true,
+      forbidTerminalSimulator: false,
+      rationale:
+        'Virtual environment, package manager, or shell/CLI command lessons cannot run inside a Python/Pyodide code editor and must use command selection (multiple_choice/multiple_select), simulated terminal_command, or step sequence.',
+    };
+  }
+
+  // 3. Quantitative / token-cost / capacity / latency math lessons
+  if (
+    !explicitAppCodeSignal &&
+    /\b(calculate\s+(?:token|cost|latency|throughput|memory|vram)|estimate\s+(?:token|vram|cost|capacity)|big-o\s+complexity|sla\s+math)\b/i.test(
+      combined
+    )
+  ) {
+    return {
+      category: 'quantitative_calculation',
+      recommendedInteractionType: 'numerical',
+      allowedInteractionTypes: [
+        'numerical',
+        'multiple_choice',
+        'scenario',
+        'code_editor',
+      ],
+      forbidCodeEditor: false,
+      forbidTerminalSimulator: true,
+      rationale:
+        'Quantitative engineering calculation maps naturally to numerical tolerance verification or scenario/code.',
+    };
+  }
+
+  // 4. Conceptual / HTTP / architectural / protocol lessons in tech courses
+  const conceptualSignal =
+    !explicitAppCodeSignal &&
+    (params.lessonFormat === 'conceptual_and_mathematical' ||
+      params.lessonFormat === 'architecture_and_design' ||
+      /\b(http\s+(?:concepts|methods|verbs|status\s+codes|headers|lifecycle|protocol)|rest\s+(?:principles|constraints|architecture)|asgi\s+vs\.?\s+wsgi|sync\s+vs\.?\s+async\s+(?:concepts|architecture|overview)|when\s+to\s+use|trade-?offs?\s+between|understanding\s+|overview\s+of|how\s+http\s+works|anatomy\s+of\s+an?\s+http|cap\s+theorem|idempotency\s+concepts)\b/i.test(
+        combined
+      ));
+
+  if (conceptualSignal) {
+    const prefersScenario =
+      params.lessonFormat === 'architecture_and_design' ||
+      /\b(trade-?offs?|choose|decision|architecture|design|when\s+to\s+use|incident|scenario)\b/i.test(
+        combined
+      );
+    return {
+      category: 'conceptual_or_protocol',
+      recommendedInteractionType: prefersScenario ? 'scenario' : 'multiple_choice',
+      allowedInteractionTypes: [
+        'multiple_choice',
+        'multiple_select',
+        'scenario',
+        'short_text',
+        'sequence',
+        'structured_response',
+      ],
+      forbidCodeEditor: true,
+      forbidTerminalSimulator: true,
+      rationale:
+        'Conceptual/protocol/architecture objective should assess conceptual discrimination or scenario reasoning rather than forcing boilerplate code.',
+    };
+  }
+
+  // 5. Debugging lessons
+  if (
+    /\b(debug|diagnose|fix\s+(?:broken|buggy|failing|misordered|blocking|captive)|troubleshoot\s+bug|race\s+condition\s+bug)\b/i.test(
+      titleLower
+    )
+  ) {
+    return {
+      category: 'code_debugging',
+      recommendedInteractionType: 'debugging',
+      allowedInteractionTypes: ['debugging', 'code_editor', 'scenario'],
+      forbidCodeEditor: false,
+      forbidTerminalSimulator: true,
+      rationale:
+        'Debugging objective requires inspecting and fixing faulty code (never a terminal simulator).',
+    };
+  }
+
+  // 6. Default programming implementation & validation lessons
+  return {
+    category: 'code_implementation',
+    recommendedInteractionType: 'code_editor',
+    allowedInteractionTypes: [
+      'code_editor',
+      'debugging',
+      'multiple_choice',
+      'scenario',
+      'structured_response',
+    ],
+    forbidCodeEditor: false,
+    forbidTerminalSimulator: true,
+    rationale:
+      'Hands-on software implementation objective requires writing and testing real code in code_editor (never a terminal simulator).',
+  };
+}
+
+/**
+ * Deterministically shuffles sequence items using a stable string seed so public
+ * payloads never trivially expose the private answer-key order [0..N-1], while
+ * remaining stable across re-renders and page refreshes.
+ */
+export function presentPublicSequenceItems(
+  items: ReadonlyArray<PracticeExerciseOption>,
+  correctIds?: ReadonlyArray<string>,
+  seed = 'skillforge-seq'
+): PracticeExerciseOption[] {
+  const copy = items.map((it) => ({ id: it.id, label: it.label }));
+  if (copy.length <= 1) return copy;
+
+  const matchesAnswerOrder =
+    correctIds &&
+    correctIds.length === copy.length &&
+    copy.every((item, idx) => item.id === correctIds[idx]);
+
+  if (!matchesAnswerOrder) {
+    return copy;
+  }
+
+  let hash = 2166136261;
+  for (let i = 0; i < seed.length; i++) {
+    hash ^= seed.charCodeAt(i);
+    hash = Math.imul(hash, 16777619);
+  }
+  for (let i = copy.length - 1; i > 0; i--) {
+    hash ^= i + 1;
+    hash = Math.imul(hash, 16777619);
+    const j = Math.abs(hash) % (i + 1);
+    const tmp = copy[i];
+    copy[i] = copy[j];
+    copy[j] = tmp;
+  }
+  // Guarantee we actually changed the order when length >= 2
+  if (copy.every((item, idx) => item.id === correctIds[idx])) {
+    const first = copy.shift()!;
+    copy.push(first);
+  }
+  return copy;
 }

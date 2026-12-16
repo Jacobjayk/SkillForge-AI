@@ -423,9 +423,11 @@ const SubmitPracticeSchema = z.object({
   submission: z
     .object({
       textResponse: z.string().max(8000).optional(),
-      selectedOptionIds: z.array(z.string().trim().min(1).max(16)).max(10).optional(),
+      selectedOptionIds: z.array(z.string().trim().min(1).max(40)).max(16).optional(),
       numericResponse: z.string().max(120).optional(),
       codeResponse: z.string().max(12000).optional(),
+      commandResponse: z.string().max(4000).optional(),
+      orderedItemIds: z.array(z.string().trim().min(1).max(40)).max(16).optional(),
     })
     .strict(),
   expectedVersion: z.number().int().min(1).optional(),
@@ -6548,11 +6550,22 @@ apiRouter.post(
       (exercise.format === 'multiple_choice' ||
         exercise.format === 'multiple_select')
         ? (submission.selectedOptionIds?.length ?? 0) > 0
-        : exercise.format === 'numerical'
-          ? Boolean((submission.numericResponse ?? submission.textResponse ?? '').trim())
-          : exercise.format === 'code_writing' || exercise.format === 'debugging'
-            ? Boolean((submission.codeResponse ?? submission.textResponse ?? '').trim())
-            : Boolean((submission.textResponse ?? '').trim());
+        : exercise.format === 'sequence'
+          ? ((submission.orderedItemIds ?? submission.selectedOptionIds)?.length ?? 0) > 0
+          : exercise.format === 'terminal_command'
+            ? Boolean(
+                (
+                  submission.commandResponse ??
+                  submission.textResponse ??
+                  submission.codeResponse ??
+                  ''
+                ).trim()
+              )
+            : exercise.format === 'numerical'
+              ? Boolean((submission.numericResponse ?? submission.textResponse ?? '').trim())
+              : exercise.format === 'code_writing' || exercise.format === 'debugging'
+                ? Boolean((submission.codeResponse ?? submission.textResponse ?? '').trim())
+                : Boolean((submission.textResponse ?? '').trim());
 
     if (!hasAnswer) {
       res.status(400).json({

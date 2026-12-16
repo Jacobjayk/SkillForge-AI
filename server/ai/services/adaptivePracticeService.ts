@@ -19,8 +19,12 @@ import {
 import {
   extractAndNormalizeChallengeTask,
   repairStarterCode,
+  validateGeneratedChallenge,
   validateStarterCodeSyntax,
 } from '../../adaptive/challengeContract';
+import {
+  resolveChallengeInteractionType,
+} from '../../../shared/challengeUtils';
 import {
   GeminiServiceError,
   getGeminiClient,
@@ -63,6 +67,20 @@ const GeneratedExerciseSchema = z.object({
   expectedNumericValue: z.number().finite().optional(),
   numericTolerance: z.number().finite().min(0).max(1e9).optional(),
   numericUnit: z.string().trim().max(64).optional(),
+  terminalPrompt: z.string().trim().max(120).optional(),
+  starterCommand: z.string().trim().max(400).optional(),
+  acceptedCommands: z.array(z.string().trim().min(1).max(400)).max(8).optional(),
+  simulatedStdout: z.string().max(2000).optional(),
+  sequenceItems: z
+    .array(
+      z.object({
+        id: z.string().trim().min(1).max(40),
+        label: z.string().trim().min(1).max(400),
+      })
+    )
+    .max(8)
+    .optional(),
+  correctSequenceIds: z.array(z.string().trim().min(1).max(40)).max(8).optional(),
   starterCode: z.string().max(4000).optional(),
   codeLanguage: z
     .enum(['javascript', 'typescript', 'python', 'go', 'csharp'])
@@ -206,6 +224,29 @@ function validateGeneratedExerciseSemantics(params: {
           reason: `correctOptionId "${cid}" does not match any option in options.`,
         };
       }
+    }
+  }
+
+  // Terminal command coherence
+  if (format === 'terminal_command') {
+    const cmds = (parsed.acceptedCommands ?? []).filter((c) => c.trim().length > 0);
+    if (cmds.length === 0) {
+      return {
+        valid: false,
+        reason: 'terminal_command exercise must include acceptedCommands with at least 1 expected CLI command.',
+      };
+    }
+  }
+
+  // Sequence coherence
+  if (format === 'sequence') {
+    const items = parsed.sequenceItems ?? [];
+    const correctIds = parsed.correctSequenceIds ?? [];
+    if (items.length < 3 || correctIds.length !== items.length) {
+      return {
+        valid: false,
+        reason: 'sequence exercise must include >= 3 sequenceItems and matching correctSequenceIds.',
+      };
     }
   }
 
@@ -404,6 +445,10 @@ function getFormatGenerationInstructions(
           : `Preferred language: "${lang}". ${scaffoldGuidance} Omit sandboxTestCode if runtime is unavailable.`;
       return `- Provide a focused ${format === 'debugging' ? 'buggy snippet to diagnose and fix' : 'implementation task'}.\n- ${runnableNote}`;
     }
+    case 'terminal_command':
+      return '- Provide a realistic CLI/shell task where the learner enters a terminal command.\n- Include acceptedCommands with 1 to 4 accepted command variants (e.g. ["source .venv/bin/activate", ". .venv/bin/activate"]) and optional terminalPrompt ("$").\n- Do NOT generate Python/JS function starterCode.';
+    case 'sequence':
+      return '- Provide 3 to 6 distinct steps in sequenceItems ({id, label}) and their exact valid execution order in correctSequenceIds.\n- Do NOT generate starterCode.';
     case 'configuration_analysis':
       return '- Provide a realistic configuration snippet (YAML, JSON, policy, network table, or architecture manifest) in scenarioContext and ask the learner to diagnose issues or specify required changes.';
     case 'architecture_decision':
@@ -443,6 +488,22 @@ const EXERCISE_RESPONSE_SCHEMA = {
     expectedNumericValue: { type: Type.NUMBER },
     numericTolerance: { type: Type.NUMBER },
     numericUnit: { type: Type.STRING },
+    terminalPrompt: { type: Type.STRING },
+    starterCommand: { type: Type.STRING },
+    acceptedCommands: { type: Type.ARRAY, items: { type: Type.STRING } },
+    simulatedStdout: { type: Type.STRING },
+    sequenceItems: {
+      type: Type.ARRAY,
+      items: {
+        type: Type.OBJECT,
+        properties: {
+          id: { type: Type.STRING },
+          label: { type: Type.STRING },
+        },
+        required: ['id', 'label'],
+      },
+    },
+    correctSequenceIds: { type: Type.ARRAY, items: { type: Type.STRING } },
     starterCode: { type: Type.STRING },
     codeLanguage: {
       type: Type.STRING,
@@ -672,11 +733,47 @@ export async function generateAdaptivePracticeExercise(params: {
       prompt: normalized.prompt,
     });
 
+    const interactionType = resolveChallengeInteractionType({
+      format: params.decision.format,
+      options: parsed.options,
+      correctOptionIds: parsed.correctOptionIds,
+      expectedNumericValue: parsed.expectedNumericValue,
+      acceptedCommands: parsed.acceptedCommands,
+      sequenceItems: parsed.sequenceItems,
+      starterCode: normalized.starterCode,
+    });
+
+    if (
+      interactionType === 'code_editor' ||
+      interactionType === 'debugging'
+    ) {
+      const codeValidation = validateGeneratedChallenge({
+        interactionType,
+        title: parsed.title,
+        prompt: normalized.prompt,
+        scenarioContext: parsed.scenarioContext,
+        acceptanceCriteria: normalized.instructions,
+        hints,
+        starterCode: normalized.starterCode,
+        language: codeLanguage,
+        targetSignature: normalized.targetSignature,
+        expectedExamples: normalized.expectedExamples,
+        visibleChecks: normalized.visibleChecks,
+        sandboxTestCode: parsed.sandboxTestCode,
+        referenceSolution: parsed.referenceSolution,
+      });
+      if (!codeValidation.valid) {
+        lastValidationError = codeValidation.errors.join('; ');
+        continue;
+      }
+    }
+
     return {
       id: `pex-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
       mode: params.decision.mode,
       difficulty: params.decision.difficulty,
       format: params.decision.format,
+      interactionType,
       title: parsed.title,
       prompt: normalized.prompt,
       ...(parsed.scenarioContext ? { scenarioContext: parsed.scenarioContext } : {}),
@@ -710,6 +807,25 @@ export async function generateAdaptivePracticeExercise(params: {
             expectedNumericValue: parsed.expectedNumericValue,
             numericTolerance: parsed.numericTolerance ?? 0.01,
             ...(parsed.numericUnit ? { numericUnit: parsed.numericUnit } : {}),
+          }
+        : {}),
+      ...(params.decision.format === 'terminal_command' &&
+      parsed.acceptedCommands &&
+      parsed.acceptedCommands.length > 0
+        ? {
+            terminalPrompt: parsed.terminalPrompt || '$',
+            ...(parsed.starterCommand ? { starterCommand: parsed.starterCommand } : {}),
+            acceptedCommands: parsed.acceptedCommands,
+            ...(parsed.simulatedStdout ? { simulatedStdout: parsed.simulatedStdout } : {}),
+          }
+        : {}),
+      ...(params.decision.format === 'sequence' &&
+      parsed.sequenceItems &&
+      parsed.sequenceItems.length >= 3
+        ? {
+            sequenceItems: parsed.sequenceItems,
+            correctSequenceIds:
+              parsed.correctSequenceIds ?? parsed.sequenceItems.map((s) => s.id),
           }
         : {}),
       ...(codeLanguage

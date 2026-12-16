@@ -18,6 +18,12 @@ import type {
   PracticeSessionPublic,
   SubjectAdapter,
 } from '../../shared/types';
+import {
+  interactionTypeToPracticeFormat,
+  parseChallengeInteractionType,
+  presentPublicSequenceItems,
+  resolveChallengeInteractionType,
+} from '../../shared/challengeUtils';
 import { defaultSubjectAdapterRegistry } from './subjectAdapters';
 import {
   extractAndNormalizeChallengeTask,
@@ -46,6 +52,7 @@ const OBJECTIVE_ONLY_FORMATS = new Set<PracticeExerciseFormat>([
   'multiple_choice',
   'multiple_select',
   'numerical',
+  'sequence',
 ]);
 
 export const SETUP_CONFIRMATION_OPTION_IDS = {
@@ -91,7 +98,7 @@ export function isSetupConfirmationLesson(
     return false;
   }
 
-  return /\b(create\s+(?:a\s+|an\s+)?[\w.-]+\s+account|sign\s*up|auth\s+login|authenticate\s+.*cli|install\s+(?:the\s+)?(?:python|git|vs\s*code|vscode|node|docker|poetry|pipenv|conda|uv|pyenv|nvm|virtualenv|fastapi|uvicorn|pydantic|pytest|cli|sdk|flyctl|aws\s+cli|gcloud|kubectl|terraform|packages|dependencies|[\w.-]+\s+cli)|add\s+(?:fastapi(?:\s*(?:&|and)\s*uvicorn)?|uvicorn|[\w.-]+\s+to\s+(?:project\s+)?dependencies)\b|pip\s+install|npm\s+install|pnpm\s+add|poetry\s+(?:install|add|init|env)|uv\s+(?:add|venv)|install\s+dependencies|create\s+(?:a\s+|an\s+)?(?:virtual\s+env(?:ironment)?|venv|poetry\s+env(?:ironment)?|conda\s+env(?:ironment)?)|set\s*up\s+(?:a\s+|an\s+)?(?:virtual\s+env(?:ironment)?|venv|local\s+env(?:ironment)?|dev(?:elopment)?\s+env(?:ironment)?)|scaffold\s+(?:a\s+|the\s+)?(?:project|folder|directory|app)\s+(?:structure|layout)|(?:project|directory|folder|package)\s+(?:structure|layout))\b/i.test(
+  return /\b(create\s+(?:a\s+|an\s+)?[\w.-]+\s+account|sign\s*up|auth\s+login|authenticate\s+.*cli|install\s+(?:the\s+)?(?:python|git|vs\s*code|vscode|node|docker|poetry|pipenv|conda|uv|pyenv|nvm|virtualenv|fastapi|uvicorn|pydantic|pytest|cli|sdk|flyctl|aws\s+cli|gcloud|kubectl|terraform|packages|dependencies|[\w.-]+\s+cli)|add\s+(?:fastapi(?:\s*(?:&|and)\s*uvicorn)?|uvicorn|[\w.-]+\s+to\s+(?:project\s+)?dependencies)\b|pip\s+install|npm\s+install|pnpm\s+add|poetry\s+(?:install|add|init|env)|uv\s+(?:add|venv)|install\s+dependencies|(?:create|set\s*up|configure)\s+(?:a\s+|an\s+|the\s+)?(?:python\s+)?(?:virtual\s+env(?:ironment)?|venv|poetry\s+env(?:ironment)?|conda\s+env(?:ironment)?|local\s+env(?:ironment)?|dev(?:elopment)?\s+env(?:ironment)?)|environment\s+with\s+venv|scaffold\s+(?:a\s+|the\s+)?(?:project|folder|directory|app)\s+(?:structure|layout)|(?:project|directory|folder|package)\s+(?:structure|layout))\b/i.test(
     combined
   );
 }
@@ -125,7 +132,8 @@ export function isGenericPlaceholderExercise(exe?: {
     corpus.includes('Working verified output demonstrating ') ||
     corpus.includes('Correctly applies ') ||
     corpus.includes('Complete the deliverable so it satisfies:') ||
-    /\bdef (?:practice|apply)_[a-z0-9_]+\(/i.test(exe.starterCode ?? '')
+    /\bdef (?:practice|apply|verify)_[a-z0-9_]+\(/i.test(exe.starterCode ?? '') ||
+    /\b(?:async\s+)?def (?:using|aiohttp)\(/i.test(exe.starterCode ?? '')
   );
 }
 
@@ -211,6 +219,15 @@ export function isPracticeSessionStaleForLesson(
   if (
     isGenericPlaceholderExercise(session.currentExercise) &&
     (isSetup || (primaryExercise && !isGenericPlaceholderExercise(primaryExercise)))
+  ) {
+    return true;
+  }
+
+  if (
+    primaryExercise &&
+    primaryExercise.interactionType &&
+    session.currentExercise.interactionType &&
+    primaryExercise.interactionType !== session.currentExercise.interactionType
   ) {
     return true;
   }
@@ -1031,6 +1048,17 @@ export function mapPracticeAttemptToEvidenceSpec(params: {
       exercise.mode === 'retention'
         ? 'knowledge_retention'
         : 'conceptual_understanding';
+  } else if (
+    exercise.format === 'terminal_command' &&
+    evaluation.verificationMethod === 'deterministic'
+  ) {
+    sourceType = exercise.mode === 'retention' ? 'retention_review' : 'exercise';
+    verificationType = 'deterministic';
+    evidenceScope = 'mixed_or_practical';
+    dimension =
+      exercise.mode === 'retention'
+        ? 'knowledge_retention'
+        : 'practical_implementation';
   } else if (evaluation.verificationMethod === 'ai_advisory_unexecuted') {
     // Strictly never claim sandbox execution or practical lab credit for unexecuted code
     sourceType = exercise.mode === 'retention' ? 'retention_review' : 'exercise';
@@ -1120,29 +1148,45 @@ export function sanitizeExerciseForLearner(
     0,
     Math.max(0, Math.min(exercise.hints.length, state.currentHintIndex))
   );
+  const resolvedInteractionType = resolveChallengeInteractionType({
+    interactionType: exercise.interactionType,
+    format: exercise.format,
+    options: exercise.options,
+    correctOptionIds: exercise.correctOptionIds,
+    expectedNumericValue: exercise.expectedNumericValue,
+    acceptedCommands: exercise.acceptedCommands,
+    sequenceItems: exercise.sequenceItems,
+    starterCode: exercise.starterCode,
+  });
   const isCodeChallenge =
-    exercise.format === 'code_writing' || exercise.format === 'debugging';
+    resolvedInteractionType === 'code_editor' ||
+    resolvedInteractionType === 'debugging';
+  const looksLikeMisclassifiedOptionQuestion =
+    /\bselects?\s+option\s+[a-f]\b/i.test(
+      `${exercise.prompt} ${exercise.instructions.join(' ')}`
+    );
   const normalizedTask = extractAndNormalizeChallengeTask({
     prompt: exercise.prompt,
-    starterCode: exercise.starterCode,
+    starterCode: isCodeChallenge ? exercise.starterCode : undefined,
     acceptanceCriteria: exercise.instructions,
-    targetSignature: exercise.targetSignature,
+    targetSignature: isCodeChallenge ? exercise.targetSignature : undefined,
     expectedExamples: exercise.expectedExamples,
     publicExamples: exercise.publicExamples,
     visibleChecks: exercise.visibleChecks,
-    language: isCodeChallenge ? exercise.codeLanguage ?? 'python' : exercise.codeLanguage,
+    language: isCodeChallenge ? exercise.codeLanguage ?? 'python' : undefined,
   });
 
-  const starterPrep = isCodeChallenge
-    ? validateAndPrepareStarterCode({
-        language: exercise.codeLanguage ?? 'python',
-        starterCode: normalizedTask.starterCode,
-        title: exercise.title,
-        prompt: normalizedTask.prompt,
-        instructions: normalizedTask.instructions,
-        targetSignature: normalizedTask.targetSignature,
-      })
-    : null;
+  const starterPrep =
+    isCodeChallenge && !looksLikeMisclassifiedOptionQuestion
+      ? validateAndPrepareStarterCode({
+          language: exercise.codeLanguage ?? 'python',
+          starterCode: normalizedTask.starterCode,
+          title: exercise.title,
+          prompt: normalizedTask.prompt,
+          instructions: normalizedTask.instructions,
+          targetSignature: normalizedTask.targetSignature,
+        })
+      : null;
   const hydratedStarterCode =
     starterPrep && starterPrep.ok && starterPrep.code.trim().length > 0
       ? normalizeTodoStepNumbering(starterPrep.code, exercise.codeLanguage ?? 'python')
@@ -1153,6 +1197,7 @@ export function sanitizeExerciseForLearner(
     mode: exercise.mode,
     difficulty: exercise.difficulty,
     format: exercise.format,
+    interactionType: resolvedInteractionType,
     title: exercise.title,
     prompt: normalizedTask.prompt,
     ...(exercise.scenarioContext
@@ -1173,6 +1218,17 @@ export function sanitizeExerciseForLearner(
     ...(exercise.noveltyNote ? { noveltyNote: exercise.noveltyNote } : {}),
     ...(exercise.options ? { options: exercise.options.map((o) => ({ ...o })) } : {}),
     ...(exercise.numericUnit ? { numericUnit: exercise.numericUnit } : {}),
+    ...(exercise.terminalPrompt ? { terminalPrompt: exercise.terminalPrompt } : {}),
+    ...(exercise.starterCommand ? { starterCommand: exercise.starterCommand } : {}),
+    ...(exercise.sequenceItems
+      ? {
+          sequenceItems: presentPublicSequenceItems(
+            exercise.sequenceItems,
+            exercise.correctSequenceIds,
+            exercise.id
+          ),
+        }
+      : {}),
     ...(hydratedStarterCode ? { starterCode: hydratedStarterCode } : {}),
     ...(exercise.codeLanguage ? { codeLanguage: exercise.codeLanguage } : {}),
     ...(exercise.entryFileName ? { entryFileName: exercise.entryFileName } : {}),
@@ -1297,45 +1353,72 @@ export function buildPracticeExerciseFromLessonExercise(params: {
 
   const detectedCodeLang = inferCodeLanguage();
 
+  const explicitInteraction = parseChallengeInteractionType(
+    exercise.interactionType
+  );
+  const hasRealSequence =
+    Boolean(exercise.sequenceItems && exercise.sequenceItems.length >= 2);
+  const hasRealTerminal =
+    Boolean(exercise.acceptedCommands && exercise.acceptedCommands.length >= 1) ||
+    explicitInteraction === 'terminal_command' ||
+    exercise.responseFormat === 'terminal_command';
+
   const isSetupConfirm =
+    !hasRealSequence &&
+    !hasRealTerminal &&
     (!exercise.options || exercise.options.length < 2) &&
     !exercise.sandboxTestCode?.trim() &&
     isSetupConfirmationLesson(lesson.title, exercise.title, exercise.prompt);
 
   const isCliCmd =
     !isSetupConfirm &&
+    !hasRealTerminal &&
+    !hasRealSequence &&
+    (!exercise.options || exercise.options.length < 2) &&
     !exercise.sandboxTestCode?.trim() &&
     isCliCommandLesson(lesson.title, exercise.title, exercise.prompt);
 
   const inferredFormat: PracticeExerciseFormat = isSetupConfirm
     ? 'multiple_choice'
-    : isCliCmd
-      ? 'configuration_analysis'
-      : exercise.responseFormat === 'short_written' &&
-          lesson.format === 'coding_and_debugging' &&
-          detectedCodeLang
-        ? exercise.type === 'debugging'
-          ? 'debugging'
-          : 'code_writing'
-        : exercise.responseFormat ??
-          (exercise.options && exercise.options.length >= 2
-            ? exercise.correctOptionIds && exercise.correctOptionIds.length > 1
-              ? 'multiple_select'
-              : 'multiple_choice'
-            : typeof exercise.expectedNumericValue === 'number'
-              ? 'numerical'
-              : exercise.type === 'debugging' && detectedCodeLang
-                ? 'debugging'
-                : exercise.starterCode && detectedCodeLang
-                  ? 'code_writing'
-                  : exercise.type === 'design'
-                    ? 'architecture_decision'
-                    : lesson.format === 'coding_and_debugging'
+    : hasRealTerminal
+      ? 'terminal_command'
+      : hasRealSequence
+        ? 'sequence'
+        : explicitInteraction
+          ? interactionTypeToPracticeFormat(explicitInteraction)
+          : isCliCmd
+            ? 'configuration_analysis'
+            : exercise.responseFormat ??
+              (exercise.options && exercise.options.length >= 2
+                ? exercise.correctOptionIds && exercise.correctOptionIds.length > 1
+                  ? 'multiple_select'
+                  : 'multiple_choice'
+                : typeof exercise.expectedNumericValue === 'number'
+                  ? 'numerical'
+                  : exercise.type === 'debugging' && detectedCodeLang
+                    ? 'debugging'
+                    : exercise.starterCode && detectedCodeLang
                       ? 'code_writing'
-                      : lesson.format === 'cloud_and_operations' ||
-                          lesson.format === 'troubleshooting_and_cli'
-                        ? 'configuration_analysis'
-                        : 'short_written');
+                      : exercise.type === 'design'
+                        ? 'architecture_decision'
+                        : lesson.format === 'coding_and_debugging'
+                          ? 'code_writing'
+                          : lesson.format === 'cloud_and_operations' ||
+                              lesson.format === 'troubleshooting_and_cli'
+                            ? 'configuration_analysis'
+                            : 'short_written');
+
+  const resolvedInteractionType = resolveChallengeInteractionType({
+    interactionType: explicitInteraction,
+    format: inferredFormat,
+    options: isSetupConfirm ? SETUP_CONFIRMATION_OPTIONS : exercise.options,
+    correctOptionIds: exercise.correctOptionIds,
+    expectedNumericValue: exercise.expectedNumericValue,
+    acceptedCommands: exercise.acceptedCommands,
+    sequenceItems: exercise.sequenceItems,
+    starterCode: exercise.starterCode,
+    type: exercise.type,
+  });
 
   const isCode =
     !isSetupConfirm &&
@@ -1455,13 +1538,15 @@ export function buildPracticeExerciseFromLessonExercise(params: {
     mode: decision.mode,
     difficulty: decision.difficulty,
     format: inferredFormat,
+    interactionType: resolvedInteractionType,
     title: isAnySetupCheck ? `Setup Check: ${lesson.title}` : exercise.title,
     prompt: isAnySetupCheck
       ? normalizedContract.prompt.length > 0 && !isQuizQuestionPrompt
         ? `${normalizedContract.prompt} Complete the steps in the Lesson Guide on your machine, verify the expected output, and confirm below.`
         : `Complete the setup steps in the Lesson Guide for "${lesson.title}", verify the expected output on your machine, and confirm your status below.`
       : normalizedContract.prompt,
-    scenarioContext: `Lesson challenge for "${lesson.title}".`,
+    scenarioContext:
+      exercise.scenarioContext?.trim() || `Lesson challenge for "${lesson.title}".`,
     instructions: [
       ...(splitCriteriaForRubric.length > 0
         ? splitCriteriaForRubric
@@ -1488,6 +1573,29 @@ export function buildPracticeExerciseFromLessonExercise(params: {
           expectedNumericValue: exercise.expectedNumericValue,
           numericTolerance: exercise.numericTolerance ?? 0.01,
           ...(exercise.numericUnit ? { numericUnit: exercise.numericUnit } : {}),
+        }
+      : {}),
+    ...(inferredFormat === 'terminal_command'
+      ? {
+          terminalPrompt: exercise.terminalPrompt || '$',
+          ...(exercise.starterCommand ? { starterCommand: exercise.starterCommand } : {}),
+          ...(exercise.acceptedCommands
+            ? { acceptedCommands: [...exercise.acceptedCommands] }
+            : {}),
+          ...(exercise.requiredCommandTokens
+            ? { requiredCommandTokens: [...exercise.requiredCommandTokens] }
+            : {}),
+          ...(exercise.simulatedStdout
+            ? { simulatedStdout: exercise.simulatedStdout }
+            : {}),
+        }
+      : {}),
+    ...(inferredFormat === 'sequence' && exercise.sequenceItems
+      ? {
+          sequenceItems: exercise.sequenceItems.map((s) => ({ ...s })),
+          ...(exercise.correctSequenceIds
+            ? { correctSequenceIds: [...exercise.correctSequenceIds] }
+            : {}),
         }
       : {}),
     ...(!isSetupConfirm && !isCliCmd && finalStarterCode
@@ -1535,7 +1643,8 @@ export function buildPracticeExerciseFromLessonExercise(params: {
         `A complete answer satisfies all criteria: ${criteriaSummary}.`,
     explanation: isSetupConfirm
       ? 'Setup checks confirm your local or external environment is configured cleanly before moving on to hands-on coding and deployment challenges.'
-      : `Evaluates your mastery of "${lesson.title}" against the stated acceptance criteria.`,
+      : exercise.explanation?.trim() ||
+        `Evaluates your mastery of "${lesson.title}" against the stated acceptance criteria.`,
     generatedByModel: 'lesson_embedded_challenge',
     generatedAt: nowIso,
   };

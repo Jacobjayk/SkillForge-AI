@@ -13,7 +13,7 @@ export interface GuidedStarterCodeInput {
 
 const RESERVED_OR_DUNDER = (name: string) =>
   /^__.*__$/.test(name) ||
-  /^(str|int|float|bool|list|dict|tuple|set|true|false|null|none|main|init|self|cls|async|await|json|http|yaml|env|app|api|url|utc|iso|status|create|build|define|write|implement|endpoint|handler|route|return|that)$/i.test(
+  /^(str|int|float|bool|list|dict|tuple|set|true|false|null|none|main|init|self|cls|async|await|json|http|yaml|env|app|api|url|utc|iso|status|create|build|define|write|implement|endpoint|handler|route|return|that|using|with|from|into|over|under|when|where|which|while|after|before|aiohttp|httpx|requests|fastapi|pydantic|uvicorn|pytest|asyncio|openai|anthropic|qdrant|chroma|numpy|pandas|torch|venv|pip|curl|docker)$/i.test(
     name
   );
 
@@ -75,18 +75,27 @@ function deriveRouteFunctionName(path: string, method: string): string {
 }
 
 function extractFunctionName(text: string): string | null {
-  const fnMatch = text.match(
-    /\b(?:[Ff]unction|[Mm]ethod|def|[Hh]andler|[Ee]ndpoint)\s+(?:named|called)?\s*['"`]?([a-z_][a-zA-Z0-9_]{2,})['"`]?/
+  const defCallMatch = text.match(
+    /\b(?:def|func|function)\s+([a-z_][a-zA-Z0-9_]{2,})\s*\(/
   );
-  if (fnMatch?.[1] && !RESERVED_OR_DUNDER(fnMatch[1])) {
-    return fnMatch[1];
+  if (defCallMatch?.[1] && !RESERVED_OR_DUNDER(defCallMatch[1])) {
+    return defCallMatch[1];
   }
-  const quoted = text.match(/['"`]([A-Za-z_][A-Za-z0-9_]*)['"`]/g) ?? [];
-  for (const raw of quoted) {
-    const clean = raw.slice(1, -1);
-    if (/^[a-z_][a-zA-Z0-9_]{2,}$/.test(clean) && !RESERVED_OR_DUNDER(clean)) {
-      return clean;
-    }
+  const fnQuotedMatch = text.match(
+    /\b(?:[Ff]unction|[Mm]ethod|[Hh]andler|[Ee]ndpoint|[Cc]oroutine)\s+(?:(?:named|called)\s+)?['"`]([a-z_][a-zA-Z0-9_]{2,})['"`]/
+  );
+  if (fnQuotedMatch?.[1] && !RESERVED_OR_DUNDER(fnQuotedMatch[1])) {
+    return fnQuotedMatch[1];
+  }
+  const fnNamedMatch = text.match(
+    /\b(?:[Ff]unction|[Mm]ethod|[Hh]andler|[Ee]ndpoint|[Cc]oroutine)\s+(?:named|called)\s+([a-z_][a-zA-Z0-9_]{2,})\b/
+  );
+  if (fnNamedMatch?.[1] && !RESERVED_OR_DUNDER(fnNamedMatch[1])) {
+    return fnNamedMatch[1];
+  }
+  const quotedCall = text.match(/['"`]([a-z_][a-zA-Z0-9_]{2,})\s*\([^'"`]*\)['"`]/);
+  if (quotedCall?.[1] && !RESERVED_OR_DUNDER(quotedCall[1])) {
+    return quotedCall[1];
   }
   return null;
 }

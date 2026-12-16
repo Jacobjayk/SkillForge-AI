@@ -1,8 +1,10 @@
 import { useEffect, useRef, useState } from 'react';
 import {
   AlertTriangle,
+  ArrowDown,
   ArrowLeft,
   ArrowRight,
+  ArrowUp,
   CheckCircle2,
   Code2,
   FileCheck2,
@@ -20,7 +22,10 @@ import {
   X,
   XCircle,
 } from 'lucide-react';
-import { resolveChallengeEntryFileName } from '../../../shared/challengeUtils';
+import {
+  resolveChallengeEntryFileName,
+  resolveChallengeInteractionType,
+} from '../../../shared/challengeUtils';
 import type {
   ExecutionProgressPhase,
   ExecutionTestCaseResult,
@@ -38,6 +43,7 @@ import {
   buildSubmittedSandboxTestResults,
   extractStarterCodeAndCleanPrompt,
   findMissingTargetSymbol,
+  formatInteractionTypeLabel,
   formatPracticeAssistanceLabel,
   formatPracticeFormatLabel,
   formatPracticeOutcomeLabel,
@@ -119,6 +125,8 @@ interface SavedDraft {
   code?: string;
   numeric?: string;
   options?: string[];
+  command?: string;
+  orderedIds?: string[];
 }
 
 function loadDraft(key: string): SavedDraft | null {
@@ -176,6 +184,8 @@ export function LessonChallengeSection({
   const [numericDraft, setNumericDraft] = useState('');
   const [textDraft, setTextDraft] = useState('');
   const [codeDraft, setCodeDraft] = useState('');
+  const [commandDraft, setCommandDraft] = useState('');
+  const [orderedItemIds, setOrderedItemIds] = useState<string[]>([]);
   const [selectedHistoryId, setSelectedHistoryId] = useState<string | null>(null);
   const [historyOpen, setHistoryOpen] = useState(false);
   const [preferCodeEditor, setPreferCodeEditor] = useState<boolean | null>(null);
@@ -271,6 +281,8 @@ export function LessonChallengeSection({
       setNumericDraft('');
       setTextDraft('');
       setCodeDraft('');
+      setCommandDraft('');
+      setOrderedItemIds([]);
       setHydratedDraftKey(null);
       return;
     }
@@ -283,6 +295,8 @@ export function LessonChallengeSection({
     setNumericDraft(nextState.initialNumeric);
     setTextDraft(nextState.initialText);
     setCodeDraft(nextState.initialCode);
+    setCommandDraft(nextState.initialCommand);
+    setOrderedItemIds(nextState.initialOrderedIds);
     setHydratedDraftKey(draftKey);
   }, [
     draftKey,
@@ -296,10 +310,14 @@ export function LessonChallengeSection({
   // Persist draft automatically while editing (only after current draftKey is hydrated)
   useEffect(() => {
     if (!draftKey || !exercise || hydratedDraftKey !== draftKey) return;
+    const defaultOrder = (exercise.sequenceItems ?? []).map((i) => i.id).join(',');
     const hasContent =
       selectedOptionIds.length > 0 ||
       numericDraft.trim().length > 0 ||
       textDraft.trim().length > 0 ||
+      (commandDraft.trim().length > 0 &&
+        commandDraft !== (exercise.starterCommand ?? '')) ||
+      (orderedItemIds.length > 0 && orderedItemIds.join(',') !== defaultOrder) ||
       (codeDraft.trim().length > 0 && codeDraft !== (exercise.starterCode ?? ''));
     if (hasContent) {
       saveDraft(draftKey, {
@@ -307,6 +325,8 @@ export function LessonChallengeSection({
         numeric: numericDraft,
         text: textDraft,
         code: codeDraft,
+        command: commandDraft,
+        orderedIds: orderedItemIds,
       });
     }
   }, [
@@ -317,6 +337,8 @@ export function LessonChallengeSection({
     numericDraft,
     textDraft,
     codeDraft,
+    commandDraft,
+    orderedItemIds,
   ]);
 
   const currentAttempt: PracticeAttemptRecord | null =
@@ -333,8 +355,21 @@ export function LessonChallengeSection({
       ? session?.attempts.find((a) => a.id === selectedHistoryId)
       : null) ?? currentAttempt;
 
+  const activeInteractionType = exercise
+    ? resolveChallengeInteractionType({
+        interactionType: exercise.interactionType,
+        format: exercise.format,
+        options: exercise.options,
+        sequenceItems: exercise.sequenceItems,
+        starterCode: exercise.starterCode,
+      })
+    : null;
+
   const isRunnableCodeExercise = Boolean(
-    exercise && isCodePracticeFormat(exercise.format)
+    exercise &&
+      (activeInteractionType === 'code_editor' ||
+        activeInteractionType === 'debugging' ||
+        isCodePracticeFormat(exercise.format))
   );
   const useCodeEditorForText =
     preferCodeEditor !== null ? preferCodeEditor : false;
@@ -451,6 +486,15 @@ export function LessonChallengeSection({
     if (isObjectivePracticeFormat(exercise.format)) {
       return selectedOptionIds.length > 0;
     }
+    if (exercise.format === 'sequence') {
+      return (
+        orderedItemIds.length > 0 &&
+        orderedItemIds.length === (exercise.sequenceItems?.length ?? 0)
+      );
+    }
+    if (exercise.format === 'terminal_command') {
+      return commandDraft.trim().length > 0;
+    }
     if (exercise.format === 'numerical') {
       return numericDraft.trim().length > 0;
     }
@@ -459,6 +503,19 @@ export function LessonChallengeSection({
     }
     return textDraft.trim().length > 0;
   })();
+
+  const moveSequenceItem = (index: number, delta: -1 | 1) => {
+    if (!canEditSession) return;
+    setOrderedItemIds((prev) => {
+      const target = index + delta;
+      if (target < 0 || target >= prev.length) return prev;
+      const next = [...prev];
+      const tmp = next[index];
+      next[index] = next[target];
+      next[target] = tmp;
+      return next;
+    });
+  };
 
   const handleToggleOption = (optionId: string) => {
     if (!exercise || !canEditSession) return;
@@ -483,7 +540,9 @@ export function LessonChallengeSection({
     exercise !== null &&
     !isObjectivePracticeFormat(exercise.format) &&
     exercise.format !== 'numerical' &&
-    (isCodePracticeFormat(exercise.format) || useCodeEditorForText);
+    exercise.format !== 'terminal_command' &&
+    exercise.format !== 'sequence' &&
+    isCodePracticeFormat(exercise.format);
 
   const missingTargetSymbol =
     exercise && isCodeEditorVisible
@@ -620,11 +679,15 @@ export function LessonChallengeSection({
       exercise.format
     )
       ? { selectedOptionIds }
-      : exercise.format === 'numerical'
-        ? { numericResponse: numericDraft.trim() }
-        : isCodePracticeFormat(exercise.format)
-          ? { codeResponse: codeDraft }
-          : { textResponse: textDraft.trim() };
+      : exercise.format === 'sequence'
+        ? { orderedItemIds }
+        : exercise.format === 'terminal_command'
+          ? { commandResponse: commandDraft.trim() }
+          : exercise.format === 'numerical'
+            ? { numericResponse: numericDraft.trim() }
+            : isCodePracticeFormat(exercise.format)
+              ? { codeResponse: codeDraft }
+              : { textResponse: textDraft.trim() };
 
     knownAttemptIdsRef.current = new Set(
       (session?.attempts ?? []).map((a) => a.id)
@@ -1141,8 +1204,15 @@ export function LessonChallengeSection({
             </span>
           )}
           {exercise && (
-            <span className="px-2 py-0.5 rounded-full bg-white/5 border border-white/10 text-[11px] text-slate-300">
-              {isSetupConfirmation ? 'Setup Check' : formatPracticeFormatLabel(exercise.format)}
+            <span
+              data-testid="challenge-interaction-badge"
+              className="px-2 py-0.5 rounded-full bg-white/5 border border-white/10 text-[11px] text-slate-300"
+            >
+              {isSetupConfirmation
+                ? 'Setup Check'
+                : activeInteractionType
+                  ? formatInteractionTypeLabel(activeInteractionType)
+                  : formatPracticeFormatLabel(exercise.format)}
             </span>
           )}
         </div>
@@ -1278,6 +1348,19 @@ export function LessonChallengeSection({
               )}
             </p>
 
+            {exercise.scenarioContext &&
+              !/^Lesson challenge for "/.test(exercise.scenarioContext.trim()) && (
+                <div
+                  data-testid="challenge-scenario-context"
+                  className="p-3 rounded-lg border border-cyan-500/25 bg-cyan-500/6 text-xs text-slate-200 leading-relaxed"
+                >
+                  <div className="text-[10px] font-semibold uppercase tracking-wider text-cyan-300 mb-1">
+                    Scenario Context
+                  </div>
+                  {renderInline(exercise.scenarioContext)}
+                </div>
+              )}
+
             {cleanCriteria.length > 0 && (
               <div className="space-y-1">
                 {isSetupConfirmation && (
@@ -1399,6 +1482,131 @@ export function LessonChallengeSection({
                   </div>
                 )}
               </div>
+            ) : exercise.format === 'terminal_command' ? (
+              <div
+                data-testid="challenge-terminal-simulator"
+                className="rounded-xl border border-white/12 bg-[#080B11] overflow-hidden"
+              >
+                <div className="px-3.5 py-2 border-b border-white/8 bg-[#0D121C] flex items-center justify-between gap-2 text-[11px] font-mono text-slate-400">
+                  <span className="inline-flex items-center gap-1.5 text-emerald-300">
+                    <Terminal className="w-3.5 h-3.5" />
+                    <span>bash · simulated terminal</span>
+                  </span>
+                  {commandDraft.trim().length > 0 && (
+                    <button
+                      type="button"
+                      disabled={!canEditSession}
+                      onClick={() => setCommandDraft('')}
+                      className="text-slate-400 hover:text-white disabled:opacity-40"
+                    >
+                      Clear
+                    </button>
+                  )}
+                </div>
+                <div className="p-3.5 space-y-2.5 font-mono text-xs">
+                  <div className="flex items-center gap-2">
+                    <span className="text-emerald-400 select-none shrink-0">
+                      {exercise.terminalPrompt || '$'}
+                    </span>
+                    <label htmlFor="challenge-terminal-input" className="sr-only">
+                      Terminal command input
+                    </label>
+                    <input
+                      id="challenge-terminal-input"
+                      data-testid="challenge-terminal-input"
+                      type="text"
+                      spellCheck={false}
+                      autoCapitalize="off"
+                      autoComplete="off"
+                      autoCorrect="off"
+                      value={commandDraft}
+                      disabled={!canEditSession}
+                      onChange={(e) => setCommandDraft(e.target.value)}
+                      onKeyDown={(e) => {
+                        if (e.key === 'Enter' && canSubmit && !busy) {
+                          e.preventDefault();
+                          void handleSubmit();
+                        }
+                      }}
+                      placeholder="Enter shell command (press Enter or click Submit)..."
+                      className="flex-1 bg-transparent text-slate-100 placeholder:text-slate-600 focus:outline-none disabled:opacity-60"
+                    />
+                  </div>
+                  {viewedAttempt?.submission.commandResponse && (
+                    <div className="pt-2 border-t border-white/8 text-[11px] text-slate-400">
+                      <span className="text-slate-500">Last run:</span>{' '}
+                      <code className="text-slate-200">
+                        {viewedAttempt.submission.commandResponse}
+                      </code>
+                    </div>
+                  )}
+                </div>
+              </div>
+            ) : exercise.format === 'sequence' && exercise.sequenceItems ? (
+              <div
+                data-testid="challenge-sequence-editor"
+                className="space-y-2"
+              >
+                <div className="flex items-center justify-between text-xs text-slate-400">
+                  <span>Arrange the steps in exact execution order (top to bottom):</span>
+                  <button
+                    type="button"
+                    disabled={!canEditSession}
+                    onClick={() =>
+                      setOrderedItemIds(
+                        (exercise.sequenceItems ?? []).map((item) => item.id)
+                      )
+                    }
+                    className="text-[11px] text-slate-400 hover:text-white underline disabled:opacity-40"
+                  >
+                    Reset Order
+                  </button>
+                </div>
+                <ol className="space-y-2">
+                  {(orderedItemIds.length === exercise.sequenceItems.length
+                    ? orderedItemIds
+                    : exercise.sequenceItems.map((i) => i.id)
+                  ).map((itemId, idx, arr) => {
+                    const item = exercise.sequenceItems?.find(
+                      (s) => s.id === itemId
+                    );
+                    if (!item) return null;
+                    return (
+                      <li
+                        key={item.id}
+                        className="p-3 rounded-lg border border-white/10 bg-[#111622] flex items-center justify-between gap-3 text-xs text-slate-200"
+                      >
+                        <div className="flex items-center gap-2.5 min-w-0">
+                          <span className="w-5 h-5 rounded-full bg-cyan-500/15 border border-cyan-400/30 font-mono text-[11px] text-cyan-300 flex items-center justify-center shrink-0">
+                            {idx + 1}
+                          </span>
+                          <span className="leading-relaxed">{item.label}</span>
+                        </div>
+                        <div className="flex items-center gap-1 shrink-0">
+                          <button
+                            type="button"
+                            aria-label={`Move step ${idx + 1} up`}
+                            disabled={!canEditSession || idx === 0}
+                            onClick={() => moveSequenceItem(idx, -1)}
+                            className="p-1.5 rounded border border-white/10 bg-white/4 hover:bg-white/10 disabled:opacity-30 text-slate-200"
+                          >
+                            <ArrowUp className="w-3.5 h-3.5" />
+                          </button>
+                          <button
+                            type="button"
+                            aria-label={`Move step ${idx + 1} down`}
+                            disabled={!canEditSession || idx === arr.length - 1}
+                            onClick={() => moveSequenceItem(idx, 1)}
+                            className="p-1.5 rounded border border-white/10 bg-white/4 hover:bg-white/10 disabled:opacity-30 text-slate-200"
+                          >
+                            <ArrowDown className="w-3.5 h-3.5" />
+                          </button>
+                        </div>
+                      </li>
+                    );
+                  })}
+                </ol>
+              </div>
             ) : exercise.format === 'numerical' ? (
               <div className="flex items-center gap-2 max-w-xs">
                 <label htmlFor="challenge-numeric-input" className="sr-only">
@@ -1474,108 +1682,42 @@ export function LessonChallengeSection({
             ) : (
               <div className="space-y-2">
                 <div className="flex items-center justify-between gap-2 text-xs text-slate-400">
-                  <div className="flex items-center gap-2">
-                    <label htmlFor="lesson-challenge-text-input">
-                      {useCodeEditorForText
-                        ? `Code Workbench (${inferredEditorLanguage})`
-                        : 'Your Answer'}
-                    </label>
-                    <button
-                      type="button"
-                      onClick={() =>
-                        setPreferCodeEditor(!useCodeEditorForText)
-                      }
-                      className="inline-flex items-center gap-1 px-2 py-0.5 rounded border border-white/12 bg-white/4 hover:bg-white/8 text-[11px] text-slate-300"
-                    >
-                      <Code2 className="w-3 h-3 text-blue-400" />
-                      <span>
-                        {useCodeEditorForText ? 'Plain Text' : 'Code IDE'}
-                      </span>
-                    </button>
-                  </div>
+                  <label htmlFor="lesson-challenge-text-input">
+                    {activeInteractionType === 'short_text'
+                      ? 'Short Answer'
+                      : activeInteractionType === 'scenario'
+                        ? 'Scenario Decision & Justification'
+                        : 'Structured Response'}
+                  </label>
                   <span className="text-[11px] text-slate-500">
                     Draft auto-saved
                   </span>
                 </div>
-                {useCodeEditorForText ? (
-                  <>
-                    {renderMissingSymbolBanner(() => {
-                      const starter = exercise.starterCode ?? '';
-                      setTextDraft(starter);
-                      setTerminalOutput(null);
-                      if (draftKey) clearDraft(draftKey);
-                    })}
-                    <CodeIdeEditor
-                    id="lesson-challenge-text-input"
-                    fileName={activeEntryFileName}
-                    language={inferredEditorLanguage}
-                    value={textDraft}
-                    onChange={setTextDraft}
-                    onRunShortcut={() => {
-                      if (canSubmit) void handleSubmit();
-                    }}
-                    readOnly={editorState.isReadOnly}
-                    submissionBanner={submissionBanner}
-                    testCriteria={cleanCriteria}
-                    visibleChecks={displayVisibleChecks}
-                    expectedExamples={exercise.publicExamples ?? exercise.expectedExamples}
-                    submittedTestResults={submittedTestResults}
-                    submittedTestSummary={submittedTestSummary}
-                    terminalOutput={isRunnableCodeExercise ? terminalOutput : null}
-                    runningCode={isRunnableCodeExercise ? quickRunning : false}
-                    executionPhase={isRunnableCodeExercise ? executionPhase : null}
-                    executionPhaseDetail={
-                      isRunnableCodeExercise ? executionPhaseDetail : null
-                    }
-                    onRunCode={
-                      isRunnableCodeExercise
-                        ? () => void handleQuickRunCode()
-                        : undefined
-                    }
-                    onCancelRun={
-                      isRunnableCodeExercise ? handleCancelRun : undefined
-                    }
-                    onClearTerminal={
-                      isRunnableCodeExercise
-                        ? () => setTerminalOutput(null)
-                        : undefined
-                    }
-                    runtimeBadge={isRunnableCodeExercise ? runtimeBadge : null}
-                    starterCode={exercise.starterCode}
-                    onResetStarter={() => {
-                      const starter = exercise.starterCode ?? '';
-                      setTextDraft(starter);
-                      setTerminalOutput(null);
-                      if (draftKey) clearDraft(draftKey);
-                    }}
-                    editorHeightClass="h-65"
-                  />
-                  </>
-                ) : (
-                  <textarea
-                    id="lesson-challenge-text-input"
-                    rows={
-                      exercise.format === 'configuration_analysis' ||
-                      exercise.format === 'extended_written' ||
-                      exercise.format === 'architecture_decision'
-                        ? 7
-                        : 5
-                    }
-                    value={textDraft}
-                    disabled={!canEditSession}
-                    onChange={(e) => setTextDraft(e.target.value)}
-                    placeholder={
-                      exercise.format === 'configuration_analysis'
-                        ? 'Write the commands, YAML/config, or analysis here...'
-                        : 'Write your solution, reasoning, and verification steps...'
-                    }
-                    className={`w-full rounded-lg bg-[#111622] border border-white/12 px-3.5 py-2.5 text-sm text-slate-100 placeholder:text-slate-500 focus:border-blue-500 focus:outline-none disabled:opacity-60 ${
-                      exercise.format === 'configuration_analysis'
-                        ? 'font-mono text-xs'
-                        : ''
-                    }`}
-                  />
-                )}
+                <textarea
+                  id="lesson-challenge-text-input"
+                  rows={
+                    activeInteractionType === 'short_text'
+                      ? 4
+                      : 7
+                  }
+                  value={textDraft}
+                  disabled={!canEditSession}
+                  onChange={(e) => setTextDraft(e.target.value)}
+                  placeholder={
+                    exercise.format === 'configuration_analysis'
+                      ? 'Write the commands, YAML/config, or analysis here...'
+                      : activeInteractionType === 'scenario'
+                        ? 'State your decision clearly and justify the trade-offs against the scenario constraints...'
+                        : activeInteractionType === 'short_text'
+                          ? 'Write a concise, accurate answer...'
+                          : 'Complete each evaluation criterion clearly...'
+                  }
+                  className={`w-full rounded-lg bg-[#111622] border border-white/12 px-3.5 py-2.5 text-sm text-slate-100 placeholder:text-slate-500 focus:border-blue-500 focus:outline-none disabled:opacity-60 ${
+                    exercise.format === 'configuration_analysis'
+                      ? 'font-mono text-xs'
+                      : ''
+                  }`}
+                />
               </div>
             )}
           </div>

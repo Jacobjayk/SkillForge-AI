@@ -3,18 +3,26 @@ import { transformSync } from 'esbuild';
 import type {
   Assessment,
   ChallengeExpectedExample,
+  ChallengeInteractionType,
+  ChallengePrivateTestCase,
   ChallengeRuntimeRequirements,
   ChallengeVisibleCheck,
   Exercise,
+  InstructionalFormat,
   LabLanguage,
   LearningPath,
   Lesson,
+  PracticeExerciseOption,
   PublicLessonExercise,
 } from '../../shared/types';
 import {
+  classifyLessonObjectiveForChallenge,
   extractStarterCodeAndCleanPrompt,
   extractTargetSignatureFromCode,
   extractTodoLocations,
+  parseChallengeInteractionType,
+  presentPublicSequenceItems,
+  resolveChallengeInteractionType,
   splitStructuredCriteria,
 } from '../../shared/challengeUtils';
 import { synthesizeGuidedStarterCode } from './starterCodeScaffold';
@@ -983,6 +991,484 @@ export function validateAndPrepareStarterCode(params: {
   };
 }
 
+export interface GeneratedChallengeValidationInput {
+  interactionType?: ChallengeInteractionType | string | null;
+  title: string;
+  prompt: string;
+  scenarioContext?: string;
+  acceptanceCriteria?: string[];
+  hints?: ReadonlyArray<string | { guidance?: string; prompt?: string }>;
+  options?: ReadonlyArray<PracticeExerciseOption>;
+  correctOptionIds?: ReadonlyArray<string>;
+  expectedNumericValue?: number;
+  numericTolerance?: number;
+  numericUnit?: string;
+  terminalPrompt?: string;
+  acceptedCommands?: ReadonlyArray<string>;
+  sequenceItems?: ReadonlyArray<PracticeExerciseOption>;
+  correctSequenceIds?: ReadonlyArray<string>;
+  starterCode?: string;
+  language?: string;
+  targetSignature?: string;
+  expectedExamples?: ReadonlyArray<ChallengeExpectedExample>;
+  visibleChecks?: ReadonlyArray<ChallengeVisibleCheck>;
+  privateTestCases?: ReadonlyArray<ChallengePrivateTestCase>;
+  sandboxTestCode?: string;
+  referenceSolution?: string;
+  runtimeRequirements?: ChallengeRuntimeRequirements;
+  lessonContext?: {
+    subject: string;
+    lessonTitle: string;
+    lessonFormat?: InstructionalFormat;
+    objectives?: string[];
+    exampleLanguages?: string[];
+    nonProgramming?: boolean;
+  };
+  pythonAstCheck?: PythonAstCheckFn;
+}
+
+export interface GeneratedChallengeValidationResult {
+  valid: boolean;
+  interactionType?: ChallengeInteractionType;
+  errors: string[];
+}
+
+const ARTIFICIAL_SIGNATURE_RE =
+  /\b(?:def|function|func)\s+(?:verify_[a-z0-9_]+|apply_[a-z0-9_]+|practice_[a-z0-9_]+|solve_challenge|solveChallenge|using|aiohttp|venv|pip_install)\s*\(/i;
+
+const NON_CODING_TODO_PROSE_RE =
+  /(?:selects?\s+option\s+[a-f]\b|choose\s+option\s+[a-f]\b|solution\s+meets\s+all\s+functional\s+and\s+validation\s+requirements|complete\s+the\s+deliverable\s+so\s+it\s+satisfies)/i;
+
+const DESCRIPTIVE_NON_EXECUTABLE_OUTPUT_RE =
+  /^(?:html\s+page\s+containing\b|swagger\s+ui\s+(?:page|showing)\b|a\s+working\s+|selects?\s+option\s+[a-f]\b|server\s+(?:starts|runs|listens)\b|all\s+tests\s+pass\b|no\s+errors?\s+thrown\b|terminal\s+displays\b)/i;
+
+const UNDECLARED_TEST_VAR_INPUT_RE =
+  /^(?:client\.(?:get|post|put|delete|patch)\(|response\.(?:status_code|json\(\)|text)\b)/i;
+
+const SHELL_ONLY_OPERATION_IN_CODE_RE =
+  /(?:^|\n)\s*(?:source\s+\.?venv\/bin\/activate|\.?venv\\Scripts\\activate|python3?\s+-m\s+venv\b|pip3?\s+install\b|uvicorn\s+[a-zA-Z0-9_.:-]+\s+--reload\b)/i;
+
+const GENERIC_HINT_RE =
+  /^(?:focus\s+on\s+the\s+key\s+topics:|check\s+your\s+solution\s+directly\s+against:|solution\s+meets\s+all\s+functional)/i;
+
+function normalizeLabLangStrict(raw?: string): LabLanguage | null {
+  const key = (raw ?? '').trim().toLowerCase();
+  if (key === 'python' || key === 'py') return 'python';
+  if (key === 'javascript' || key === 'js') return 'javascript';
+  if (key === 'typescript' || key === 'ts') return 'typescript';
+  if (key === 'go' || key === 'golang') return 'go';
+  if (key === 'csharp' || key === 'c#' || key === 'cs') return 'csharp';
+  return null;
+}
+
+/**
+ * Strict pre-save / pre-publish semantic & structural validator for generated
+ * challenges across all 10 explicit interaction types.
+ * Rejects malformed or pedagogically mismatched challenges (such as non-coding
+ * venv/CLI quizzes disguised as Python function stubs) so callers can retry
+ * with specific feedback instead of silently degrading into broken coding stubs.
+ */
+export function validateGeneratedChallenge(
+  input: GeneratedChallengeValidationInput
+): GeneratedChallengeValidationResult {
+  const errors: string[] = [];
+  const parsedType = parseChallengeInteractionType(input.interactionType);
+  if (!parsedType) {
+    return {
+      valid: false,
+      errors: [
+        `Challenge must explicitly declare a valid interactionType (received "${String(input.interactionType ?? '')}").`,
+      ],
+    };
+  }
+
+  const promptText = (input.prompt ?? '').trim();
+  const criteriaList = (input.acceptanceCriteria ?? [])
+    .map((c) => c.trim())
+    .filter(Boolean);
+  const criteriaJoined = criteriaList.join(' ');
+  const combinedTaskText = `${input.title ?? ''} ${promptText} ${criteriaJoined}`;
+
+  if (promptText.length < 10) {
+    errors.push('Challenge prompt is missing or too short.');
+  }
+
+  // 1. Objective & subject alignment checks
+  if (input.lessonContext) {
+    const profile = classifyLessonObjectiveForChallenge(input.lessonContext);
+    if (
+      profile.forbidCodeEditor &&
+      (parsedType === 'code_editor' || parsedType === 'debugging')
+    ) {
+      errors.push(
+        `interactionType "${parsedType}" mismatches lesson objective "${input.lessonContext.lessonTitle}": ${profile.rationale} Allowed types: ${profile.allowedInteractionTypes.join(', ')}.`
+      );
+    }
+    if (profile.forbidTerminalSimulator && parsedType === 'terminal_command') {
+      errors.push(
+        `interactionType "terminal_command" mismatches lesson objective "${input.lessonContext.lessonTitle}": ${profile.rationale} Allowed types: ${profile.allowedInteractionTypes.join(', ')}.`
+      );
+    }
+  }
+
+  // 2. Prompt-vs-format coherence (never allow MCQ prose without MCQ interactionType)
+  const looksLikeOptionSelectionQuestion =
+    /\b(?:selects?\s+option\s+[a-f]\b|choose\s+(?:the\s+correct\s+)?option\s+[a-f]\b|which\s+of\s+the\s+following\s+options?\b)/i.test(
+      combinedTaskText
+    ) ||
+    (/^(?:which\s+command|which\s+statement|which\s+flag|which\s+http\s+status)\b/i.test(
+      promptText
+    ) &&
+      parsedType !== 'terminal_command' &&
+      parsedType !== 'short_text' &&
+      parsedType !== 'multiple_choice' &&
+      parsedType !== 'multiple_select');
+
+  if (
+    looksLikeOptionSelectionQuestion &&
+    parsedType !== 'multiple_choice' &&
+    parsedType !== 'multiple_select'
+  ) {
+    errors.push(
+      `Task asks an option-selection question ("${promptText.slice(0, 80)}"), so interactionType must be "multiple_choice" or "multiple_select" (not "${parsedType}").`
+    );
+  }
+
+  // Never allow virtual environment shell activation / pip install to be disguised as code_editor
+  if (
+    (parsedType === 'code_editor' || parsedType === 'debugging') &&
+    /\b(?:activate\s+(?:a\s+|the\s+)?virtual\s+environment|source\s+\.?venv\/bin\/activate|\.?venv\\Scripts\\activate|python\s+-m\s+venv)\b/i.test(
+      combinedTaskText
+    ) &&
+    !/\b(?:FastAPI|BaseModel|async\s+def|@app\.)\b/.test(promptText)
+  ) {
+    errors.push(
+      'Virtual environment creation/activation is a shell operation not supported by Python/Pyodide code_editor; use "multiple_choice" or "terminal_command".'
+    );
+  }
+
+  // 3. Per-interaction-type required fields & constraints
+  if (parsedType === 'multiple_choice' || parsedType === 'multiple_select') {
+    const opts = (input.options ?? []).filter(
+      (o) => o?.id?.trim() && o?.label?.trim()
+    );
+    if (opts.length < 3) {
+      errors.push(
+        `${parsedType} requires at least 3 answer options with non-empty id and label (found ${opts.length}).`
+      );
+    }
+    const idSet = new Set<string>();
+    const labelSet = new Set<string>();
+    for (const o of opts) {
+      const idKey = o.id.trim().toLowerCase();
+      const labelKey = o.label.trim().toLowerCase();
+      if (idSet.has(idKey)) {
+        errors.push(`${parsedType} contains duplicate option id "${o.id}".`);
+      }
+      idSet.add(idKey);
+      if (labelSet.has(labelKey)) {
+        errors.push(`${parsedType} contains duplicate option label "${o.label}".`);
+      }
+      labelSet.add(labelKey);
+      if (/^option\s+[a-f0-9]$/i.test(o.label.trim())) {
+        errors.push(`${parsedType} contains placeholder option label "${o.label}".`);
+      }
+    }
+    const rawIds = new Set(opts.map((o) => o.id.trim()));
+    const correctIds = (input.correctOptionIds ?? [])
+      .map((id) => id.trim())
+      .filter(Boolean);
+    if (correctIds.length === 0) {
+      errors.push(`${parsedType} must specify correctOptionIds.`);
+    } else if (parsedType === 'multiple_choice' && correctIds.length !== 1) {
+      errors.push(
+        `multiple_choice must specify exactly 1 correctOptionId (found ${correctIds.length}).`
+      );
+    }
+    for (const cid of correctIds) {
+      if (!rawIds.has(cid)) {
+        errors.push(
+          `correctOptionId "${cid}" does not match any option id (${Array.from(rawIds).join(', ')}).`
+        );
+      }
+    }
+    if (input.starterCode && input.starterCode.trim().length > 0) {
+      errors.push(`${parsedType} must not include starterCode.`);
+    }
+    if (input.runtimeRequirements) {
+      errors.push(`${parsedType} must not declare code runtimeRequirements.`);
+    }
+  } else if (parsedType === 'code_editor' || parsedType === 'debugging') {
+    const lang = normalizeLabLangStrict(
+      input.language ?? input.runtimeRequirements?.language
+    );
+    if (!lang) {
+      errors.push(
+        `${parsedType} requires a supported programming language (python, javascript, typescript, go, or csharp).`
+      );
+    }
+    const rawStarter = (input.starterCode ?? '').trim();
+    if (!rawStarter) {
+      errors.push(`${parsedType} requires non-empty starterCode.`);
+    } else if (lang) {
+      const repaired = repairStarterCode(rawStarter, lang);
+      const syntax = validateStarterCodeSyntax(repaired, lang, {
+        pythonAstCheck: input.pythonAstCheck,
+      });
+      if (!syntax.valid) {
+        errors.push(
+          `${parsedType} starterCode failed ${lang} syntax validation: ${syntax.errors.join('; ')}`
+        );
+      }
+      if (ARTIFICIAL_SIGNATURE_RE.test(repaired)) {
+        errors.push(
+          `${parsedType} starterCode uses an artificial/placeholder function name ("${(repaired.match(ARTIFICIAL_SIGNATURE_RE) ?? [''])[0]}"). Use a domain-meaningful signature matching the lesson task.`
+        );
+      }
+      if (NON_CODING_TODO_PROSE_RE.test(repaired)) {
+        errors.push(
+          `${parsedType} starterCode embeds non-coding or generic rubric prose inside a TODO comment.`
+        );
+      }
+      if (SHELL_ONLY_OPERATION_IN_CODE_RE.test(repaired)) {
+        errors.push(
+          `${parsedType} starterCode contains shell/CLI activation or package-install commands that cannot run in the ${lang} code runtime.`
+        );
+      }
+
+      const sig =
+        input.targetSignature?.trim() ||
+        extractTargetSignatureFromCode(repaired, lang);
+      if (!sig) {
+        errors.push(
+          `${parsedType} must define or expose a clear targetSignature (function, class, method, or route).`
+        );
+      } else if (ARTIFICIAL_SIGNATURE_RE.test(sig)) {
+        errors.push(
+          `${parsedType} targetSignature "${sig}" is artificial/placeholder.`
+        );
+      }
+    }
+
+    const examples = input.expectedExamples ?? [];
+    for (const ex of examples) {
+      if (DESCRIPTIVE_NON_EXECUTABLE_OUTPUT_RE.test((ex.output ?? '').trim())) {
+        errors.push(
+          `expectedExamples output "${ex.output}" is a prose description rather than a concrete testable value/payload.`
+        );
+      }
+      if (UNDECLARED_TEST_VAR_INPUT_RE.test((ex.input ?? '').trim())) {
+        errors.push(
+          `expectedExamples input "${ex.input}" references undeclared test variables (use HTTP "GET /path" or direct function calls instead).`
+        );
+      }
+    }
+    for (const vc of input.visibleChecks ?? []) {
+      if (
+        vc.expectedOutput &&
+        DESCRIPTIVE_NON_EXECUTABLE_OUTPUT_RE.test(vc.expectedOutput.trim())
+      ) {
+        errors.push(
+          `visibleCheck expectedOutput "${vc.expectedOutput}" is a prose description rather than a concrete testable value.`
+        );
+      }
+    }
+
+    const hasHarness = Boolean(input.sandboxTestCode?.trim());
+    const hasPrivateTests = Boolean(
+      input.privateTestCases && input.privateTestCases.length > 0
+    );
+    const hasConcreteIoExamples =
+      examples.length > 0 &&
+      examples.every(
+        (ex) =>
+          Boolean(ex.input?.trim()) &&
+          Boolean(ex.output?.trim()) &&
+          !DESCRIPTIVE_NON_EXECUTABLE_OUTPUT_RE.test(ex.output.trim())
+      );
+    const hasConcreteVisibleChecks = Boolean(
+      input.visibleChecks &&
+        input.visibleChecks.some(
+          (vc) => Boolean(vc.input?.trim()) && Boolean(vc.expectedOutput?.trim())
+        )
+    );
+
+    if (
+      lang &&
+      ['python', 'javascript', 'typescript'].includes(lang) &&
+      !hasHarness &&
+      !hasPrivateTests &&
+      !hasConcreteIoExamples &&
+      !hasConcreteVisibleChecks
+    ) {
+      errors.push(
+        `${parsedType} in ${lang} must include executable checks (sandboxTestCode, privateTestCases, or concrete input/output expectedExamples).`
+      );
+    }
+
+    if (hasHarness) {
+      const harness = input.sandboxTestCode!.trim();
+      if (/\b(?:__import__\s*\(|eval\s*\(|exec\s*\(|subprocess\b|os\.system\s*\()/.test(harness)) {
+        errors.push(
+          'sandboxTestCode contains prohibited dynamic execution or subprocess primitives.'
+        );
+      }
+      if (lang === 'python') {
+        const harnessSyntax = validateStarterCodeSyntax(harness, 'python', {
+          pythonAstCheck: input.pythonAstCheck,
+        });
+        if (!harnessSyntax.valid) {
+          errors.push(
+            `sandboxTestCode failed Python syntax validation: ${harnessSyntax.errors.join('; ')}`
+          );
+        }
+      }
+    }
+  } else if (parsedType === 'terminal_command') {
+    const cmds = (input.acceptedCommands ?? [])
+      .map((c) => c.trim())
+      .filter(Boolean);
+    if (cmds.length === 0) {
+      errors.push(
+        'terminal_command requires acceptedCommands with at least 1 valid expected CLI command.'
+      );
+    }
+    for (const cmd of cmds) {
+      if (/^(?:def\s+|function\s+|class\s+)/.test(cmd)) {
+        errors.push(
+          `terminal_command acceptedCommand "${cmd}" looks like application source code rather than a shell command.`
+        );
+      }
+    }
+    if (input.starterCode && /\b(?:def\s+|function\s+|class\s+)/.test(input.starterCode)) {
+      errors.push('terminal_command must not include a function/class starterCode stub.');
+    }
+    if (input.runtimeRequirements) {
+      errors.push('terminal_command must not declare Python/JS code runtimeRequirements.');
+    }
+  } else if (parsedType === 'numerical') {
+    if (
+      typeof input.expectedNumericValue !== 'number' ||
+      !Number.isFinite(input.expectedNumericValue)
+    ) {
+      errors.push('numerical challenge requires a finite expectedNumericValue.');
+    }
+    if (
+      typeof input.numericTolerance !== 'number' ||
+      !Number.isFinite(input.numericTolerance) ||
+      input.numericTolerance < 0
+    ) {
+      errors.push(
+        'numerical challenge requires an explicit non-negative finite numericTolerance.'
+      );
+    }
+    if (input.starterCode?.trim()) {
+      errors.push('numerical challenge must not include code starterCode.');
+    }
+  } else if (parsedType === 'sequence') {
+    const items = (input.sequenceItems ?? []).filter(
+      (it) => it?.id?.trim() && it?.label?.trim()
+    );
+    const correctIds = (input.correctSequenceIds ?? [])
+      .map((id) => id.trim())
+      .filter(Boolean);
+    if (items.length < 3) {
+      errors.push(
+        `sequence challenge requires at least 3 sequenceItems (found ${items.length}).`
+      );
+    }
+    const itemIdSet = new Set(items.map((it) => it.id.trim()));
+    if (itemIdSet.size !== items.length) {
+      errors.push('sequence challenge contains duplicate sequenceItems ids.');
+    }
+    if (correctIds.length !== items.length) {
+      errors.push(
+        `sequence challenge correctSequenceIds length (${correctIds.length}) must match sequenceItems length (${items.length}).`
+      );
+    } else {
+      const correctSet = new Set(correctIds);
+      if (
+        correctSet.size !== items.length ||
+        correctIds.some((id) => !itemIdSet.has(id))
+      ) {
+        errors.push(
+          'sequence challenge correctSequenceIds must be an exact permutation of sequenceItems ids.'
+        );
+      }
+    }
+    if (input.starterCode?.trim()) {
+      errors.push('sequence challenge must not include code starterCode.');
+    }
+  } else if (parsedType === 'scenario') {
+    const contextLen =
+      (input.scenarioContext ?? '').trim().length + promptText.length;
+    if (contextLen < 35) {
+      errors.push(
+        'scenario challenge requires a realistic situational prompt or scenarioContext.'
+      );
+    }
+    if (criteriaList.length < 2) {
+      errors.push(
+        'scenario challenge requires a defined evaluation rubric with at least 2 acceptanceCriteria.'
+      );
+    }
+    if (input.starterCode && ARTIFICIAL_SIGNATURE_RE.test(input.starterCode)) {
+      errors.push('scenario challenge must not include artificial starterCode stubs.');
+    }
+  } else if (
+    parsedType === 'short_text' ||
+    parsedType === 'structured_response'
+  ) {
+    if (criteriaList.length < 1) {
+      errors.push(
+        `${parsedType} challenge requires defined evaluation criteria (acceptanceCriteria).`
+      );
+    }
+    if (input.starterCode && ARTIFICIAL_SIGNATURE_RE.test(input.starterCode)) {
+      errors.push(`${parsedType} challenge must not include artificial starterCode stubs.`);
+    }
+  }
+
+  // 4. Hints quality & alignment check
+  const hintTexts = (input.hints ?? [])
+    .map((h) =>
+      typeof h === 'string'
+        ? h.trim()
+        : (h?.guidance ?? h?.prompt ?? '').trim()
+    )
+    .filter(Boolean);
+
+  if (hintTexts.length === 0) {
+    errors.push('Challenge must include at least 1 actionable hint.');
+  } else {
+    for (const h of hintTexts) {
+      if (GENERIC_HINT_RE.test(h)) {
+        errors.push(`Hint "${h.slice(0, 60)}" is generic filler and does not help solve the challenge.`);
+      }
+      if (
+        (parsedType === 'code_editor' || parsedType === 'debugging') &&
+        /\bselect\s+option\s+[a-f]\b/i.test(h)
+      ) {
+        errors.push(`Hint "${h.slice(0, 60)}" refers to multiple-choice options on a coding challenge.`);
+      }
+      if (
+        (parsedType === 'multiple_choice' ||
+          parsedType === 'multiple_select' ||
+          parsedType === 'terminal_command') &&
+        /\b(?:return\s+type\s+of\s+your\s+function|def\s+verify_)\b/i.test(h)
+      ) {
+        errors.push(`Hint "${h.slice(0, 60)}" refers to a function implementation on a ${parsedType} challenge.`);
+      }
+    }
+  }
+
+  return {
+    valid: errors.length === 0,
+    interactionType: parsedType,
+    errors,
+  };
+}
+
 /**
  * Explicit allowlist serializer for an embedded Lesson Exercise.
  * Strictly separates public examples/checks from server-private answer keys,
@@ -990,12 +1476,25 @@ export function validateAndPrepareStarterCode(params: {
  */
 export function toPublicLessonExercise(exe: Exercise): PublicLessonExercise {
   const examples = exe.publicExamples ?? exe.expectedExamples;
+  const resolvedInteractionType = resolveChallengeInteractionType({
+    interactionType: exe.interactionType,
+    responseFormat: exe.responseFormat,
+    options: exe.options,
+    correctOptionIds: exe.correctOptionIds,
+    expectedNumericValue: exe.expectedNumericValue,
+    acceptedCommands: exe.acceptedCommands,
+    sequenceItems: exe.sequenceItems,
+    starterCode: exe.starterCode,
+    type: exe.type,
+  });
   return {
     id: exe.id,
     lessonId: exe.lessonId,
     title: exe.title,
     type: exe.type,
+    interactionType: resolvedInteractionType,
     prompt: exe.prompt,
+    ...(exe.scenarioContext !== undefined ? { scenarioContext: exe.scenarioContext } : {}),
     ...(exe.starterCode !== undefined ? { starterCode: exe.starterCode } : {}),
     ...(exe.language !== undefined ? { language: exe.language } : {}),
     ...(exe.entryFileName !== undefined ? { entryFileName: exe.entryFileName } : {}),
@@ -1005,6 +1504,17 @@ export function toPublicLessonExercise(exe: Exercise): PublicLessonExercise {
     ...(exe.responseFormat !== undefined ? { responseFormat: exe.responseFormat } : {}),
     ...(exe.options ? { options: exe.options.map((o) => ({ id: o.id, label: o.label })) } : {}),
     ...(exe.numericUnit !== undefined ? { numericUnit: exe.numericUnit } : {}),
+    ...(exe.terminalPrompt !== undefined ? { terminalPrompt: exe.terminalPrompt } : {}),
+    ...(exe.starterCommand !== undefined ? { starterCommand: exe.starterCommand } : {}),
+    ...(exe.sequenceItems
+      ? {
+          sequenceItems: presentPublicSequenceItems(
+            exe.sequenceItems,
+            exe.correctSequenceIds,
+            exe.id
+          ),
+        }
+      : {}),
     ...(exe.targetSignature !== undefined ? { targetSignature: exe.targetSignature } : {}),
     ...(examples
       ? {

@@ -109,6 +109,8 @@ export function AdaptivePracticePanel({
   const [numericDraft, setNumericDraft] = useState('');
   const [textDraft, setTextDraft] = useState('');
   const [codeDraft, setCodeDraft] = useState('');
+  const [commandDraft, setCommandDraft] = useState('');
+  const [orderedItemIds, setOrderedItemIds] = useState<string[]>([]);
   const [selectedHistoryAttemptId, setSelectedHistoryAttemptId] = useState<
     string | null
   >(null);
@@ -123,6 +125,8 @@ export function AdaptivePracticePanel({
     setNumericDraft('');
     setTextDraft('');
     setCodeDraft(exercise?.starterCode ?? '');
+    setCommandDraft(exercise?.starterCommand ?? '');
+    setOrderedItemIds((exercise?.sequenceItems ?? []).map((i) => i.id));
     setSelectedHistoryAttemptId(null);
   }, [session?.id, exercise?.id]);
 
@@ -146,6 +150,12 @@ export function AdaptivePracticePanel({
     if (!exercise || !actions.canSubmit || busy) return false;
     if (isObjectivePracticeFormat(exercise.format)) {
       return selectedOptionIds.length > 0;
+    }
+    if (exercise.format === 'sequence') {
+      return orderedItemIds.length === (exercise.sequenceItems?.length ?? 0) && orderedItemIds.length > 0;
+    }
+    if (exercise.format === 'terminal_command') {
+      return commandDraft.trim().length > 0;
     }
     if (exercise.format === 'numerical') {
       return numericDraft.trim().length > 0;
@@ -179,6 +189,10 @@ export function AdaptivePracticePanel({
       if (textDraft.trim().length > 0) {
         payload.textResponse = textDraft.trim();
       }
+    } else if (exercise.format === 'sequence') {
+      payload.orderedItemIds = orderedItemIds;
+    } else if (exercise.format === 'terminal_command') {
+      payload.commandResponse = commandDraft.trim();
     } else if (exercise.format === 'numerical') {
       payload.numericResponse = numericDraft.trim();
       if (textDraft.trim().length > 0) {
@@ -992,9 +1006,95 @@ export function AdaptivePracticePanel({
                       </div>
                     )}
 
+                    {/* Terminal Command */}
+                    {exercise.format === 'terminal_command' && (
+                      <div>
+                        <label
+                          htmlFor="practice-terminal-input"
+                          className="block text-xs font-medium text-slate-300 mb-1.5"
+                        >
+                          Terminal Command
+                        </label>
+                        <div className="flex items-center gap-2 rounded-lg bg-[#080B11] border border-white/12 px-3 py-2.5 font-mono text-xs">
+                          <span className="text-emerald-400 select-none">
+                            {exercise.terminalPrompt || '$'}
+                          </span>
+                          <input
+                            id="practice-terminal-input"
+                            type="text"
+                            disabled={busy}
+                            value={commandDraft}
+                            onChange={(e) => setCommandDraft(e.target.value)}
+                            placeholder="Enter command..."
+                            className="flex-1 bg-transparent text-slate-100 placeholder:text-slate-600 focus:outline-none"
+                          />
+                        </div>
+                      </div>
+                    )}
+
+                    {/* Sequence Ordering */}
+                    {exercise.format === 'sequence' && exercise.sequenceItems && (
+                      <div className="space-y-2">
+                        <div className="text-xs font-medium text-slate-300">
+                          Arrange Steps in Order
+                        </div>
+                        <ol className="space-y-1.5">
+                          {orderedItemIds.map((id, idx) => {
+                            const item = exercise.sequenceItems?.find((s) => s.id === id);
+                            if (!item) return null;
+                            return (
+                              <li
+                                key={item.id}
+                                className="flex items-center justify-between gap-2 p-2.5 rounded-lg border border-white/10 bg-[#111622] text-xs text-slate-200"
+                              >
+                                <span>
+                                  <span className="font-mono text-cyan-300 mr-2">
+                                    {idx + 1}.
+                                  </span>
+                                  {item.label}
+                                </span>
+                                <span className="flex items-center gap-1 shrink-0">
+                                  <button
+                                    type="button"
+                                    disabled={busy || idx === 0}
+                                    onClick={() =>
+                                      setOrderedItemIds((prev) => {
+                                        const next = [...prev];
+                                        [next[idx - 1], next[idx]] = [next[idx], next[idx - 1]];
+                                        return next;
+                                      })
+                                    }
+                                    className="px-2 py-0.5 rounded border border-white/10 bg-white/4 text-[11px]"
+                                  >
+                                    ↑
+                                  </button>
+                                  <button
+                                    type="button"
+                                    disabled={busy || idx === orderedItemIds.length - 1}
+                                    onClick={() =>
+                                      setOrderedItemIds((prev) => {
+                                        const next = [...prev];
+                                        [next[idx + 1], next[idx]] = [next[idx], next[idx + 1]];
+                                        return next;
+                                      })
+                                    }
+                                    className="px-2 py-0.5 rounded border border-white/10 bg-white/4 text-[11px]"
+                                  >
+                                    ↓
+                                  </button>
+                                </span>
+                              </li>
+                            );
+                          })}
+                        </ol>
+                      </div>
+                    )}
+
                     {/* Written / Scenario / Derivation / Architecture / Configuration / Practical */}
                     {!isObjectivePracticeFormat(exercise.format) &&
                       exercise.format !== 'numerical' &&
+                      exercise.format !== 'terminal_command' &&
+                      exercise.format !== 'sequence' &&
                       !isCodePracticeFormat(exercise.format) && (
                         <div>
                           <label

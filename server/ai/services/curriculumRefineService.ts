@@ -3,12 +3,17 @@ import { z } from 'zod';
 import type {
   DraftCurriculumVersion,
   DraftRefineMessage,
+  Exercise,
   InstructionalFormat,
   LearningPath,
   Lesson,
   Milestone,
   Module,
 } from '../../../shared/types';
+import {
+  classifyLessonObjectiveForChallenge,
+  interactionTypeToPracticeFormat,
+} from '../../../shared/challengeUtils';
 import { clampEstimatedMinutes } from '../../../src/utils/progression';
 import { getGeminiClient, withGeminiRetry } from '../client';
 import { getModelForRole } from '../modelConfig';
@@ -348,20 +353,29 @@ function buildPendingMicroLesson(params: {
     params.focus?.trim() ||
     `Implement and verify ${title} within ${moduleTitle}.`;
   const measurableCriteria = `Verified working solution demonstrating ${title}.`;
-  const responseFormat = nonProgramming
-    ? format === 'architecture_and_design'
-      ? ('architecture_decision' as const)
-      : ('scenario' as const)
-    : format === 'coding_and_debugging'
-      ? ('code_writing' as const)
-      : format === 'cloud_and_operations' || format === 'troubleshooting_and_cli'
-        ? ('configuration_analysis' as const)
-        : ('short_written' as const);
+  const objectiveProf = classifyLessonObjectiveForChallenge({
+    subject,
+    lessonTitle: title,
+    lessonFormat: format,
+    objectives: [objective, measurableCriteria],
+    nonProgramming,
+  });
+  const interactionType = objectiveProf.recommendedInteractionType;
+  const responseFormat = interactionTypeToPracticeFormat(interactionType);
+  const isCode = interactionType === 'code_editor' || interactionType === 'debugging';
 
-  const evaluationStrategy =
-    responseFormat === 'code_writing'
-      ? ('sandbox_execution' as const)
-      : ('ai_rubric' as const);
+  const evaluationStrategy: Exercise['evaluationStrategy'] =
+    interactionType === 'multiple_choice' || interactionType === 'multiple_select'
+      ? 'deterministic_objective'
+      : interactionType === 'numerical'
+        ? 'deterministic_numerical'
+        : interactionType === 'terminal_command'
+          ? 'deterministic_terminal'
+          : interactionType === 'sequence'
+            ? 'deterministic_sequence'
+            : isCode
+              ? 'sandbox_execution'
+              : 'ai_rubric';
 
   const now = new Date().toISOString();
   return {
@@ -420,12 +434,24 @@ function buildPendingMicroLesson(params: {
         id: `exe-${id}-0`,
         lessonId: id,
         title: `Apply ${title}`,
-        type: nonProgramming ? 'design' : 'guided',
-        prompt: `${objective} Complete the implementation so it satisfies: ${measurableCriteria}.`,
-        ...(!nonProgramming ? { language: inferCodeLanguage(subject, format) } : {}),
+        type: nonProgramming
+          ? 'design'
+          : interactionType === 'debugging'
+            ? 'debugging'
+            : interactionType === 'scenario'
+              ? 'design'
+              : 'guided',
+        interactionType,
+        prompt: `${objective} Complete the deliverable so it satisfies: ${measurableCriteria}.`,
+        ...(isCode ? { language: inferCodeLanguage(subject, format) } : {}),
         acceptanceCriteria: [measurableCriteria],
         hints: [`Focus on the core goal: ${objective}`],
-        verificationMode: evaluationStrategy === 'sandbox_execution' ? 'sandbox_execution' : 'ai_rubric',
+        verificationMode:
+          evaluationStrategy === 'sandbox_execution'
+            ? 'sandbox_execution'
+            : evaluationStrategy === 'ai_rubric'
+              ? 'ai_rubric'
+              : 'deterministic_js',
         responseFormat,
         evaluationStrategy,
       },

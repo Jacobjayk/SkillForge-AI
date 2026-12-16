@@ -188,6 +188,22 @@ export interface ChallengeRuntimeRequirements {
   executionMode: 'sandbox' | 'rubric_fallback';
 }
 
+export const CHALLENGE_INTERACTION_TYPES = [
+  'code_editor',
+  'multiple_choice',
+  'multiple_select',
+  'short_text',
+  'numerical',
+  'terminal_command',
+  'sequence',
+  'debugging',
+  'scenario',
+  'structured_response',
+] as const;
+
+export type ChallengeInteractionType =
+  (typeof CHALLENGE_INTERACTION_TYPES)[number];
+
 /**
  * Strictly learner-safe public projection of a Lesson Exercise.
  * NEVER includes server-only answer keys, evaluation rubrics, reference solutions,
@@ -198,7 +214,9 @@ export interface PublicLessonExercise {
   lessonId: string;
   title: string;
   type: 'guided' | 'independent' | 'debugging' | 'design';
+  interactionType?: ChallengeInteractionType;
   prompt: string;
+  scenarioContext?: string;
   starterCode?: string;
   language?: string;
   entryFileName?: string;
@@ -208,6 +226,9 @@ export interface PublicLessonExercise {
   responseFormat?: PracticeExerciseFormat;
   options?: PracticeExerciseOption[];
   numericUnit?: string;
+  terminalPrompt?: string;
+  starterCommand?: string;
+  sequenceItems?: PracticeExerciseOption[];
   targetSignature?: string;
   expectedExamples?: ChallengeExpectedExample[];
   publicExamples?: ChallengeExpectedExample[];
@@ -220,16 +241,23 @@ export interface Exercise extends PublicLessonExercise {
   evaluationStrategy?:
     | 'deterministic_objective'
     | 'deterministic_numerical'
+    | 'deterministic_terminal'
+    | 'deterministic_sequence'
     | 'sandbox_execution'
     | 'ai_rubric';
   /** Server-only evaluation material — stripped by toPublicLessonExercise before client delivery */
   correctOptionIds?: string[];
   expectedNumericValue?: number;
   numericTolerance?: number;
+  acceptedCommands?: string[];
+  requiredCommandTokens?: string[];
+  simulatedStdout?: string;
+  correctSequenceIds?: string[];
   partialCreditRules?: string;
   privateTestCases?: ChallengePrivateTestCase[];
   sandboxTestCode?: string;
   referenceSolution?: string;
+  explanation?: string;
 }
 
 export interface LessonDiagramNode {
@@ -1627,6 +1655,8 @@ export type PracticeExerciseFormat =
   | 'extended_written'
   | 'numerical'
   | 'mathematical_derivation'
+  | 'terminal_command'
+  | 'sequence'
   | 'scenario'
   | 'error_identification'
   | 'code_writing'
@@ -1680,6 +1710,7 @@ export interface PracticeExerciseFull {
   mode: PracticeMode;
   difficulty: PracticeDifficulty;
   format: PracticeExerciseFormat;
+  interactionType?: ChallengeInteractionType;
   title: string;
   prompt: string;
   scenarioContext?: string;
@@ -1695,6 +1726,9 @@ export interface PracticeExerciseFull {
   noveltyNote?: string;
   options?: PracticeExerciseOption[];
   numericUnit?: string;
+  terminalPrompt?: string;
+  starterCommand?: string;
+  sequenceItems?: PracticeExerciseOption[];
   starterCode?: string;
   codeLanguage?: LabLanguage;
   entryFileName?: string;
@@ -1710,6 +1744,10 @@ export interface PracticeExerciseFull {
   correctOptionIds?: string[];
   expectedNumericValue?: number;
   numericTolerance?: number;
+  acceptedCommands?: string[];
+  requiredCommandTokens?: string[];
+  simulatedStdout?: string;
+  correctSequenceIds?: string[];
   expectedAnswer: string;
   rubricCriteria: PracticeRubricCriterion[];
   partialCreditGuidance: string;
@@ -1725,6 +1763,7 @@ export interface PracticeExercisePublic {
   mode: PracticeMode;
   difficulty: PracticeDifficulty;
   format: PracticeExerciseFormat;
+  interactionType?: ChallengeInteractionType;
   title: string;
   prompt: string;
   scenarioContext?: string;
@@ -1739,6 +1778,9 @@ export interface PracticeExercisePublic {
   noveltyNote?: string;
   options?: PracticeExerciseOption[];
   numericUnit?: string;
+  terminalPrompt?: string;
+  starterCommand?: string;
+  sequenceItems?: PracticeExerciseOption[];
   starterCode?: string;
   codeLanguage?: LabLanguage;
   entryFileName?: string;
@@ -1810,6 +1852,8 @@ export interface PracticeSubmissionPayload {
   selectedOptionIds?: string[];
   numericResponse?: string;
   codeResponse?: string;
+  commandResponse?: string;
+  orderedItemIds?: string[];
 }
 
 export interface PracticeAttemptRecord {

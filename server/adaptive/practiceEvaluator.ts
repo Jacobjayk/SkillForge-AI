@@ -315,6 +315,225 @@ export function evaluateNumericalSubmission(params: {
   };
 }
 
+function normalizeShellCommand(raw: string): string {
+  return raw
+    .trim()
+    .replace(/^(?:\$|PS(?: [^>]+)?>|>|#)\s+/, '')
+    .replace(/\s+/g, ' ')
+    .replace(/^['"]|['"]$/g, '')
+    .trim();
+}
+
+/**
+ * Deterministic scoring for `terminal_command` challenges, including helpful
+ * Unix/macOS vs Windows virtual-environment activation diagnostics.
+ */
+export function evaluateTerminalCommandSubmission(params: {
+  exercise: PracticeExerciseFull;
+  commandResponse: string;
+  nowIso?: string;
+}): PracticeEvaluationResult {
+  const nowIso = params.nowIso ?? new Date().toISOString();
+  const accepted = (params.exercise.acceptedCommands ?? [])
+    .map(normalizeShellCommand)
+    .filter(Boolean);
+
+  if (accepted.length === 0) {
+    return {
+      outcome: 'ambiguous',
+      scorePercent: 0,
+      passed: false,
+      verificationMethod: 'deterministic',
+      feedbackSummary:
+        'This terminal challenge has no accepted command patterns configured; marked ambiguous without penalty.',
+      criterionResults: [],
+      reasoningGaps: [],
+      detectedMisconceptions: [],
+      suggestedNextSteps: ['Request the next recommended exercise.'],
+      explanation: params.exercise.explanation,
+      referenceSolution: params.exercise.referenceSolution,
+      uncertaintyNote: 'Missing acceptedCommands on terminal_command exercise.',
+      evaluatedAt: nowIso,
+    };
+  }
+
+  const normalizedSubmitted = normalizeShellCommand(params.commandResponse);
+  const exactMatch = accepted.some((cmd) => cmd === normalizedSubmitted);
+
+  // Detect Unix/macOS (`source .venv/bin/activate`) vs Windows (`.venv\Scripts\activate`) cross-OS mixup
+  const expectsUnixVenv = accepted.some((c) => /bin\/activate$/.test(c));
+  const expectsWinVenv = accepted.some((c) => /scripts[\\/]activate/i.test(c));
+  const submittedWinVenv = /scripts[\\/]activate(?:\.bat|\.ps1)?$/i.test(
+    normalizedSubmitted
+  );
+  const submittedUnixVenv = /^(?:source|\.)\s+\S*bin\/activate$/.test(
+    normalizedSubmitted
+  );
+  const isCrossOsVenvMixup =
+    (expectsUnixVenv && submittedWinVenv) ||
+    (expectsWinVenv && submittedUnixVenv);
+
+  const requiredTokens = params.exercise.requiredCommandTokens ?? [];
+  const matchedReqTokens =
+    requiredTokens.length > 0
+      ? requiredTokens.filter((tok) => normalizedSubmitted.includes(tok)).length
+      : 0;
+
+  const outcome: PracticeEvaluationResult['outcome'] = exactMatch
+    ? 'correct'
+    : isCrossOsVenvMixup ||
+        (requiredTokens.length > 0 &&
+          matchedReqTokens >= Math.ceil(requiredTokens.length / 2))
+      ? 'partially_correct'
+      : 'incorrect';
+
+  const scorePercent =
+    outcome === 'correct' ? 100 : outcome === 'partially_correct' ? 50 : 0;
+
+  const feedbackSummary = exactMatch
+    ? params.exercise.simulatedStdout
+      ? `Command matched and verified! Simulated output: ${params.exercise.simulatedStdout}`
+      : 'Command matched and verified!'
+    : isCrossOsVenvMixup
+      ? expectsUnixVenv
+        ? 'Close! You entered the Windows virtual-environment activation path (`.venv\\Scripts\\activate`), whereas Unix/macOS shells (bash/zsh) activate with `source .venv/bin/activate`.'
+        : 'Close! You entered the Unix/macOS activation command (`source .venv/bin/activate`), whereas Windows uses `.venv\\Scripts\\activate` (CMD) or `.venv\\Scripts\\Activate.ps1` (PowerShell).'
+      : 'Command did not match the expected syntax, flags, or arguments. Check the command structure and try again.';
+
+  return {
+    outcome,
+    scorePercent,
+    passed: outcome === 'correct',
+    verificationMethod: 'deterministic',
+    feedbackSummary,
+    criterionResults: params.exercise.rubricCriteria.map((c) => ({
+      criterionId: c.id,
+      description: c.description,
+      met:
+        outcome === 'correct'
+          ? 'full'
+          : outcome === 'partially_correct'
+            ? 'partial'
+            : 'missed',
+      scorePercent,
+      feedback:
+        outcome === 'correct'
+          ? 'Command syntax and arguments verified.'
+          : feedbackSummary,
+    })),
+    reasoningGaps:
+      outcome === 'correct'
+        ? []
+        : [
+            isCrossOsVenvMixup
+              ? 'Used activation path for a different operating system shell.'
+              : `Submitted command "${normalizedSubmitted || '(empty)'}" did not satisfy all command constraints.`,
+          ],
+    detectedMisconceptions: [],
+    suggestedNextSteps:
+      outcome === 'correct'
+        ? ['Proceed to the next lesson to apply this environment or workflow.']
+        : ['Verify the command name, subcommand/flags, and target path.'],
+    explanation: params.exercise.explanation,
+    referenceSolution: params.exercise.referenceSolution,
+    evaluatedAt: nowIso,
+  };
+}
+
+/**
+ * Deterministic scoring for `sequence` step-ordering challenges.
+ */
+export function evaluateSequenceSubmission(params: {
+  exercise: PracticeExerciseFull;
+  orderedItemIds: string[];
+  nowIso?: string;
+}): PracticeEvaluationResult {
+  const nowIso = params.nowIso ?? new Date().toISOString();
+  const expected = (params.exercise.correctSequenceIds ?? [])
+    .map((id) => id.trim())
+    .filter(Boolean);
+
+  if (expected.length < 2) {
+    return {
+      outcome: 'ambiguous',
+      scorePercent: 0,
+      passed: false,
+      verificationMethod: 'deterministic',
+      feedbackSummary:
+        'This sequence challenge has no valid target step order configured; marked ambiguous without penalty.',
+      criterionResults: [],
+      reasoningGaps: [],
+      detectedMisconceptions: [],
+      suggestedNextSteps: ['Request the next recommended exercise.'],
+      explanation: params.exercise.explanation,
+      referenceSolution: params.exercise.referenceSolution,
+      uncertaintyNote: 'Missing correctSequenceIds on sequence exercise.',
+      evaluatedAt: nowIso,
+    };
+  }
+
+  const submitted = params.orderedItemIds.map((id) => id.trim()).filter(Boolean);
+  let exactPositions = 0;
+  let firstMismatchStep: number | null = null;
+  for (let i = 0; i < expected.length; i++) {
+    if (submitted[i] === expected[i]) {
+      exactPositions++;
+    } else if (firstMismatchStep === null) {
+      firstMismatchStep = i + 1;
+    }
+  }
+
+  const sameLengthAndSet =
+    submitted.length === expected.length &&
+    new Set(submitted).size === expected.length &&
+    expected.every((id) => submitted.includes(id));
+
+  const isExact = sameLengthAndSet && exactPositions === expected.length;
+  const ratio = sameLengthAndSet ? exactPositions / expected.length : 0;
+  const scorePercent = isExact ? 100 : Math.round(ratio * 100);
+  const outcome: PracticeEvaluationResult['outcome'] = isExact
+    ? 'correct'
+    : scorePercent >= 50
+      ? 'partially_correct'
+      : 'incorrect';
+
+  return {
+    outcome,
+    scorePercent,
+    passed: isExact,
+    verificationMethod: 'deterministic',
+    feedbackSummary: isExact
+      ? `Correct order! All ${expected.length} steps are in the exact required sequence.`
+      : sameLengthAndSet
+        ? `${exactPositions} of ${expected.length} steps are in the right position (first mismatch at Step ${firstMismatchStep ?? 1}).`
+        : `Please arrange all ${expected.length} steps before submitting.`,
+    criterionResults: params.exercise.rubricCriteria.map((c) => ({
+      criterionId: c.id,
+      description: c.description,
+      met:
+        outcome === 'correct'
+          ? 'full'
+          : outcome === 'partially_correct'
+            ? 'partial'
+            : 'missed',
+      scorePercent,
+      feedback: `${exactPositions}/${expected.length} steps in exact position.`,
+    })),
+    reasoningGaps: isExact
+      ? []
+      : [
+          `Sequence diverges starting at position ${firstMismatchStep ?? 1} (${exactPositions}/${expected.length} exact matches).`,
+        ],
+    detectedMisconceptions: [],
+    suggestedNextSteps: isExact
+      ? ['Continue to the next challenge.']
+      : ['Check which prerequisite step must complete before dependent steps run.'],
+    explanation: params.exercise.explanation,
+    referenceSolution: params.exercise.referenceSolution,
+    evaluatedAt: nowIso,
+  };
+}
+
 export function sanitizeSandboxTextForLearner(
   rawText: string,
   harnessCode?: string,
@@ -518,6 +737,39 @@ export async function evaluatePracticeSubmission(params: {
     return evaluateNumericalSubmission({
       exercise,
       numericResponse: rawNum,
+      nowIso,
+    });
+  }
+
+  if (exercise.format === 'terminal_command') {
+    const rawCmd =
+      submission.commandResponse ??
+      submission.textResponse ??
+      submission.codeResponse ??
+      '';
+    if (exercise.acceptedCommands && exercise.acceptedCommands.length > 0) {
+      return evaluateTerminalCommandSubmission({
+        exercise,
+        commandResponse: rawCmd,
+        nowIso,
+      });
+    }
+    return evaluateWrittenPracticeResponse({
+      exercise,
+      submission: { textResponse: rawCmd },
+      subject: params.subject,
+      isUnexecutedCodeAdvisory: false,
+      client: params.client,
+      nowIso,
+    });
+  }
+
+  if (exercise.format === 'sequence') {
+    const orderedIds =
+      submission.orderedItemIds ?? submission.selectedOptionIds ?? [];
+    return evaluateSequenceSubmission({
+      exercise,
+      orderedItemIds: orderedIds,
       nowIso,
     });
   }

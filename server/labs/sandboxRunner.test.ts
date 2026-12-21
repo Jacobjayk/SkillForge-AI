@@ -2,6 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
+import path from 'node:path';
 import { findExerciseById } from './exercises';
 import {
   executeLabInSandbox,
@@ -800,4 +801,23 @@ test('sandboxRunner handles dict-list TESTS harnesses, run_tests() entrypoints, 
   assert.equal(topAssertFail.passedTests, 0);
   assert.equal(topAssertFail.totalTests, 1);
   assert.match(topAssertFail.testResults[0]?.message ?? '', /greeting mismatch/);
+});
+
+test('ensureContainerReadableSubmissionDir makes mounted submission directory and files readable by non-root container UID', async () => {
+  const { ensureContainerReadableSubmissionDir } = await import('./sandboxRunner');
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'sf-chmod-test-'));
+  try {
+    fs.chmodSync(tmpDir, 0o700);
+    const filePath = path.join(tmpDir, '__harness__.py');
+    fs.writeFileSync(filePath, 'print("ok")\n', 'utf-8');
+    ensureContainerReadableSubmissionDir(tmpDir);
+    if (process.platform !== 'win32') {
+      assert.equal(fs.statSync(tmpDir).mode & 0o777, 0o755);
+      assert.equal(fs.statSync(filePath).mode & 0o777, 0o644);
+    } else {
+      assert.ok(fs.existsSync(filePath));
+    }
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
 });

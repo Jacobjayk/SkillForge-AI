@@ -229,6 +229,15 @@ export function resolveSandboxExecutionPolicy(params?: {
   };
 }
 
+export function ensureContainerReadableSubmissionDir(dir: string): void {
+  fs.chmodSync(dir, 0o755);
+  for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
+    if (entry.isFile()) {
+      fs.chmodSync(path.join(dir, entry.name), 0o644);
+    }
+  }
+}
+
 /**
  * Builds hardened rootless container argument vector for production isolated execution
  * (non-root UID/GID, network disabled, read-only rootfs, dropped capabilities, strict CPU/RAM/swap/PID limits).
@@ -541,6 +550,7 @@ export class ContainerSandboxAdapter implements LabExecutionBackend {
       for (const f of params.files) {
         fs.writeFileSync(path.join(tmpDir, f.name), f.content, 'utf-8');
       }
+      ensureContainerReadableSubmissionDir(tmpDir);
       const proc = await spawnInContainerOrOsSandbox({
         runtime: policy.containerRuntime,
         language: params.language,
@@ -1249,6 +1259,35 @@ export async function executeLabInSandbox(params: {
   }
   const { policy, baseIsolation } = prep;
 
+  if (
+    params.language !== 'javascript' &&
+    params.language !== 'typescript' &&
+    params.language !== 'python'
+  ) {
+    const ex = findExerciseById(params.exerciseId);
+    return {
+      id: `exec-${Date.now()}`,
+      submissionId: params.submissionId,
+      language: params.language,
+      status: 'unavailable_runtime',
+      passed: false,
+      passedTests: 0,
+      totalTests: 0,
+      testResults: [],
+      stdout: '',
+      stderr:
+        ex?.unavailableReason ||
+        `No compiler/runtime harness for ${params.language} is available in this execution environment.`,
+      durationMs: 0,
+      timedOut: false,
+      blockedReason: `Runtime unavailable: ${params.language}`,
+      blockedSource: 'infrastructure',
+      infrastructureFailure: true,
+      sandboxIsolation: baseIsolation,
+      executedAt: now,
+    };
+  }
+
   if (policy.selectedBackend === 'dev_subprocess') {
     const runtimes = detectAvailableRuntimes();
     if (!runtimes[params.language]) {
@@ -1452,6 +1491,10 @@ if any(not r["passed"] for r in results):
         cmd = py.cmd;
         args = [...py.prefixArgs, '-I', '-B', '__harness__.py'];
       }
+    }
+
+    if (policy.selectedBackend === 'container_sandbox' && policy.containerRuntime) {
+      ensureContainerReadableSubmissionDir(tmpDir);
     }
 
     const proc =
@@ -1900,6 +1943,32 @@ export async function executePracticeCodeInSandbox(params: {
   }
   const { policy, baseIsolation } = prep;
 
+  if (
+    params.language !== 'javascript' &&
+    params.language !== 'typescript' &&
+    params.language !== 'python'
+  ) {
+    return {
+      id: `exec-prac-${Date.now()}`,
+      submissionId: params.submissionId,
+      language: params.language,
+      status: 'unavailable_runtime',
+      passed: false,
+      passedTests: 0,
+      totalTests: 0,
+      testResults: [],
+      stdout: '',
+      stderr: `No compiler/runtime harness for ${params.language} is available in this execution environment.`,
+      durationMs: 0,
+      timedOut: false,
+      blockedReason: `Runtime unavailable: ${params.language}`,
+      blockedSource: 'infrastructure',
+      infrastructureFailure: true,
+      sandboxIsolation: baseIsolation,
+      executedAt: now,
+    };
+  }
+
   if (policy.selectedBackend === 'dev_subprocess') {
     const runtimes = detectAvailableRuntimes();
     if (!runtimes[params.language]) {
@@ -2293,6 +2362,10 @@ if len(results) == 0 or any(not r["passed"] for r in results):
         cmd = py.cmd;
         args = [...py.prefixArgs, '-I', '-B', '__harness__.py'];
       }
+    }
+
+    if (policy.selectedBackend === 'container_sandbox' && policy.containerRuntime) {
+      ensureContainerReadableSubmissionDir(tmpDir);
     }
 
     const proc =

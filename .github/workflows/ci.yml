@@ -42,7 +42,13 @@ jobs:
           test -f dist-server/worker.mjs
           test -f dist-server/scripts/run-migrations.mjs
 
+      - name: Install pinned Python test dependencies
+        run: python3 -m pip install --quiet --break-system-packages fastapi==0.115.12 starlette==0.46.2 pydantic==2.11.4 httpx==0.28.1 pytest==8.3.5 || python3 -m pip install --quiet fastapi==0.115.12 starlette==0.46.2 pydantic==2.11.4 httpx==0.28.1 pytest==8.3.5
+
       - name: Run full unit test suite
+        env:
+          SANDBOX_EXECUTION_MODE: dev_subprocess
+          ALLOW_DEV_SUBPROCESS_SANDBOX: 'true'
         run: |
           TEST_FILES=$(find server src -name '*.test.ts' ! -name 'postgresRepository.integration.test.ts')
           npx tsx --test $TEST_FILES
@@ -163,6 +169,26 @@ jobs:
             --user 65532:65532 \
             skillforge-python-sandbox:ci \
             python3 -I -B -c "import fastapi, pydantic, httpx, numpy, scipy, pytest; print('sandbox ok')"
+          SANDBOX_TMP=$(mktemp -d)
+          trap 'rm -rf "$SANDBOX_TMP"' EXIT
+          chmod 755 "$SANDBOX_TMP"
+          cat <<'EOF' > "$SANDBOX_TMP/main.py"
+          from fastapi import FastAPI
+          app = FastAPI(title="CI Mount Test")
+          @app.get("/health")
+          def health():
+              return {"ok": True}
+          EOF
+          chmod 644 "$SANDBOX_TMP/main.py"
+          docker run --rm --init --user 65532:65532 --read-only --network=none \
+            --cap-drop=ALL --security-opt=no-new-privileges \
+            --memory=128m --memory-swap=128m --cpus=0.5 --pids-limit=32 \
+            --tmpfs /tmp:rw,noexec,nosuid,size=32m \
+            --tmpfs /workspace:rw,noexec,nosuid,size=64m \
+            -v "$SANDBOX_TMP:/submission:ro" -w /workspace \
+            -e HOME=/tmp -e TMPDIR=/tmp -e PYTHONDONTWRITEBYTECODE=1 -e PYTHONUNBUFFERED=1 -e PYTHONPATH=/submission \
+            skillforge-python-sandbox:ci \
+            python3 -I -B -c "from fastapi.testclient import TestClient; import main; r = TestClient(main.app).get('/health'); assert r.status_code == 200 and r.json() == {'ok': True}; print('ro-mount fastapi ok')"
 
       - name: Scan API image with Trivy
         uses: aquasecurity/trivy-action@0.28.0

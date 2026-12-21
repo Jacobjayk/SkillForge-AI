@@ -23,7 +23,8 @@ RUN npm ci --omit=dev --legacy-peer-deps && npm cache clean --force
 FROM node:22-alpine AS runtime-base
 WORKDIR /app
 ENV NODE_ENV=production
-RUN apk add --no-cache tini \
+RUN apk upgrade --no-cache \
+  && apk add --no-cache tini \
   && addgroup -g 10001 -S skillforge \
   && adduser -u 10001 -S skillforge -G skillforge
 

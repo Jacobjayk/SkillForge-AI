@@ -44,9 +44,14 @@ import { ApiRequestError, apiClient } from '../../services/apiClient';
 import {
   formatEnrichmentAttemptDetail,
   formatEnrichmentFailureBanner,
+  resolveChallengePanelState,
   shouldAutoPrioritizeLesson,
   shouldPollEnrichmentStatus,
 } from '../../utils/classroomEnrichment';
+import {
+  createClassroomChallengeLoader,
+  makePracticeCacheKey,
+} from '../../utils/classroomChallengeLoader';
 import { buildAdaptiveExplanationRequest } from '../../utils/adaptiveExplanationUi';
 import {
   extractStarterCodeAndCleanPrompt,
@@ -209,7 +214,11 @@ export function ClassroomView({
   const autoExpandedLessonIdsRef = useRef<Set<string>>(new Set());
   const localFailedLessonIdsRef = useRef<Set<string>>(new Set());
   const refreshedReadyIdsRef = useRef<Set<string>>(new Set());
-  const practiceLoadSeqRef = useRef(0);
+  const challengeLoaderRef = useRef(createClassroomChallengeLoader());
+  const effectiveCompetencyId =
+    adaptiveCompId && activeMod?.competencyIds.includes(adaptiveCompId)
+      ? adaptiveCompId
+      : activeMod?.competencyIds[0];
 
   useEffect(() => {
     setExplanationMode('original');
@@ -543,75 +552,46 @@ export function ClassroomView({
     setMoreContextOpen(false);
     setHintsOpen(false);
     if (!activePath?.id || !activeMod?.id || !activeLesson?.id) {
+      challengeLoaderRef.current.setActiveKey(null);
       setPracticeSession(null);
+      setPracticeLoadingList(false);
       return;
     }
 
     if (activeLesson.generatedByModel === 'outline_pending_expansion') {
+      challengeLoaderRef.current.setActiveKey(null);
       setPracticeSession(null);
-      setPracticeLoadingList(true);
+      setPracticeLoadingList(false);
       return;
     }
 
-    setPracticeSession((prev) =>
-      prev && prev.lessonId === activeLesson.id ? prev : null
+    const cacheKey = makePracticeCacheKey(
+      activePath.id,
+      activeMod.id,
+      activeLesson.id,
+      activeLesson.generatedByModel
     );
     let cancelled = false;
-    const loadSeq = ++practiceLoadSeqRef.current;
-    setPracticeLoadingList(true);
-    apiClient
-      .listPracticeSessions({
-        learningPathId: activePath.id,
-        moduleId: activeMod.id,
-        lessonId: activeLesson.id,
-      })
-      .then(async ({ sessions }) => {
-        if (cancelled || loadSeq !== practiceLoadSeqRef.current) return;
-        const preferred = pickPreferredPracticeSession(
-          sessions,
-          adaptiveCompId ?? activeMod.competencyIds[0]
-        );
-        if (
-          preferred &&
-          !(preferred.status === 'abandoned' && preferred.attempts.length === 0)
-        ) {
-          setPracticeSession(preferred);
-          return;
-        }
-        // Auto-open the lesson's interactive challenge immediately so starter
-        // code & TODOs are ready to edit without an extra click.
-        if (activeLesson.exercises.length > 0) {
-          try {
-            const started = await apiClient.startPracticeSession({
-              learningPathId: activePath.id,
-              moduleId: activeMod.id,
-              lessonId: activeLesson.id,
-              competencyId: adaptiveCompId ?? activeMod.competencyIds[0],
-              source: 'lesson_challenge',
-              clientRequestId: makePracticeClientRequestId('autostart'),
-            });
-            if (!cancelled && loadSeq === practiceLoadSeqRef.current) {
-              setPracticeSession(started.session);
-            }
-          } catch {
-            if (!cancelled && loadSeq === practiceLoadSeqRef.current) {
-              setPracticeSession(null);
-            }
-          }
-        } else {
-          setPracticeSession(null);
-        }
-      })
-      .catch(() => {
-        if (!cancelled && loadSeq === practiceLoadSeqRef.current) {
-          setPracticeSession(null);
-        }
-      })
-      .finally(() => {
-        if (!cancelled && loadSeq === practiceLoadSeqRef.current) {
-          setPracticeLoadingList(false);
-        }
-      });
+    void challengeLoaderRef.current.loadLesson({
+      key: cacheKey,
+      learningPathId: activePath.id,
+      moduleId: activeMod.id,
+      lessonId: activeLesson.id,
+      competencyId: effectiveCompetencyId,
+      hasExercises: activeLesson.exercises.length > 0,
+      fetchSessions: (q) => apiClient.listPracticeSessions(q),
+      startSession: (q) =>
+        apiClient.startPracticeSession({
+          ...q,
+          source: 'lesson_challenge',
+          clientRequestId: makePracticeClientRequestId('autostart'),
+        }),
+      onState: (next) => {
+        if (cancelled) return;
+        setPracticeSession(next.session);
+        setPracticeLoadingList(next.initialLoading);
+      },
+    });
 
     return () => {
       cancelled = true;
@@ -621,7 +601,8 @@ export function ClassroomView({
     activeMod?.id,
     activeLesson?.id,
     activeLesson?.generatedByModel,
-    adaptiveCompId,
+    activeLesson?.exercises.length,
+    effectiveCompetencyId,
     practiceReloadTick,
   ]);
 
@@ -1174,9 +1155,30 @@ export function ClassroomView({
     setPracticeError(err instanceof Error ? err.message : fallback);
   };
 
-  const upsertPracticeSessionState = (updated: PracticeSessionPublic) => {
-    practiceLoadSeqRef.current += 1;
-    setPracticeSession(updated);
+  const currentPracticeCacheKey = () =>
+    activePath?.id && activeMod?.id && activeLesson?.id
+      ? makePracticeCacheKey(
+          activePath.id,
+          activeMod.id,
+          activeLesson.id,
+          activeLesson.generatedByModel
+        )
+      : null;
+
+  const upsertPracticeSessionState = (
+    updated: PracticeSessionPublic,
+    targetKey?: string | null
+  ) => {
+    const resolvedKey = targetKey ?? currentPracticeCacheKey();
+    if (!resolvedKey) {
+      setPracticeSession(updated);
+      return;
+    }
+    challengeLoaderRef.current.recordMutation({
+      key: resolvedKey,
+      session: updated,
+      onState: setPracticeSession,
+    });
   };
 
   const handleStartPracticeSession = async (params: {
@@ -1185,6 +1187,7 @@ export function ClassroomView({
     forceNew?: boolean;
   }) => {
     if (practiceBusyAction) return;
+    const mutationKey = currentPracticeCacheKey();
     setPracticeBusyAction('start');
     setPracticeError(null);
     setPracticeConflictError(false);
@@ -1193,13 +1196,13 @@ export function ClassroomView({
         learningPathId: activePath.id,
         moduleId: activeMod.id,
         lessonId: activeLesson.id,
-        competencyId: adaptiveCompId ?? moduleCompetencies[0]?.id,
+        competencyId: effectiveCompetencyId ?? moduleCompetencies[0]?.id,
         ...(params.preferredMode ? { preferredMode: params.preferredMode } : {}),
         ...(params.source ? { source: params.source } : {}),
         forceNew: Boolean(params.forceNew),
         clientRequestId: makePracticeClientRequestId('pstart'),
       });
-      upsertPracticeSessionState(result.session);
+      upsertPracticeSessionState(result.session, mutationKey);
     } catch (err) {
       applyPracticeMutationError(
         err,
@@ -1214,6 +1217,7 @@ export function ClassroomView({
     submission: PracticeSubmissionPayload
   ): Promise<PracticeAttemptRecord | null> => {
     if (!practiceSession || practiceBusyAction) return null;
+    const mutationKey = currentPracticeCacheKey();
     setPracticeBusyAction('submit');
     setPracticeError(null);
     setPracticeConflictError(false);
@@ -1235,7 +1239,7 @@ export function ClassroomView({
         expectedVersion: targetSession.version,
         clientRequestId: makePracticeClientRequestId('psubmit'),
       });
-      upsertPracticeSessionState(result.session);
+      upsertPracticeSessionState(result.session, mutationKey);
       const latestAttempt =
         result.session.attempts[result.session.attempts.length - 1] ?? null;
       const passedNow = latestAttempt?.evaluation.outcome === 'correct';
@@ -1255,7 +1259,7 @@ export function ClassroomView({
       return latestAttempt;
     } catch (err) {
       if (unlockedSession) {
-        upsertPracticeSessionState(unlockedSession);
+        upsertPracticeSessionState(unlockedSession, mutationKey);
       }
       applyPracticeMutationError(
         err,
@@ -1269,6 +1273,7 @@ export function ClassroomView({
 
   const handleRequestPracticeHint = async (requestWorkedSolution = false) => {
     if (!practiceSession || practiceBusyAction) return;
+    const mutationKey = currentPracticeCacheKey();
     setPracticeBusyAction(requestWorkedSolution ? 'worked_solution' : 'hint');
     setPracticeError(null);
     setPracticeConflictError(false);
@@ -1280,7 +1285,7 @@ export function ClassroomView({
           requestWorkedSolution ? 'psol' : 'phint'
         ),
       });
-      upsertPracticeSessionState(result.session);
+      upsertPracticeSessionState(result.session, mutationKey);
     } catch (err) {
       applyPracticeMutationError(
         err,
@@ -1298,6 +1303,7 @@ export function ClassroomView({
     retryCurrent = false
   ) => {
     if (!practiceSession || practiceBusyAction) return;
+    const mutationKey = currentPracticeCacheKey();
     setPracticeBusyAction('next');
     setPracticeError(null);
     setPracticeConflictError(false);
@@ -1310,7 +1316,7 @@ export function ClassroomView({
           retryCurrent ? 'pretry' : 'pnext'
         ),
       });
-      upsertPracticeSessionState(result.session);
+      upsertPracticeSessionState(result.session, mutationKey);
     } catch (err) {
       applyPracticeMutationError(
         err,
@@ -1327,6 +1333,7 @@ export function ClassroomView({
     action: 'complete' | 'abandon' | 'resume'
   ) => {
     if (!practiceSession || practiceBusyAction) return;
+    const mutationKey = currentPracticeCacheKey();
     setPracticeBusyAction('status');
     setPracticeError(null);
     setPracticeConflictError(false);
@@ -1339,7 +1346,7 @@ export function ClassroomView({
           clientRequestId: makePracticeClientRequestId('pstatus'),
         }
       );
-      upsertPracticeSessionState(result.session);
+      upsertPracticeSessionState(result.session, mutationKey);
       if (action === 'complete') {
         await onWorkspaceRefresh().catch(() => undefined);
       }
@@ -1352,6 +1359,7 @@ export function ClassroomView({
 
   const handleReloadPracticeSession = async () => {
     if (!practiceSession) return;
+    const mutationKey = currentPracticeCacheKey();
     setPracticeBusyAction('status');
     setPracticeError(null);
     setPracticeConflictError(false);
@@ -1359,7 +1367,7 @@ export function ClassroomView({
       const { session: latest } = await apiClient.getPracticeSession(
         practiceSession.id
       );
-      upsertPracticeSessionState(latest);
+      upsertPracticeSessionState(latest, mutationKey);
     } catch (err) {
       applyPracticeMutationError(
         err,
@@ -1611,15 +1619,86 @@ export function ClassroomView({
     </div>
   );
 
+  const activeChallengePanelState = resolveChallengePanelState({
+    isPendingOutline: activeLesson.generatedByModel === 'outline_pending_expansion',
+    prepState: enrichmentStatus?.lessons[activeLesson.id]?.state,
+    hasLocalFailure: Boolean(enrichmentFailuresByLesson[activeLesson.id]),
+  });
+
+  const renderNonReadyChallengePanel = (
+    panelState: 'preparing' | 'queued' | 'failed',
+    compact = false
+  ) => {
+    const pad = compact ? 'p-4' : 'p-6';
+    if (panelState === 'failed') {
+      return (
+        <div className={`${pad} space-y-3`} data-testid="challenge-panel-failed">
+          <div className="flex items-center gap-2 text-sm font-semibold text-white">
+            <AlertTriangle className="w-4 h-4 text-red-400 shrink-0" />
+            <span>Lesson Challenge</span>
+          </div>
+          <div className="p-4 rounded-xl border border-red-500/25 bg-red-500/8 text-xs text-red-100/90 leading-relaxed">
+            Challenge unavailable while lesson preparation is failed. Click Retry in the Lesson Guide to try again.
+          </div>
+        </div>
+      );
+    }
+    if (panelState === 'queued') {
+      return (
+        <div className={`${pad} space-y-3`} data-testid="challenge-panel-queued">
+          <div className="flex items-center gap-2 text-sm font-semibold text-white">
+            <Clock className="w-4 h-4 text-amber-300 shrink-0" />
+            <span>Lesson Challenge</span>
+          </div>
+          <div className="p-4 rounded-xl border border-amber-400/25 bg-amber-500/8 text-xs text-amber-100/90 leading-relaxed">
+            Waiting in queue — challenge will load automatically once this lesson finishes preparing.
+          </div>
+        </div>
+      );
+    }
+    return (
+      <div className={`${pad} space-y-3`} data-testid="challenge-panel-preparing">
+        <div className="flex items-center gap-2 text-sm font-semibold text-white">
+          <span>Lesson Challenge</span>
+        </div>
+        <div className="p-4 rounded-xl border border-cyan-400/25 bg-cyan-500/8 flex items-center gap-2.5 text-xs text-cyan-100">
+          <Loader2 className="w-4 h-4 animate-spin text-cyan-400 shrink-0" />
+          <span>Preparing lesson challenge...</span>
+        </div>
+      </div>
+    );
+  };
+
+  const activePracticeKey =
+    activePath?.id && activeMod?.id && activeLesson?.id
+      ? makePracticeCacheKey(
+          activePath.id,
+          activeMod.id,
+          activeLesson.id,
+          activeLesson.generatedByModel
+        )
+      : null;
+  const displayedPracticeSession =
+    activePracticeKey && practiceSession?.lessonId === activeLesson.id
+      ? practiceSession
+      : activePracticeKey
+        ? challengeLoaderRef.current.getCached(activePracticeKey)
+        : null;
+  const displayedPracticeLoading =
+    activePracticeKey && displayedPracticeSession ? false : practiceLoadingList;
+
   const renderPracticeAndSummary = () => (
     <div className="space-y-6">
       <div ref={practiceSectionRef}>
+        {activeChallengePanelState !== 'ready' ? (
+          renderNonReadyChallengePanel(activeChallengePanelState, true)
+        ) : (
         <LessonChallengeSection
           lessonId={activeLesson.id}
           lessonTitle={activeLesson.title}
           lessonExercise={activeLesson.exercises[0]}
-          session={practiceSession}
-          initialLoading={practiceLoadingList}
+          session={displayedPracticeSession}
+          initialLoading={displayedPracticeLoading}
           busyAction={practiceBusyAction}
           error={practiceError}
           conflictError={practiceConflictError}
@@ -1680,6 +1759,7 @@ export function ClassroomView({
             );
           }}
         />
+        )}
       </div>
 
       <div className="pt-5 border-t border-white/8 space-y-2 max-w-[68ch]">
@@ -2787,13 +2867,16 @@ export function ClassroomView({
                 style={{ flexBasis: `${ideWidthPercent}%` }}
                 className="lg:flex-none lg:min-w-70 h-1/2 lg:h-full flex flex-col bg-[#07090E] min-w-0 overflow-hidden"
               >
+              {activeChallengePanelState !== 'ready' ? (
+                renderNonReadyChallengePanel(activeChallengePanelState)
+              ) : (
               <LessonChallengeSection
                 studioMode
                 lessonId={activeLesson.id}
                 lessonTitle={activeLesson.title}
                 lessonExercise={activeLesson.exercises[0]}
-                session={practiceSession}
-                initialLoading={practiceLoadingList}
+                session={displayedPracticeSession}
+                initialLoading={displayedPracticeLoading}
                 busyAction={practiceBusyAction}
                 error={practiceError}
                 conflictError={practiceConflictError}
@@ -2856,6 +2939,7 @@ export function ClassroomView({
                   );
                 }}
               />
+              )}
               </section>
             )}
           </div>
@@ -2881,7 +2965,11 @@ export function ClassroomView({
                     role="status"
                     className="p-3.5 rounded-lg border border-cyan-400/25 bg-cyan-500/8 flex items-center gap-2.5 text-xs text-cyan-100"
                   >
-                    <Loader2 className="w-4 h-4 animate-spin text-cyan-400 shrink-0" />
+                    {enrichmentStatus?.lessons[activeLesson.id]?.state === 'queued' ? (
+                      <Clock className="w-4 h-4 text-amber-300 shrink-0" />
+                    ) : (
+                      <Loader2 className="w-4 h-4 animate-spin text-cyan-400 shrink-0" />
+                    )}
                     <span>
                       {enrichmentStatus?.lessons[activeLesson.id]?.state === 'queued'
                         ? 'Waiting in queue — prioritized next once the current lesson finishes preparing...'

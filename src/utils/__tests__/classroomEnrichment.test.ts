@@ -4,6 +4,7 @@ import type { Lesson, PathEnrichmentStatusResponse } from '../../../shared/types
 import {
   formatEnrichmentAttemptDetail,
   formatEnrichmentFailureBanner,
+  resolveChallengePanelState,
   shouldAutoPrioritizeLesson,
   shouldPollEnrichmentStatus,
 } from '../classroomEnrichment';
@@ -228,3 +229,25 @@ test('formatEnrichmentAttemptDetail displays retry attempt counts and truncated 
   );
 });
 
+test('resolveChallengePanelState returns exact non-spinning state for ready, preparing, queued, and failed lessons', () => {
+  assert.equal(
+    resolveChallengePanelState({ isPendingOutline: false, prepState: 'failed' }),
+    'ready'
+  );
+  assert.equal(
+    resolveChallengePanelState({ isPendingOutline: true, prepState: 'processing' }),
+    'preparing'
+  );
+  assert.equal(
+    resolveChallengePanelState({ isPendingOutline: true, prepState: 'queued' }),
+    'queued'
+  );
+  assert.equal(
+    resolveChallengePanelState({ isPendingOutline: true, prepState: 'failed' }),
+    'failed'
+  );
+  assert.equal(
+    resolveChallengePanelState({ isPendingOutline: true, prepState: 'not_queued', hasLocalFailure: true }),
+    'failed'
+  );
+});

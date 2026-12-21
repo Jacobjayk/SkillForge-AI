@@ -2,8 +2,22 @@ import type {
   EnrichmentErrorCategory,
   Lesson,
   LessonEnrichmentStatusItem,
+  LessonPreparationState,
   PathEnrichmentStatusResponse,
 } from '../../shared/types';
+
+export type ChallengePanelState = 'ready' | 'preparing' | 'queued' | 'failed';
+
+export function resolveChallengePanelState(params: {
+  isPendingOutline: boolean;
+  prepState?: LessonPreparationState;
+  hasLocalFailure?: boolean;
+}): ChallengePanelState {
+  if (!params.isPendingOutline) return 'ready';
+  if (params.prepState === 'failed' || params.hasLocalFailure) return 'failed';
+  if (params.prepState === 'queued') return 'queued';
+  return 'preparing';
+}
 
 export interface EnrichmentFailurePresentation {
   category: EnrichmentErrorCategory;

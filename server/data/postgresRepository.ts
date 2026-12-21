@@ -8,10 +8,13 @@ import type {
   AIConversationMessage,
   AICostSource,
   AIProviderType,
+  AIUsageDailySummary,
+  AIUsageFundingSource,
   AIUsageQuotaConfig,
   AIUsageRecord,
   AIUsageStatus,
   AIUsageTaskType,
+  PersonalByokSafetyLimits,
   Assessment,
   AssessmentBlueprint,
   AssessmentEvaluationReport,
@@ -90,7 +93,14 @@ import type {
   TutoringWorkedSolution,
 } from '../../shared/types';
 import { getPgDb, getPgPool, schema, VECTOR_DIMENSIONS, formatVectorLiteral } from '../../src/db/index.ts';
-import { normalizeAIUsageQuota } from '../ai/usageGuardrails';
+import {
+  normalizeAIUsageFundingSource,
+  normalizeAIUsageQuota,
+  normalizePersonalByokSafetyLimits,
+  normalizeUtcIsoTimestamp,
+  resolvePlatformAIUsageLimits,
+  type PlatformAIUsageLimitOverride,
+} from '../ai/usageGuardrails';
 import {
   buildBoundedTeachingInteractionLog,
   buildPersistedKnowledgeNodeProjection,
@@ -5120,11 +5130,12 @@ export class PostgresLearningRepository implements LearningRepository {
     const db = this.dbClient();
     const saved: AIUsageRecord = {
       ...record,
+      fundingSource: normalizeAIUsageFundingSource(record.fundingSource),
       id:
         record.id ||
         `ai-usage-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`,
       userId: this.userId,
-      createdAt: record.createdAt || new Date().toISOString(),
+      createdAt: normalizeUtcIsoTimestamp(record.createdAt),
     };
     await db.insert(schema.aiUsageRecords).values({
       id: saved.id,
@@ -5133,6 +5144,7 @@ export class PostgresLearningRepository implements LearningRepository {
       model: saved.model,
       taskType: saved.taskType,
       status: saved.status,
+      fundingSource: saved.fundingSource ?? 'unknown',
       inputTokens: saved.inputTokens,
       outputTokens: saved.outputTokens,
       totalTokens: saved.totalTokens,
@@ -5176,6 +5188,7 @@ export class PostgresLearningRepository implements LearningRepository {
       model: row.model,
       taskType: row.taskType as AIUsageTaskType,
       status: row.status as AIUsageStatus,
+      fundingSource: normalizeAIUsageFundingSource(row.fundingSource),
       inputTokens: row.inputTokens ?? null,
       outputTokens: row.outputTokens ?? null,
       totalTokens: row.totalTokens ?? null,
@@ -5196,6 +5209,68 @@ export class PostgresLearningRepository implements LearningRepository {
     }));
   }
 
+  async getDailyAIUsageSummary(sinceIso: string): Promise<AIUsageDailySummary> {
+    await this.ensureSeededForUser();
+    const pool = getPgPool();
+    const res = await pool.query<{
+      funding_source: string;
+      req_count: number | string;
+      total_tokens: number | string;
+      total_cost: number | string;
+    }>(
+      `SELECT
+         COALESCE(funding_source, 'unknown') AS funding_source,
+         COUNT(*)::int AS req_count,
+         COALESCE(SUM(COALESCE(total_tokens, 0)), 0)::bigint AS total_tokens,
+         COALESCE(SUM(COALESCE(actual_cost_usd, estimated_cost_usd, 0)), 0)::double precision AS total_cost
+       FROM ai_usage_records
+       WHERE user_id = $1
+         AND created_at >= $2
+         AND status <> 'quota_exceeded'
+       GROUP BY COALESCE(funding_source, 'unknown')`,
+      [this.userId, normalizeUtcIsoTimestamp(sinceIso)]
+    );
+
+    const summary: AIUsageDailySummary = {
+      totalCountedRequests: 0,
+      platformRequestCount: 0,
+      platformTotalTokens: 0,
+      platformTotalCostUsd: 0,
+      byokRequestCount: 0,
+      byokTotalTokens: 0,
+      byokTotalCostUsd: 0,
+      unknownRequestCount: 0,
+      unknownTotalTokens: 0,
+      unknownTotalCostUsd: 0,
+    };
+
+    for (const row of res.rows) {
+      const count = Number(row.req_count ?? 0);
+      const tokens = Number(row.total_tokens ?? 0);
+      const cost = Number(row.total_cost ?? 0);
+      const src = normalizeAIUsageFundingSource(row.funding_source);
+      summary.totalCountedRequests += count;
+      if (src === 'platform') {
+        summary.platformRequestCount += count;
+        summary.platformTotalTokens += tokens;
+        summary.platformTotalCostUsd += cost;
+      } else if (src === 'byok') {
+        summary.byokRequestCount += count;
+        summary.byokTotalTokens += tokens;
+        summary.byokTotalCostUsd += cost;
+      } else {
+        summary.unknownRequestCount += count;
+        summary.unknownTotalTokens += tokens;
+        summary.unknownTotalCostUsd += cost;
+      }
+    }
+
+    summary.platformTotalCostUsd = Number(summary.platformTotalCostUsd.toFixed(6));
+    summary.byokTotalCostUsd = Number(summary.byokTotalCostUsd.toFixed(6));
+    summary.unknownTotalCostUsd = Number(summary.unknownTotalCostUsd.toFixed(6));
+    return summary;
+  }
+
   async getAIUsageQuota(): Promise<AIUsageQuotaConfig> {
     await this.ensureSeededForUser();
     const db = this.dbClient();
@@ -5209,15 +5284,15 @@ export class PostgresLearningRepository implements LearningRepository {
       return normalizeAIUsageQuota(undefined);
     }
     return normalizeAIUsageQuota({
-      dailyRequestLimit: row.dailyRequestLimit,
+      dailyRequestLimit: row.dailyRequestLimit ?? undefined,
       dailyTokenLimit: row.dailyTokenLimit ?? null,
       dailyEstimatedCostLimitUsd:
         row.dailyEstimatedCostLimitUsd !== null &&
         row.dailyEstimatedCostLimitUsd !== undefined
           ? Number(row.dailyEstimatedCostLimitUsd)
           : null,
-      maxConcurrentRequests: row.maxConcurrentRequests,
-      connectionTestsPerMinute: row.connectionTestsPerMinute,
+      maxConcurrentRequests: row.maxConcurrentRequests ?? undefined,
+      connectionTestsPerMinute: row.connectionTestsPerMinute ?? undefined,
       updatedAt: row.updatedAt,
     });
   }
@@ -5256,6 +5331,162 @@ export class PostgresLearningRepository implements LearningRepository {
         },
       });
     return next;
+  }
+
+  async getPersonalByokSafetyLimits(): Promise<PersonalByokSafetyLimits> {
+    await this.ensureSeededForUser();
+    const db = this.dbClient();
+    const rows = await db
+      .select()
+      .from(schema.aiUsageQuotas)
+      .where(eq(schema.aiUsageQuotas.userId, this.userId))
+      .limit(1);
+    const row = rows[0];
+    if (!row) {
+      return normalizePersonalByokSafetyLimits(undefined);
+    }
+    return normalizePersonalByokSafetyLimits({
+      dailyRequestLimit: row.dailyRequestLimit ?? null,
+      dailyTokenLimit: row.dailyTokenLimit ?? null,
+      dailyEstimatedCostLimitUsd:
+        row.dailyEstimatedCostLimitUsd !== null &&
+        row.dailyEstimatedCostLimitUsd !== undefined
+          ? Number(row.dailyEstimatedCostLimitUsd)
+          : null,
+      maxConcurrentRequests: row.maxConcurrentRequests ?? null,
+      connectionTestsPerMinute: row.connectionTestsPerMinute ?? null,
+      updatedAt: row.updatedAt,
+    });
+  }
+
+  async updatePersonalByokSafetyLimits(
+    patch: Partial<Omit<PersonalByokSafetyLimits, 'updatedAt'>>
+  ): Promise<PersonalByokSafetyLimits> {
+    await this.ensureSeededForUser();
+    const nowIso = new Date().toISOString();
+    const current = await this.getPersonalByokSafetyLimits();
+    const next = normalizePersonalByokSafetyLimits(
+      {
+        ...current,
+        ...patch,
+        updatedAt: nowIso,
+      },
+      nowIso
+    );
+    const db = this.dbClient();
+    // Explicitly ONLY updates personal BYOK columns — never touches adminPlatform* columns
+    await db
+      .insert(schema.aiUsageQuotas)
+      .values({
+        userId: this.userId,
+        dailyRequestLimit: next.dailyRequestLimit,
+        dailyTokenLimit: next.dailyTokenLimit,
+        dailyEstimatedCostLimitUsd: next.dailyEstimatedCostLimitUsd,
+        maxConcurrentRequests: next.maxConcurrentRequests,
+        connectionTestsPerMinute: next.connectionTestsPerMinute,
+        updatedAt: next.updatedAt,
+      })
+      .onConflictDoUpdate({
+        target: schema.aiUsageQuotas.userId,
+        set: {
+          dailyRequestLimit: next.dailyRequestLimit,
+          dailyTokenLimit: next.dailyTokenLimit,
+          dailyEstimatedCostLimitUsd: next.dailyEstimatedCostLimitUsd,
+          maxConcurrentRequests: next.maxConcurrentRequests,
+          connectionTestsPerMinute: next.connectionTestsPerMinute,
+          updatedAt: next.updatedAt,
+        },
+      });
+    return next;
+  }
+
+  async getPlatformAIUsageOverride(): Promise<PlatformAIUsageLimitOverride | null> {
+    await this.ensureSeededForUser();
+    const db = this.dbClient();
+    const rows = await db
+      .select()
+      .from(schema.aiUsageQuotas)
+      .where(eq(schema.aiUsageQuotas.userId, this.userId))
+      .limit(1);
+    const row = rows[0];
+    if (!row) return null;
+    const hasAny =
+      row.adminPlatformDailyRequestLimit !== null ||
+      row.adminPlatformDailyTokenLimit !== null ||
+      row.adminPlatformDailyCostLimitUsd !== null ||
+      row.adminPlatformMaxConcurrentRequests !== null ||
+      row.adminPlatformConnectionTestsPerMinute !== null ||
+      row.adminPlatformByokDailyRequestCeiling !== null;
+    if (!hasAny) return null;
+    return {
+      ...(row.adminPlatformDailyRequestLimit !== null
+        ? { dailyRequestLimit: row.adminPlatformDailyRequestLimit }
+        : {}),
+      ...(row.adminPlatformDailyTokenLimit !== null
+        ? { dailyTokenLimit: row.adminPlatformDailyTokenLimit }
+        : {}),
+      ...(row.adminPlatformDailyCostLimitUsd !== null
+        ? { dailyEstimatedCostLimitUsd: Number(row.adminPlatformDailyCostLimitUsd) }
+        : {}),
+      ...(row.adminPlatformMaxConcurrentRequests !== null
+        ? { maxConcurrentRequests: row.adminPlatformMaxConcurrentRequests }
+        : {}),
+      ...(row.adminPlatformConnectionTestsPerMinute !== null
+        ? { connectionTestsPerMinute: row.adminPlatformConnectionTestsPerMinute }
+        : {}),
+      ...(row.adminPlatformByokDailyRequestCeiling !== null
+        ? { byokDailyRequestCeiling: row.adminPlatformByokDailyRequestCeiling }
+        : {}),
+      updatedAt: row.updatedAt,
+    };
+  }
+
+  async updatePlatformAIUsageOverride(
+    patch: PlatformAIUsageLimitOverride
+  ): Promise<PlatformAIUsageLimitOverride> {
+    await this.ensureSeededForUser();
+    const nowIso = new Date().toISOString();
+    const current = (await this.getPlatformAIUsageOverride()) ?? {};
+    const merged: PlatformAIUsageLimitOverride = {
+      ...current,
+      ...patch,
+      updatedAt: nowIso,
+    };
+    const resolved = resolvePlatformAIUsageLimits(merged, nowIso);
+    const db = this.dbClient();
+    await db
+      .insert(schema.aiUsageQuotas)
+      .values({
+        userId: this.userId,
+        adminPlatformDailyRequestLimit: resolved.dailyRequestLimit,
+        adminPlatformDailyTokenLimit: resolved.dailyTokenLimit,
+        adminPlatformDailyCostLimitUsd: resolved.dailyEstimatedCostLimitUsd,
+        adminPlatformMaxConcurrentRequests: resolved.maxConcurrentRequests,
+        adminPlatformConnectionTestsPerMinute: resolved.connectionTestsPerMinute,
+        adminPlatformByokDailyRequestCeiling: resolved.byokDailyRequestCeiling,
+        updatedAt: nowIso,
+      })
+      .onConflictDoUpdate({
+        target: schema.aiUsageQuotas.userId,
+        set: {
+          adminPlatformDailyRequestLimit: resolved.dailyRequestLimit,
+          adminPlatformDailyTokenLimit: resolved.dailyTokenLimit,
+          adminPlatformDailyCostLimitUsd: resolved.dailyEstimatedCostLimitUsd,
+          adminPlatformMaxConcurrentRequests: resolved.maxConcurrentRequests,
+          adminPlatformConnectionTestsPerMinute: resolved.connectionTestsPerMinute,
+          adminPlatformByokDailyRequestCeiling: resolved.byokDailyRequestCeiling,
+          updatedAt: nowIso,
+        },
+      });
+    return {
+      dailyRequestLimit: resolved.dailyRequestLimit,
+      dailyTokenLimit: resolved.dailyTokenLimit,
+      dailyEstimatedCostLimitUsd: resolved.dailyEstimatedCostLimitUsd,
+      maxConcurrentRequests: resolved.maxConcurrentRequests,
+      connectionTestsPerMinute: resolved.connectionTestsPerMinute,
+      byokDailyRequestCeiling: resolved.byokDailyRequestCeiling,
+      updatedAt: nowIso,
+    };
   }
 
   async resetToSeed(): Promise<WorkspaceSnapshot> {

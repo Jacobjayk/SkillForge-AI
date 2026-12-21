@@ -31,12 +31,14 @@ import {
   type ActiveAIUsageHooks,
 } from '../runtimeContext';
 import {
-  acquireUserAIConcurrencySlotAsync,
+  acquireGuardedAIExecutionSlot,
   assertDailyQuotaAvailable,
   getProviderRateLimitRemainingMs,
   getUtcDayStartIso,
   isInteractiveAIActive,
   recordProviderRateLimitBackoff,
+  resolveEffectiveAIUsageLimits,
+  resolvePlatformAIUsageLimits,
 } from '../usageGuardrails';
 import {
   resolveFallbackConfigsForTask,
@@ -887,7 +889,16 @@ export class LessonEnrichmentQueueManager {
     }> = [];
 
     for (const [userId, repo] of this.reposByUser.entries()) {
-      const quota = await repo.getAIUsageQuota();
+      const [personalLimits, platformOverride] = await Promise.all([
+        repo.getPersonalByokSafetyLimits(),
+        repo.getPlatformAIUsageOverride(),
+      ]);
+      const platformLimits = resolvePlatformAIUsageLimits(platformOverride);
+      const effectiveMaxConcurrent = Math.min(
+        personalLimits.maxConcurrentRequests ??
+          platformLimits.maxConcurrentRequests,
+        platformLimits.maxConcurrentRequests
+      );
       const pending = await repo.listLessonEnrichmentJobs({ statuses: ['pending'] });
       for (const job of pending) {
         // When provider concurrency limit is 1, disable speculative background
@@ -900,7 +911,7 @@ export class LessonEnrichmentQueueManager {
               this.waiterKey(userId, job.learningPathId, job.lessonId)
             )
           );
-        if (quota.maxConcurrentRequests < 2 && !isForeground) {
+        if (effectiveMaxConcurrent < 2 && !isForeground) {
           continue;
         }
         const dueAt = job.nextRetryAt ? Date.parse(job.nextRetryAt) : 0;
@@ -973,14 +984,35 @@ export class LessonEnrichmentQueueManager {
     repo: LearningRepository,
     job: LessonEnrichmentJob
   ): Promise<void> {
+    // Resolve funding source early so quota enforcement matches the actual key used
+    let preResolvedFundingSource: 'platform' | 'byok' = 'platform';
+    if (!this.lessonEnrichAiClient) {
+      try {
+        const preResolved = resolveProviderConfigForTask(userId, 'lesson');
+        if (preResolved) {
+          preResolvedFundingSource =
+            preResolved.fundingSource ??
+            (preResolved.configId ? 'byok' : 'platform');
+        }
+      } catch {
+        preResolvedFundingSource = 'platform';
+      }
+    }
+
     // Yield cleanly if interactive AI requests or concurrency limits require waiting
-    const quota = await repo.getAIUsageQuota();
-    const todayRecords = await repo.listAIUsageRecords({
-      sinceIso: getUtcDayStartIso(),
-      limit: 500,
+    const [personalLimits, platformOverride, dailySummary] = await Promise.all([
+      repo.getPersonalByokSafetyLimits(),
+      repo.getPlatformAIUsageOverride(),
+      repo.getDailyAIUsageSummary(getUtcDayStartIso()),
+    ]);
+    const platformLimits = resolvePlatformAIUsageLimits(platformOverride);
+    const effectiveLimits = resolveEffectiveAIUsageLimits({
+      platformLimits,
+      personalLimits,
+      fundingSource: preResolvedFundingSource,
     });
     try {
-      assertDailyQuotaAvailable({ quota, todayRecords });
+      assertDailyQuotaAvailable({ effectiveLimits, dailySummary });
     } catch (quotaErr) {
       const classified = classifyEnrichmentError(quotaErr);
       const failTime = new Date(this.now()).toISOString();
@@ -1105,30 +1137,45 @@ export class LessonEnrichmentQueueManager {
       const existingHooks = getActiveAIUsageHooks();
       const jobUsageHooks: ActiveAIUsageHooks = {
         taskType: 'lesson',
+        fundingSource: preResolvedFundingSource,
         priority: slotPriority,
         acquireGuardrail: async () => {
-          const latestQuota = await repo.getAIUsageQuota();
-          const latestRecords = await repo.listAIUsageRecords({
-            sinceIso: getUtcDayStartIso(),
-            limit: 500,
+          const [latestPersonal, latestOverride, latestSummary] =
+            await Promise.all([
+              repo.getPersonalByokSafetyLimits(),
+              repo.getPlatformAIUsageOverride(),
+              repo.getDailyAIUsageSummary(getUtcDayStartIso()),
+            ]);
+          const latestPlatform = resolvePlatformAIUsageLimits(latestOverride);
+          const latestEffective = resolveEffectiveAIUsageLimits({
+            platformLimits: latestPlatform,
+            personalLimits: latestPersonal,
+            fundingSource: preResolvedFundingSource,
           });
-          assertDailyQuotaAvailable({
-            quota: latestQuota,
-            todayRecords: latestRecords,
-          });
-          return acquireUserAIConcurrencySlotAsync(
+          return acquireGuardedAIExecutionSlot({
             userId,
-            latestQuota.maxConcurrentRequests,
-            slotPriority,
-            slotPriority === 'background'
+            fundingSource: preResolvedFundingSource,
+            effectiveLimits: latestEffective,
+            dailySummary: latestSummary,
+            getDailySummary: () =>
+              repo.getDailyAIUsageSummary(getUtcDayStartIso()),
+            priority: slotPriority,
+            asyncWait: true,
+            ...(slotPriority === 'background'
               ? { signal: preemptController.signal, onPreempt: handlePreempt }
-              : undefined
-          );
+              : {}),
+          });
         },
         recordUsage:
           existingHooks?.recordUsage ??
           (async (entry) => {
-            await repo.recordAIUsage(entry).catch(() => undefined);
+            await repo
+              .recordAIUsage({
+                ...entry,
+                fundingSource:
+                  entry.fundingSource ?? preResolvedFundingSource,
+              })
+              .catch(() => undefined);
           }),
       };
 
@@ -1221,12 +1268,17 @@ export class LessonEnrichmentQueueManager {
                     {
                       configKey: resolved.configId ?? `${resolved.provider}:${resolved.model}`,
                       adapter: primaryAdapter,
+                      fundingSource:
+                        resolved.fundingSource ??
+                        (resolved.configId ? 'byok' : 'platform'),
                     },
                     ...fallbackConfigs.map((fb) => ({
                       configKey: fb.configId ?? `${fb.provider}:${fb.model}`,
                       adapter: createProviderAdapter(fb, {
                         fetchImpl: this.aiProviderFetch,
                       }),
+                      fundingSource:
+                        fb.fundingSource ?? (fb.configId ? 'byok' : 'platform'),
                     })),
                   ],
                   maxAttempts: fallbackChain.maxAttempts,

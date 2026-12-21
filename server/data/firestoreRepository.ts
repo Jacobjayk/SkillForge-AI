@@ -4,6 +4,7 @@ import type {
   AdaptiveAssessmentType,
   AIConversation,
   AIConversationMessage,
+  AIUsageDailySummary,
   AIUsageQuotaConfig,
   AIUsageRecord,
   Assessment,
@@ -35,6 +36,7 @@ import type {
   MisconceptionLifecycleStage,
   PersistedKnowledgeNode,
   PersistedMisconceptionRecord,
+  PersonalByokSafetyLimits,
   PracticeSession,
   PracticeSessionStatus,
   ReferenceDocumentChunk,
@@ -51,7 +53,14 @@ import type {
   WorkspaceSnapshot,
 } from '../../shared/types';
 import { sanitizePracticeSessionForClient } from '../adaptive/practiceSelector';
-import { normalizeAIUsageQuota } from '../ai/usageGuardrails';
+import {
+  normalizeAIUsageFundingSource,
+  normalizeAIUsageQuota,
+  normalizePersonalByokSafetyLimits,
+  normalizeUtcIsoTimestamp,
+  summarizeDailyAIUsage,
+  type PlatformAIUsageLimitOverride,
+} from '../ai/usageGuardrails';
 import { sanitizeAssessmentSessionForClient } from '../adaptive/assessmentLifecycle';
 import {
   RetentionEngineError,
@@ -2701,11 +2710,12 @@ export class FirestoreLearningRepository implements LearningRepository {
   ): Promise<AIUsageRecord> {
     const saved: AIUsageRecord = {
       ...record,
+      fundingSource: normalizeAIUsageFundingSource(record.fundingSource),
       id:
         record.id ||
         `ai-usage-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`,
       userId: this.userId,
-      createdAt: record.createdAt || new Date().toISOString(),
+      createdAt: normalizeUtcIsoTimestamp(record.createdAt),
     };
     await this.mutate((state) => {
       state.aiUsageRecords ??= [];
@@ -2722,7 +2732,10 @@ export class FirestoreLearningRepository implements LearningRepository {
     limit?: number;
   }): Promise<AIUsageRecord[]> {
     const state = await this.ensureState();
-    let records = [...(state.aiUsageRecords ?? [])];
+    let records = (state.aiUsageRecords ?? []).map((r) => ({
+      ...r,
+      fundingSource: normalizeAIUsageFundingSource(r.fundingSource),
+    }));
     if (filter?.sinceIso) {
       records = records.filter((r) => r.createdAt >= filter.sinceIso!);
     }
@@ -2731,6 +2744,14 @@ export class FirestoreLearningRepository implements LearningRepository {
       records = records.slice(0, filter.limit);
     }
     return records;
+  }
+
+  async getDailyAIUsageSummary(sinceIso: string): Promise<AIUsageDailySummary> {
+    const state = await this.ensureState();
+    return summarizeDailyAIUsage(
+      state.aiUsageRecords ?? [],
+      normalizeUtcIsoTimestamp(sinceIso)
+    );
   }
 
   async getAIUsageQuota(): Promise<AIUsageQuotaConfig> {
@@ -2749,6 +2770,84 @@ export class FirestoreLearningRepository implements LearningRepository {
         updatedAt: new Date().toISOString(),
       });
       state.aiUsageQuota = next;
+      state.personalByokLimits = normalizePersonalByokSafetyLimits(
+        {
+          ...(state.personalByokLimits ?? {}),
+          ...patch,
+          updatedAt: next.updatedAt,
+        },
+        next.updatedAt
+      );
+      return next;
+    });
+  }
+
+  async getPersonalByokSafetyLimits(): Promise<PersonalByokSafetyLimits> {
+    const state = await this.ensureState();
+    if (state.personalByokLimits) {
+      return normalizePersonalByokSafetyLimits(state.personalByokLimits);
+    }
+    if (state.aiUsageQuota) {
+      return normalizePersonalByokSafetyLimits(state.aiUsageQuota);
+    }
+    return normalizePersonalByokSafetyLimits(undefined);
+  }
+
+  async updatePersonalByokSafetyLimits(
+    patch: Partial<Omit<PersonalByokSafetyLimits, 'updatedAt'>>
+  ): Promise<PersonalByokSafetyLimits> {
+    return this.mutate((state) => {
+      const nowIso = new Date().toISOString();
+      const current = state.personalByokLimits
+        ? normalizePersonalByokSafetyLimits(state.personalByokLimits, nowIso)
+        : state.aiUsageQuota
+          ? normalizePersonalByokSafetyLimits(state.aiUsageQuota, nowIso)
+          : normalizePersonalByokSafetyLimits(undefined, nowIso);
+      const next = normalizePersonalByokSafetyLimits(
+        {
+          ...current,
+          ...patch,
+          updatedAt: nowIso,
+        },
+        nowIso
+      );
+      state.personalByokLimits = next;
+      const prevLegacy = normalizeAIUsageQuota(state.aiUsageQuota, nowIso);
+      state.aiUsageQuota = normalizeAIUsageQuota(
+        {
+          dailyRequestLimit:
+            next.dailyRequestLimit ?? prevLegacy.dailyRequestLimit,
+          dailyTokenLimit: next.dailyTokenLimit,
+          dailyEstimatedCostLimitUsd: next.dailyEstimatedCostLimitUsd,
+          maxConcurrentRequests:
+            next.maxConcurrentRequests ?? prevLegacy.maxConcurrentRequests,
+          connectionTestsPerMinute:
+            next.connectionTestsPerMinute ??
+            prevLegacy.connectionTestsPerMinute,
+          updatedAt: nowIso,
+        },
+        nowIso
+      );
+      return next;
+    });
+  }
+
+  async getPlatformAIUsageOverride(): Promise<PlatformAIUsageLimitOverride | null> {
+    const state = await this.ensureState();
+    return state.platformAIUsageOverride ?? null;
+  }
+
+  async updatePlatformAIUsageOverride(
+    patch: PlatformAIUsageLimitOverride
+  ): Promise<PlatformAIUsageLimitOverride> {
+    return this.mutate((state) => {
+      const nowIso = new Date().toISOString();
+      const next: PlatformAIUsageLimitOverride = {
+        ...(state.platformAIUsageOverride ?? {}),
+        ...patch,
+        updatedAt: nowIso,
+      };
+      state.platformAIUsageOverride = next;
       return next;
     });
   }

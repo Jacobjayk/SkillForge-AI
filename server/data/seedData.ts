@@ -59,6 +59,8 @@ export interface DatabaseState {
   retentionRevisionSessions?: RetentionRevisionSession[];
   aiUsageRecords?: AIUsageRecord[];
   aiUsageQuota?: AIUsageQuotaConfig;
+  personalByokLimits?: import('../../shared/types').PersonalByokSafetyLimits;
+  platformAIUsageOverride?: import('../ai/usageGuardrails').PlatformAIUsageLimitOverride | null;
   lessonEnrichmentJobs?: LessonEnrichmentJob[];
 }
 

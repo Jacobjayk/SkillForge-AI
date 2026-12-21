@@ -1290,9 +1290,19 @@ export const apiClient = {
   },
 
   updateAIUsageQuota(
-    patch: Partial<Omit<AIUsageQuotaConfig, 'updatedAt'>>
-  ): Promise<{ quota: AIUsageQuotaConfig }> {
-    return request<{ quota: AIUsageQuotaConfig }>('/api/ai/usage/quota', {
+    patch: Partial<
+      Omit<import('../../shared/types').PersonalByokSafetyLimits, 'updatedAt'>
+    >
+  ): Promise<{
+    quota: AIUsageQuotaConfig;
+    personalByokLimits?: import('../../shared/types').PersonalByokSafetyLimits;
+    platformLimits?: import('../../shared/types').PlatformAIUsageLimits;
+    effectiveLimits?: {
+      platform: import('../../shared/types').EffectiveAIUsageLimits;
+      byok: import('../../shared/types').EffectiveAIUsageLimits;
+    };
+  }> {
+    return request('/api/ai/usage/quota', {
       method: 'PATCH',
       body: JSON.stringify(patch),
     });

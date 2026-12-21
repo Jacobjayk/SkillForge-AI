@@ -339,3 +339,93 @@ test('API validates profile, path, lesson progress, and restricts global referen
   }
 });
 
+test('POST /api/workspace/reset is blocked with 403 in production before any repository mutation, retains 401 when unauthenticated, and works in dev/test', async () => {
+  const prevEnv = process.env.NODE_ENV;
+  const prevFallback = process.env.USE_LOCAL_UID_FALLBACK;
+  const isolated = createIsolatedTestDataDir('skillforge-reset-guard');
+
+  // 1. Verify production behavior (401 unauth, 403 auth, zero repo resolution/mutation)
+  process.env.NODE_ENV = 'production';
+  process.env.USE_LOCAL_UID_FALLBACK = 'false';
+
+  const appProd = express();
+  appProd.use(express.json());
+  appProd.use(
+    '/api',
+    createApiRouter({
+      verifyIdToken: async (token: string) => ({
+        uid: token === 'token-alice' ? 'test-reset-alice' : 'test-reset-bob',
+        email: 'alice@example.com',
+        name: 'Alice',
+        email_verified: true,
+      }),
+    })
+  );
+
+  const serverProd = await new Promise<http.Server>((resolve) => {
+    const s = appProd.listen(0, '127.0.0.1', () => resolve(s));
+  });
+  const addrProd = serverProd.address() as { port: number };
+  const baseProd = `http://127.0.0.1:${addrProd.port}/api`;
+
+  try {
+    // Unauthenticated request retains 401
+    const unauthReset = await fetch(`${baseProd}/workspace/reset`, {
+      method: 'POST',
+    });
+    assert.equal(unauthReset.status, 401);
+
+    // Authenticated request in production is blocked with 403 BEFORE repository resolution,
+    // queue recovery, or any destructive side effect (including trailing slash, uppercase, and spoofed body/headers).
+    for (const [pathVariant, extraHeaders, extraBody] of [
+      ['/workspace/reset', {}, undefined],
+      ['/workspace/reset/', {}, undefined],
+      ['/WORKSPACE/RESET', { 'x-env': 'development' }, { NODE_ENV: 'development' }],
+    ] as const) {
+      const authReset = await fetch(`${baseProd}${pathVariant}`, {
+        method: 'POST',
+        headers: {
+          Authorization: 'Bearer token-alice',
+          'Content-Type': 'application/json',
+          ...extraHeaders,
+        },
+        ...(extraBody ? { body: JSON.stringify(extraBody) } : {}),
+      });
+      assert.equal(authReset.status, 403, `Expected 403 for ${pathVariant}`);
+      const body = (await authReset.json()) as { code?: string; error?: string };
+      assert.equal(body.code, 'WORKSPACE_RESET_DISABLED');
+    }
+  } finally {
+    await new Promise<void>((res) => serverProd.close(() => res()));
+  }
+
+  // 2. Verify non-production reset continues functioning cleanly and does not affect /workspace
+  process.env.NODE_ENV = 'test';
+  process.env.USE_LOCAL_UID_FALLBACK = 'true';
+  const srvDev = await startTestServer(true);
+  try {
+    const wsBefore = await fetch(`${srvDev.baseUrl}/workspace`, {
+      headers: { Authorization: 'Bearer token-alice' },
+    });
+    assert.equal(wsBefore.status, 200);
+
+    const resetDev = await fetch(`${srvDev.baseUrl}/workspace/reset`, {
+      method: 'POST',
+      headers: { Authorization: 'Bearer token-alice' },
+    });
+    assert.equal(resetDev.status, 200);
+
+    const wsAfter = await fetch(`${srvDev.baseUrl}/workspace`, {
+      headers: { Authorization: 'Bearer token-alice' },
+    });
+    assert.equal(wsAfter.status, 200);
+  } finally {
+    await srvDev.close();
+    if (prevEnv === undefined) delete process.env.NODE_ENV;
+    else process.env.NODE_ENV = prevEnv;
+    if (prevFallback === undefined) delete process.env.USE_LOCAL_UID_FALLBACK;
+    else process.env.USE_LOCAL_UID_FALLBACK = prevFallback;
+    isolated.cleanup();
+  }
+});
+

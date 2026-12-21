@@ -920,6 +920,7 @@ export const aiUsageRecords = pgTable(
     model: text('model').notNull(),
     taskType: text('task_type').notNull(),
     status: text('status').notNull(),
+    fundingSource: text('funding_source').notNull().default('unknown'),
     inputTokens: integer('input_tokens'),
     outputTokens: integer('output_tokens'),
     totalTokens: integer('total_tokens'),
@@ -939,6 +940,11 @@ export const aiUsageRecords = pgTable(
       table.provider,
       table.model
     ),
+    index('idx_ai_usage_records_user_funding_created').on(
+      table.userId,
+      table.fundingSource,
+      table.createdAt
+    ),
   ]
 );
 
@@ -946,11 +952,17 @@ export const aiUsageQuotas = pgTable('ai_usage_quotas', {
   userId: text('user_id')
     .primaryKey()
     .references(() => users.id, { onDelete: 'cascade' }),
-  dailyRequestLimit: integer('daily_request_limit').notNull().default(250),
+  dailyRequestLimit: integer('daily_request_limit'),
   dailyTokenLimit: integer('daily_token_limit'),
   dailyEstimatedCostLimitUsd: doublePrecision('daily_estimated_cost_limit_usd'),
-  maxConcurrentRequests: integer('max_concurrent_requests').notNull().default(4),
-  connectionTestsPerMinute: integer('connection_tests_per_minute').notNull().default(10),
+  maxConcurrentRequests: integer('max_concurrent_requests'),
+  connectionTestsPerMinute: integer('connection_tests_per_minute'),
+  adminPlatformDailyRequestLimit: integer('admin_platform_daily_request_limit'),
+  adminPlatformDailyTokenLimit: integer('admin_platform_daily_token_limit'),
+  adminPlatformDailyCostLimitUsd: doublePrecision('admin_platform_daily_cost_limit_usd'),
+  adminPlatformMaxConcurrentRequests: integer('admin_platform_max_concurrent_requests'),
+  adminPlatformConnectionTestsPerMinute: integer('admin_platform_connection_tests_per_minute'),
+  adminPlatformByokDailyRequestCeiling: integer('admin_platform_byok_daily_request_ceiling'),
   updatedAt: text('updated_at').notNull(),
 });
 

@@ -189,13 +189,14 @@ import {
   type ActiveAIUsageHooks,
 } from '../ai/runtimeContext';
 import {
-  acquireUserAIConcurrencySlot,
-  acquireUserAIConcurrencySlotAsync,
+  acquireGuardedAIExecutionSlot,
   assertConnectionTestRateLimit,
-  assertDailyQuotaAvailable,
   buildAIUsageDashboard,
   getUtcDayStartIso,
   inferTaskTypeFromRoutePath,
+  resolveEffectiveAIUsageLimits,
+  resolvePlatformAIHardCeilings,
+  resolvePlatformAIUsageLimits,
 } from '../ai/usageGuardrails';
 import { generateAdaptiveAssessmentItems } from '../ai/services/adaptiveAssessmentService';
 import {
@@ -834,6 +835,20 @@ export function createApiRouter(options?: ApiRouterOptions): Router {
       });
       return;
     }
+    // Reject disabled production workspace reset before ANY repository resolution,
+    // AI provider lookup, or background queue recovery side effect.
+    const normalizedResetPath = req.path.replace(/\/+$/, '').toLowerCase();
+    if (
+      req.method.toUpperCase() === 'POST' &&
+      normalizedResetPath === '/workspace/reset' &&
+      isProductionEnvironment()
+    ) {
+      res.status(403).json({
+        error: 'Workspace reset is disabled in production.',
+        code: 'WORKSPACE_RESET_DISABLED',
+      });
+      return;
+    }
     next();
   });
 
@@ -847,25 +862,42 @@ export function createApiRouter(options?: ApiRouterOptions): Router {
     const taskType = inferTaskTypeFromRoutePath(req.path);
     const taskRoute = inferTaskRouteFromPath(req.path);
 
-    const usageHooks: ActiveAIUsageHooks = {
+    const makeUsageHooks = (
+      fundingSource: 'platform' | 'byok'
+    ): ActiveAIUsageHooks => ({
       taskType,
+      fundingSource,
       priority: 'interactive',
       acquireGuardrail: async () => {
-        const quota = await repo.getAIUsageQuota();
-        const todayRecords = await repo.listAIUsageRecords({
-          sinceIso: getUtcDayStartIso(),
-          limit: 500,
+        const [personalLimits, platformOverride, dailySummary] =
+          await Promise.all([
+            repo.getPersonalByokSafetyLimits(),
+            repo.getPlatformAIUsageOverride(),
+            repo.getDailyAIUsageSummary(getUtcDayStartIso()),
+          ]);
+        const platformLimits = resolvePlatformAIUsageLimits(platformOverride);
+        const effectiveLimits = resolveEffectiveAIUsageLimits({
+          platformLimits,
+          personalLimits,
+          fundingSource,
         });
-        assertDailyQuotaAvailable({ quota, todayRecords });
-        return acquireUserAIConcurrencySlotAsync(
-          uid,
-          quota.maxConcurrentRequests,
-          'interactive'
-        );
+        return acquireGuardedAIExecutionSlot({
+          userId: uid,
+          fundingSource,
+          effectiveLimits,
+          dailySummary,
+          getDailySummary: () =>
+            repo.getDailyAIUsageSummary(getUtcDayStartIso()),
+          priority: 'interactive',
+          asyncWait: true,
+        });
       },
       recordUsage: async (entry) => {
         try {
-          await repo.recordAIUsage(entry);
+          await repo.recordAIUsage({
+            ...entry,
+            fundingSource: entry.fundingSource ?? fundingSource,
+          });
         } catch (recordErr) {
           console.error(
             '[AI Usage] Failed to persist usage record:',
@@ -873,11 +905,14 @@ export function createApiRouter(options?: ApiRouterOptions): Router {
           );
         }
       },
-    };
+    });
 
     try {
       const resolved = resolveProviderConfigForTask(req.learner?.uid, taskRoute);
       if (resolved) {
+        const primaryFundingSource: 'platform' | 'byok' =
+          resolved.fundingSource ?? (resolved.configId ? 'byok' : 'platform');
+        const usageHooks = makeUsageHooks(primaryFundingSource);
         const primaryAdapter = createProviderAdapter(resolved, {
           fetchImpl: options?.aiProviderFetch,
         });
@@ -901,12 +936,15 @@ export function createApiRouter(options?: ApiRouterOptions): Router {
                   {
                     configKey: resolved.configId ?? `${resolved.provider}:${resolved.model}`,
                     adapter: primaryAdapter,
+                    fundingSource: primaryFundingSource,
                   },
                   ...fallbackConfigs.map((fb) => ({
                     configKey: fb.configId ?? `${fb.provider}:${fb.model}`,
                     adapter: createProviderAdapter(fb, {
                       fetchImpl: options?.aiProviderFetch,
                     }),
+                    fundingSource:
+                      fb.fundingSource ?? (fb.configId ? 'byok' : 'platform'),
                   })),
                 ],
                 maxAttempts: fallbackChain.maxAttempts,
@@ -947,10 +985,10 @@ export function createApiRouter(options?: ApiRouterOptions): Router {
                   ? `Active AI provider configuration failed: ${err.message}`
                   : 'Active AI provider configuration failed.',
             });
-      runWithActiveAIError(aiErr, () => next(), uid, usageHooks);
+      runWithActiveAIError(aiErr, () => next(), uid, makeUsageHooks('platform'));
       return;
     }
-    runWithActiveUsageHooks(usageHooks, () => next(), uid);
+    runWithActiveUsageHooks(makeUsageHooks('platform'), () => next(), uid);
   });
 
   // Trigger non-blocking per-learner queue recovery once per process
@@ -1085,8 +1123,17 @@ export function createApiRouter(options?: ApiRouterOptions): Router {
 
       const uid = req.learner?.uid ?? 'user-primary';
       const repo = getRepositoryForRequest(req);
-      const quota = await repo.getAIUsageQuota();
-      assertConnectionTestRateLimit(uid, quota.connectionTestsPerMinute);
+      const [personalLimits, platformOverride] = await Promise.all([
+        repo.getPersonalByokSafetyLimits(),
+        repo.getPlatformAIUsageOverride(),
+      ]);
+      const platformLimits = resolvePlatformAIUsageLimits(platformOverride);
+      const effectiveConnTestsPerMin = Math.min(
+        personalLimits.connectionTestsPerMinute ??
+          platformLimits.connectionTestsPerMinute,
+        platformLimits.connectionTestsPerMinute
+      );
+      assertConnectionTestRateLimit(uid, effectiveConnTestsPerMin);
 
       let resolved = parsed.data.configId
         ? resolveSavedProviderConfigById(uid, parsed.data.configId)
@@ -1110,6 +1157,7 @@ export function createApiRouter(options?: ApiRouterOptions): Router {
           model: parsed.data.model,
           apiKey: parsed.data.apiKey,
           baseUrl: parsed.data.baseUrl,
+          fundingSource: 'byok',
         };
       }
 
@@ -1132,6 +1180,7 @@ export function createApiRouter(options?: ApiRouterOptions): Router {
         model: resolved.model,
         taskType: 'connection_test',
         status: result.ok ? 'success' : 'error',
+        fundingSource: resolved.fundingSource ?? 'byok',
         inputTokens: null,
         outputTokens: null,
         totalTokens: null,
@@ -1173,8 +1222,17 @@ export function createApiRouter(options?: ApiRouterOptions): Router {
 
       const uid = req.learner?.uid ?? 'user-primary';
       const repo = getRepositoryForRequest(req);
-      const quota = await repo.getAIUsageQuota();
-      assertConnectionTestRateLimit(uid, quota.connectionTestsPerMinute);
+      const [personalLimits, platformOverride] = await Promise.all([
+        repo.getPersonalByokSafetyLimits(),
+        repo.getPlatformAIUsageOverride(),
+      ]);
+      const platformLimits = resolvePlatformAIUsageLimits(platformOverride);
+      const effectiveConnTestsPerMin = Math.min(
+        personalLimits.connectionTestsPerMinute ??
+          platformLimits.connectionTestsPerMinute,
+        platformLimits.connectionTestsPerMinute
+      );
+      assertConnectionTestRateLimit(uid, effectiveConnTestsPerMin);
 
       const saved = parsed.data.configId
         ? resolveSavedProviderConfigById(uid, parsed.data.configId)
@@ -1204,39 +1262,85 @@ export function createApiRouter(options?: ApiRouterOptions): Router {
 
   // --- Phase 5.0: AI Usage, Cost Tracking & Resource Guardrails ---
 
-  const UpdateAIUsageQuotaSchema = z.object({
-    dailyRequestLimit: z.number().int().min(1).max(100_000).optional(),
+  const UpdatePersonalByokLimitsSchema = z.object({
+    dailyRequestLimit: z.number().int().min(1).max(100_000).nullable().optional(),
     dailyTokenLimit: z.number().int().min(100).max(500_000_000).nullable().optional(),
     dailyEstimatedCostLimitUsd: z.number().min(0.01).max(10_000).nullable().optional(),
-    maxConcurrentRequests: z.number().int().min(1).max(32).optional(),
-    connectionTestsPerMinute: z.number().int().min(1).max(120).optional(),
+    maxConcurrentRequests: z.number().int().min(1).max(32).nullable().optional(),
+    connectionTestsPerMinute: z.number().int().min(1).max(120).nullable().optional(),
   });
+
+  const UpdatePlatformLimitsSchema = z
+    .object({
+      dailyRequestLimit: z.number().int().min(1).max(100_000).optional(),
+      dailyTokenLimit: z.number().int().min(1_000).max(500_000_000).optional(),
+      dailyEstimatedCostLimitUsd: z.number().min(0.01).max(10_000).optional(),
+      maxConcurrentRequests: z.number().int().min(1).max(32).optional(),
+      connectionTestsPerMinute: z.number().int().min(1).max(120).optional(),
+      byokDailyRequestCeiling: z.number().int().min(1).max(100_000).optional(),
+    })
+    .strict();
 
   apiRouter.get(
     '/ai/usage',
     asyncHandler(async (req, res) => {
       const uid = req.learner?.uid ?? 'user-primary';
       const repo = getRepositoryForRequest(req);
-      const [quota, records] = await Promise.all([
-        repo.getAIUsageQuota(),
-        repo.listAIUsageRecords({ limit: 500 }),
-      ]);
+      const [personalByokLimits, platformOverride, records, dailySummary] =
+        await Promise.all([
+          repo.getPersonalByokSafetyLimits(),
+          repo.getPlatformAIUsageOverride(),
+          repo.listAIUsageRecords({ limit: 500 }),
+          repo.getDailyAIUsageSummary(getUtcDayStartIso()),
+        ]);
+      const platformLimits = resolvePlatformAIUsageLimits(platformOverride);
       const dashboard = buildAIUsageDashboard({
         userId: uid,
         records,
-        quota,
+        platformLimits,
+        personalByokLimits,
+        dailySummary,
       });
       res.json(dashboard);
     })
   );
 
+  // Updates ONLY the learner's personal BYOK safety caps.
+  // NEVER modifies server/admin-enforced platform ceilings or removes platform limits.
   apiRouter.patch(
     '/ai/usage/quota',
     asyncHandler(async (req, res) => {
-      const parsed = UpdateAIUsageQuotaSchema.safeParse(req.body ?? {});
+      const rawBody =
+        req.body && typeof req.body === 'object'
+          ? (req.body as Record<string, unknown>)
+          : {};
+      const forbiddenPlatformKeys = [
+        'platformLimits',
+        'platformOverride',
+        'byokDailyRequestCeiling',
+        'adminPlatformDailyRequestLimit',
+        'adminPlatformDailyTokenLimit',
+        'adminPlatformDailyCostLimitUsd',
+        'adminPlatformMaxConcurrentRequests',
+        'adminPlatformConnectionTestsPerMinute',
+        'adminPlatformByokDailyRequestCeiling',
+      ];
+      const touchesPlatformKey =
+        rawBody.scope === 'platform' ||
+        forbiddenPlatformKeys.some((k) => k in rawBody);
+      if (touchesPlatformKey) {
+        res.status(403).json({
+          error:
+            'Platform-enforced AI limits cannot be modified through personal BYOK quota settings.',
+          code: 'PLATFORM_LIMITS_FORBIDDEN',
+        });
+        return;
+      }
+
+      const parsed = UpdatePersonalByokLimitsSchema.safeParse(rawBody);
       if (!parsed.success) {
         res.status(400).json({
-          error: 'Invalid AI usage quota configuration.',
+          error: 'Invalid personal BYOK safety limit configuration.',
           details: parsed.error.issues.map(
             (i) => `${i.path.join('.')}: ${i.message}`
           ),
@@ -1244,8 +1348,90 @@ export function createApiRouter(options?: ApiRouterOptions): Router {
         return;
       }
       const repo = getRepositoryForRequest(req);
-      const quota = await repo.updateAIUsageQuota(parsed.data);
-      res.json({ quota });
+      const personalByokLimits = await repo.updatePersonalByokSafetyLimits(
+        parsed.data
+      );
+      const platformOverride = await repo.getPlatformAIUsageOverride();
+      const platformLimits = resolvePlatformAIUsageLimits(platformOverride);
+      const effectivePlatform = resolveEffectiveAIUsageLimits({
+        platformLimits,
+        personalLimits: personalByokLimits,
+        fundingSource: 'platform',
+      });
+      const effectiveByok = resolveEffectiveAIUsageLimits({
+        platformLimits,
+        personalLimits: personalByokLimits,
+        fundingSource: 'byok',
+      });
+      res.json({
+        quota: {
+          dailyRequestLimit: effectiveByok.dailyRequestLimit,
+          dailyTokenLimit: effectiveByok.dailyTokenLimit,
+          dailyEstimatedCostLimitUsd: effectiveByok.dailyEstimatedCostLimitUsd,
+          maxConcurrentRequests: effectiveByok.maxConcurrentRequests,
+          connectionTestsPerMinute: effectiveByok.connectionTestsPerMinute,
+          updatedAt: personalByokLimits.updatedAt,
+        },
+        personalByokLimits,
+        platformLimits,
+        effectiveLimits: {
+          platform: effectivePlatform,
+          byok: effectiveByok,
+        },
+      });
+    })
+  );
+
+  // Admin-only endpoint for adjusting server-enforced platform AI ceilings.
+  apiRouter.patch(
+    '/ai/usage/platform-limits',
+    asyncHandler(async (req, res) => {
+      if (rejectSpoofedReviewerIdentity(req, res)) return;
+      if (!req.learner?.isAdmin) {
+        res.status(403).json({
+          error:
+            'Administrator privileges are required to modify platform-enforced AI limits.',
+          code: 'ADMIN_REQUIRED',
+        });
+        return;
+      }
+      const parsed = UpdatePlatformLimitsSchema.safeParse(req.body ?? {});
+      if (!parsed.success || Object.keys(parsed.data).length === 0) {
+        res.status(400).json({
+          error:
+            'Invalid platform AI limit payload. Provide at least one strictly positive non-null limit.',
+          details: parsed.success
+            ? ['body: At least one platform limit field is required.']
+            : parsed.error.issues.map(
+                (i) => `${i.path.join('.')}: ${i.message}`
+              ),
+        });
+        return;
+      }
+      const hard = resolvePlatformAIHardCeilings();
+      const ceilingViolations: string[] = [];
+      for (const [k, maxVal] of Object.entries(hard) as Array<
+        [keyof typeof hard, number]
+      >) {
+        const supplied = parsed.data[k];
+        if (typeof supplied === 'number' && supplied > maxVal) {
+          ceilingViolations.push(
+            `${k} (${supplied}) exceeds environment hard ceiling (${maxVal}).`
+          );
+        }
+      }
+      if (ceilingViolations.length > 0) {
+        res.status(400).json({
+          error: ceilingViolations.join(' '),
+          code: 'PLATFORM_HARD_CEILING_EXCEEDED',
+          details: ceilingViolations,
+        });
+        return;
+      }
+      const repo = getRepositoryForRequest(req);
+      const savedOverride = await repo.updatePlatformAIUsageOverride(parsed.data);
+      const platformLimits = resolvePlatformAIUsageLimits(savedOverride);
+      res.json({ platformLimits });
     })
   );
 
@@ -1350,8 +1536,17 @@ export function createApiRouter(options?: ApiRouterOptions): Router {
 
       const uid = req.learner?.uid ?? 'user-primary';
       const repo = getRepositoryForRequest(req);
-      const quota = await repo.getAIUsageQuota();
-      assertConnectionTestRateLimit(uid, quota.connectionTestsPerMinute);
+      const [personalLimits, platformOverride] = await Promise.all([
+        repo.getPersonalByokSafetyLimits(),
+        repo.getPlatformAIUsageOverride(),
+      ]);
+      const platformLimits = resolvePlatformAIUsageLimits(platformOverride);
+      const effectiveConnTestsPerMin = Math.min(
+        personalLimits.connectionTestsPerMinute ??
+          platformLimits.connectionTestsPerMinute,
+        platformLimits.connectionTestsPerMinute
+      );
+      assertConnectionTestRateLimit(uid, effectiveConnTestsPerMin);
 
       const task = parsed.data.task;
       let resolved = parsed.data.configId
@@ -1397,6 +1592,9 @@ export function createApiRouter(options?: ApiRouterOptions): Router {
         model: effectiveResolved.model,
         taskType: 'connection_test',
         status: result.ok ? 'success' : 'error',
+        fundingSource:
+          effectiveResolved.fundingSource ??
+          (effectiveResolved.configId ? 'byok' : 'platform'),
         inputTokens: null,
         outputTokens: null,
         totalTokens: null,
@@ -1577,10 +1775,25 @@ export function createApiRouter(options?: ApiRouterOptions): Router {
       }
 
       const repo = getRepositoryForRequest(req);
-      const [quota, todayRecords] = await Promise.all([
-        repo.getAIUsageQuota(),
+      const [personalLimits, platformOverride, todayRecords] = await Promise.all([
+        repo.getPersonalByokSafetyLimits(),
+        repo.getPlatformAIUsageOverride(),
         repo.listAIUsageRecords({ sinceIso: getUtcDayStartIso(), limit: 500 }),
       ]);
+      const platformLimits = resolvePlatformAIUsageLimits(platformOverride);
+      const effectiveByok = resolveEffectiveAIUsageLimits({
+        platformLimits,
+        personalLimits,
+        fundingSource: 'byok',
+      });
+      const quota = {
+        dailyRequestLimit: effectiveByok.dailyRequestLimit,
+        dailyTokenLimit: effectiveByok.dailyTokenLimit,
+        dailyEstimatedCostLimitUsd: effectiveByok.dailyEstimatedCostLimitUsd,
+        maxConcurrentRequests: effectiveByok.maxConcurrentRequests,
+        connectionTestsPerMinute: effectiveByok.connectionTestsPerMinute,
+        updatedAt: personalLimits.updatedAt,
+      };
 
       const estimate = estimateBenchmarkRunCostAndQuota({
         cases,
@@ -1719,15 +1932,31 @@ export function createApiRouter(options?: ApiRouterOptions): Router {
         judgeResolvedList,
         fetchImpl: options?.aiProviderFetch,
         acquireGuardrail: async () => {
-          const quota = await repo.getAIUsageQuota();
-          const todayRecords = await repo.listAIUsageRecords({
-            sinceIso: getUtcDayStartIso(),
-            limit: 500,
+          const [personalLimits, platformOverride, dailySummary] =
+            await Promise.all([
+              repo.getPersonalByokSafetyLimits(),
+              repo.getPlatformAIUsageOverride(),
+              repo.getDailyAIUsageSummary(getUtcDayStartIso()),
+            ]);
+          const platformLimits = resolvePlatformAIUsageLimits(platformOverride);
+          const effectiveLimits = resolveEffectiveAIUsageLimits({
+            platformLimits,
+            personalLimits,
+            fundingSource: 'byok',
           });
-          assertDailyQuotaAvailable({ quota, todayRecords });
-          return acquireUserAIConcurrencySlot(uid, quota.maxConcurrentRequests);
+          return acquireGuardedAIExecutionSlot({
+            userId: uid,
+            fundingSource: 'byok',
+            effectiveLimits,
+            dailySummary,
+            priority: 'interactive',
+          });
         },
-        recordUsage: (entry) => repo.recordAIUsage(entry),
+        recordUsage: (entry) =>
+          repo.recordAIUsage({
+            ...entry,
+            fundingSource: entry.fundingSource ?? 'byok',
+          }),
       });
 
       saveBenchmarkRunForUser(uid, run);
@@ -2049,15 +2278,31 @@ export function createApiRouter(options?: ApiRouterOptions): Router {
         judgeResolvedList,
         fetchImpl: options?.aiProviderFetch,
         acquireGuardrail: async () => {
-          const quota = await repo.getAIUsageQuota();
-          const todayRecords = await repo.listAIUsageRecords({
-            sinceIso: getUtcDayStartIso(),
-            limit: 500,
+          const [personalLimits, platformOverride, dailySummary] =
+            await Promise.all([
+              repo.getPersonalByokSafetyLimits(),
+              repo.getPlatformAIUsageOverride(),
+              repo.getDailyAIUsageSummary(getUtcDayStartIso()),
+            ]);
+          const platformLimits = resolvePlatformAIUsageLimits(platformOverride);
+          const effectiveLimits = resolveEffectiveAIUsageLimits({
+            platformLimits,
+            personalLimits,
+            fundingSource: 'byok',
           });
-          assertDailyQuotaAvailable({ quota, todayRecords });
-          return acquireUserAIConcurrencySlot(uid, quota.maxConcurrentRequests);
+          return acquireGuardedAIExecutionSlot({
+            userId: uid,
+            fundingSource: 'byok',
+            effectiveLimits,
+            dailySummary,
+            priority: 'interactive',
+          });
         },
-        recordUsage: (entry) => repo.recordAIUsage(entry),
+        recordUsage: (entry) =>
+          repo.recordAIUsage({
+            ...entry,
+            fundingSource: entry.fundingSource ?? 'byok',
+          }),
       });
 
       saveBenchmarkRunForUser(uid, run);
@@ -2239,6 +2484,13 @@ apiRouter.patch(
 apiRouter.post(
   '/workspace/reset',
   asyncHandler(async (req, res) => {
+    if (isProductionEnvironment()) {
+      res.status(403).json({
+        error: 'Workspace reset is disabled in production.',
+        code: 'WORKSPACE_RESET_DISABLED',
+      });
+      return;
+    }
     const repo = getRepositoryForRequest(req);
     const snapshot = await repo.resetToSeed();
     res.json({

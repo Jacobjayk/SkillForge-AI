@@ -399,6 +399,7 @@ export function resolveSavedProviderConfigById(
     model: target.model,
     baseUrl: target.baseUrl,
     apiKey,
+    fundingSource: 'byok',
   };
 }
 
@@ -426,6 +427,7 @@ export function resolveActiveProviderConfigForUser(
         model: active.model,
         baseUrl: active.baseUrl,
         apiKey,
+        fundingSource: 'byok',
       };
     }
   }
@@ -437,6 +439,7 @@ export function resolveActiveProviderConfigForUser(
       model: getModelForRole('diagnostic'),
       apiKey: serverGeminiKey,
       label: 'Server Gemini (Default)',
+      fundingSource: 'platform',
     };
   }
 
@@ -610,6 +613,10 @@ export function resolveFallbackConfigsForTask(params: {
   if (!chain.enabled || !chain.consentAcknowledged || chain.targets.length === 0) {
     return { fallbackChain: chain, fallbackConfigs: [] };
   }
+  // Never mix user BYOK fallback configs onto a platform-funded primary request
+  if (params.primary.fundingSource === 'platform') {
+    return { fallbackChain: chain, fallbackConfigs: [] };
+  }
 
   const seenKeys = new Set<string>([
     `${params.primary.configId ?? params.primary.provider}::${params.primary.model}`,
@@ -620,6 +627,13 @@ export function resolveFallbackConfigsForTask(params: {
     const cfg = store.configs.find((c) => c.id === target.configId);
     if (!cfg) continue;
     const resolved = decryptStoredConfig(cfg, target.model, env);
+    if (
+      params.primary.fundingSource &&
+      resolved.fundingSource &&
+      resolved.fundingSource !== params.primary.fundingSource
+    ) {
+      continue;
+    }
     const dedupKey = `${resolved.configId ?? resolved.provider}::${resolved.model}`;
     if (seenKeys.has(dedupKey)) continue;
     seenKeys.add(dedupKey);
@@ -668,6 +682,7 @@ function decryptStoredConfig(
     model: modelOverride?.trim() || target.model,
     baseUrl: target.baseUrl,
     apiKey,
+    fundingSource: 'byok',
   };
 }
 
@@ -731,6 +746,7 @@ export function resolveProviderConfigForTask(
         model: getModelForRole('diagnostic'),
         apiKey: serverGeminiKey,
         label: 'Server Gemini (Default)',
+        fundingSource: 'platform',
       };
     }
   }

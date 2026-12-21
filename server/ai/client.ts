@@ -51,7 +51,9 @@ export function getAIClient(): GoogleGenAI {
       model: 'gemini-2.5-flash',
       apiKey,
     });
-    return createCompatClientFromAdapter(fallbackAdapter) as unknown as GoogleGenAI;
+    return createCompatClientFromAdapter(fallbackAdapter, {
+      fundingSource: 'platform',
+    }) as unknown as GoogleGenAI;
   }
   if (!cachedClient) {
     cachedClient = new GoogleGenAI({

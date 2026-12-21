@@ -6,6 +6,8 @@ import type {
   AdaptiveAssessmentType,
   AIConversation,
   AIConversationMessage,
+  AIUsageDailySummary,
+  AIUsageFundingSource,
   AIUsageQuotaConfig,
   AIUsageRecord,
   Assessment,
@@ -37,6 +39,7 @@ import type {
   MisconceptionLifecycleStage,
   PersistedKnowledgeNode,
   PersistedMisconceptionRecord,
+  PersonalByokSafetyLimits,
   PracticeSession,
   PracticeSessionStatus,
   ReferenceDocumentChunk,
@@ -54,7 +57,14 @@ import type {
   WorkspaceSnapshot,
 } from '../../shared/types';
 import { sanitizePracticeSessionForClient } from '../adaptive/practiceSelector';
-import { normalizeAIUsageQuota } from '../ai/usageGuardrails';
+import {
+  normalizeAIUsageFundingSource,
+  normalizeAIUsageQuota,
+  normalizePersonalByokSafetyLimits,
+  normalizeUtcIsoTimestamp,
+  summarizeDailyAIUsage,
+  type PlatformAIUsageLimitOverride,
+} from '../ai/usageGuardrails';
 import { sanitizeAssessmentSessionForClient } from '../adaptive/assessmentLifecycle';
 import {
   mapRevisionAttemptToEvidenceSpec,
@@ -418,10 +428,19 @@ export interface LearningRepository {
     sinceIso?: string;
     limit?: number;
   }): Promise<AIUsageRecord[]>;
+  getDailyAIUsageSummary(sinceIso: string): Promise<AIUsageDailySummary>;
   getAIUsageQuota(): Promise<AIUsageQuotaConfig>;
   updateAIUsageQuota(
     patch: Partial<Omit<AIUsageQuotaConfig, 'updatedAt'>>
   ): Promise<AIUsageQuotaConfig>;
+  getPersonalByokSafetyLimits(): Promise<PersonalByokSafetyLimits>;
+  updatePersonalByokSafetyLimits(
+    patch: Partial<Omit<PersonalByokSafetyLimits, 'updatedAt'>>
+  ): Promise<PersonalByokSafetyLimits>;
+  getPlatformAIUsageOverride(): Promise<PlatformAIUsageLimitOverride | null>;
+  updatePlatformAIUsageOverride(
+    patch: PlatformAIUsageLimitOverride
+  ): Promise<PlatformAIUsageLimitOverride>;
   listLessonEnrichmentJobs(filter?: {
     learningPathId?: string;
     lessonId?: string;
@@ -3013,11 +3032,12 @@ export class FileLearningRepository implements LearningRepository {
       db.aiUsageRecords ??= [];
       const saved: AIUsageRecord = {
         ...record,
+        fundingSource: normalizeAIUsageFundingSource(record.fundingSource),
         id:
           record.id ||
           `ai-usage-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`,
         userId: db.user.id,
-        createdAt: record.createdAt || new Date().toISOString(),
+        createdAt: normalizeUtcIsoTimestamp(record.createdAt),
       };
       db.aiUsageRecords = [saved, ...db.aiUsageRecords]
         .sort((a, b) => b.createdAt.localeCompare(a.createdAt))
@@ -3031,7 +3051,10 @@ export class FileLearningRepository implements LearningRepository {
     limit?: number;
   }): Promise<AIUsageRecord[]> {
     const db = this.readStateFromFile(this.dbFile);
-    let records = [...(db.aiUsageRecords ?? [])];
+    let records = (db.aiUsageRecords ?? []).map((r) => ({
+      ...r,
+      fundingSource: normalizeAIUsageFundingSource(r.fundingSource),
+    }));
     if (filter?.sinceIso) {
       records = records.filter((r) => r.createdAt >= filter.sinceIso!);
     }
@@ -3040,6 +3063,14 @@ export class FileLearningRepository implements LearningRepository {
       records = records.slice(0, filter.limit);
     }
     return records;
+  }
+
+  async getDailyAIUsageSummary(sinceIso: string): Promise<AIUsageDailySummary> {
+    const db = this.readStateFromFile(this.dbFile);
+    return summarizeDailyAIUsage(
+      db.aiUsageRecords ?? [],
+      normalizeUtcIsoTimestamp(sinceIso)
+    );
   }
 
   async getAIUsageQuota(): Promise<AIUsageQuotaConfig> {
@@ -3058,6 +3089,85 @@ export class FileLearningRepository implements LearningRepository {
         updatedAt: new Date().toISOString(),
       });
       db.aiUsageQuota = next;
+      db.personalByokLimits = normalizePersonalByokSafetyLimits(
+        {
+          ...(db.personalByokLimits ?? {}),
+          ...patch,
+          updatedAt: next.updatedAt,
+        },
+        next.updatedAt
+      );
+      return next;
+    });
+  }
+
+  async getPersonalByokSafetyLimits(): Promise<PersonalByokSafetyLimits> {
+    const db = this.readStateFromFile(this.dbFile);
+    if (db.personalByokLimits) {
+      return normalizePersonalByokSafetyLimits(db.personalByokLimits);
+    }
+    if (db.aiUsageQuota) {
+      return normalizePersonalByokSafetyLimits(db.aiUsageQuota);
+    }
+    return normalizePersonalByokSafetyLimits(undefined);
+  }
+
+  async updatePersonalByokSafetyLimits(
+    patch: Partial<Omit<PersonalByokSafetyLimits, 'updatedAt'>>
+  ): Promise<PersonalByokSafetyLimits> {
+    return this.mutate((db) => {
+      const nowIso = new Date().toISOString();
+      const current = db.personalByokLimits
+        ? normalizePersonalByokSafetyLimits(db.personalByokLimits, nowIso)
+        : db.aiUsageQuota
+          ? normalizePersonalByokSafetyLimits(db.aiUsageQuota, nowIso)
+          : normalizePersonalByokSafetyLimits(undefined, nowIso);
+      const next = normalizePersonalByokSafetyLimits(
+        {
+          ...current,
+          ...patch,
+          updatedAt: nowIso,
+        },
+        nowIso
+      );
+      db.personalByokLimits = next;
+      // Keep legacy aiUsageQuota mirror synchronized only when non-null values exist
+      const prevLegacy = normalizeAIUsageQuota(db.aiUsageQuota, nowIso);
+      db.aiUsageQuota = normalizeAIUsageQuota(
+        {
+          dailyRequestLimit:
+            next.dailyRequestLimit ?? prevLegacy.dailyRequestLimit,
+          dailyTokenLimit: next.dailyTokenLimit,
+          dailyEstimatedCostLimitUsd: next.dailyEstimatedCostLimitUsd,
+          maxConcurrentRequests:
+            next.maxConcurrentRequests ?? prevLegacy.maxConcurrentRequests,
+          connectionTestsPerMinute:
+            next.connectionTestsPerMinute ??
+            prevLegacy.connectionTestsPerMinute,
+          updatedAt: nowIso,
+        },
+        nowIso
+      );
+      return next;
+    });
+  }
+
+  async getPlatformAIUsageOverride(): Promise<PlatformAIUsageLimitOverride | null> {
+    const db = this.readStateFromFile(this.dbFile);
+    return db.platformAIUsageOverride ?? null;
+  }
+
+  async updatePlatformAIUsageOverride(
+    patch: PlatformAIUsageLimitOverride
+  ): Promise<PlatformAIUsageLimitOverride> {
+    return this.mutate((db) => {
+      const nowIso = new Date().toISOString();
+      const next: PlatformAIUsageLimitOverride = {
+        ...(db.platformAIUsageOverride ?? {}),
+        ...patch,
+        updatedAt: nowIso,
+      };
+      db.platformAIUsageOverride = next;
       return next;
     });
   }
@@ -3184,6 +3294,8 @@ export class FileLearningRepository implements LearningRepository {
       db.retentionRevisionSessions = [];
       db.aiUsageRecords = [];
       db.aiUsageQuota = undefined;
+      db.personalByokLimits = undefined;
+      db.platformAIUsageOverride = undefined;
       db.lessonEnrichmentJobs = [];
     });
     if (this.isMultiUserFileMode()) {

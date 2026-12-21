@@ -3253,6 +3253,8 @@ export type AICostSource =
   | 'provider_reported'
   | 'unavailable';
 
+export type AIUsageFundingSource = 'platform' | 'byok' | 'unknown';
+
 export interface AIUsageRecord {
   id: string;
   userId: string;
@@ -3260,6 +3262,7 @@ export interface AIUsageRecord {
   model: string;
   taskType: AIUsageTaskType;
   status: AIUsageStatus;
+  fundingSource?: AIUsageFundingSource;
   inputTokens: number | null;
   outputTokens: number | null;
   totalTokens: number | null;
@@ -3288,6 +3291,49 @@ export interface AIUsageQuotaConfig {
   updatedAt: string;
 }
 
+export interface PlatformAIUsageLimits {
+  dailyRequestLimit: number;
+  dailyTokenLimit: number;
+  dailyEstimatedCostLimitUsd: number;
+  maxConcurrentRequests: number;
+  connectionTestsPerMinute: number;
+  byokDailyRequestCeiling: number;
+  source: 'server_default' | 'admin_override';
+  updatedAt: string;
+}
+
+export interface PersonalByokSafetyLimits {
+  dailyRequestLimit: number | null;
+  dailyTokenLimit: number | null;
+  dailyEstimatedCostLimitUsd: number | null;
+  maxConcurrentRequests: number | null;
+  connectionTestsPerMinute: number | null;
+  updatedAt: string;
+}
+
+export interface EffectiveAIUsageLimits {
+  fundingSource: 'platform' | 'byok';
+  dailyRequestLimit: number;
+  dailyTokenLimit: number | null;
+  dailyEstimatedCostLimitUsd: number | null;
+  maxConcurrentRequests: number;
+  connectionTestsPerMinute: number;
+  byokDailyRequestCeiling: number;
+}
+
+export interface AIUsageDailySummary {
+  totalCountedRequests: number;
+  platformRequestCount: number;
+  platformTotalTokens: number;
+  platformTotalCostUsd: number;
+  byokRequestCount: number;
+  byokTotalTokens: number;
+  byokTotalCostUsd: number;
+  unknownRequestCount: number;
+  unknownTotalTokens: number;
+  unknownTotalCostUsd: number;
+}
+
 export interface AIUsageProviderBreakdown {
   provider: AIProviderType;
   model: string;
@@ -3305,12 +3351,21 @@ export interface AIUsageProviderBreakdown {
 
 export interface AIUsageDashboardResponse {
   quota: AIUsageQuotaConfig;
+  platformLimits: PlatformAIUsageLimits;
+  personalByokLimits: PersonalByokSafetyLimits;
+  effectiveLimits: {
+    platform: EffectiveAIUsageLimits;
+    byok: EffectiveAIUsageLimits;
+  };
   today: {
     requestCount: number;
     totalTokens: number;
     estimatedCostUsd: number;
     actualCostUsd: number;
     activeConcurrentRequests: number;
+    platformRequestCount?: number;
+    byokRequestCount?: number;
+    unknownRequestCount?: number;
   };
   totals: {
     requestCount: number;

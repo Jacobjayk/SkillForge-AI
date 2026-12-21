@@ -1,5 +1,9 @@
 import { AsyncLocalStorage } from 'node:async_hooks';
-import type { AIUsageRecord, AIUsageTaskType } from '../../shared/types';
+import type {
+  AIUsageFundingSource,
+  AIUsageRecord,
+  AIUsageTaskType,
+} from '../../shared/types';
 import type { AIProviderError } from './providers/errors';
 import type { AIProviderAdapter } from './providers/types';
 
@@ -9,6 +13,7 @@ export type AIUsagePriority = 'interactive' | 'background';
 
 export interface ActiveAIUsageHooks {
   taskType: AIUsageTaskType;
+  fundingSource?: AIUsageFundingSource;
   priority?: AIUsagePriority;
   acquireGuardrail: () => Promise<() => void>;
   recordUsage: (entry: UsageRecordInput) => Promise<void>;

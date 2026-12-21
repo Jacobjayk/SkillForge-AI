@@ -2,6 +2,7 @@ import type {
   AIProviderCapabilities,
   AIProviderCatalogEntry,
   AIProviderType,
+  AIUsageFundingSource,
   AIUsageStatus,
 } from '../../../shared/types';
 import { calculateAIUsageCost } from '../pricingRegistry';
@@ -389,7 +390,8 @@ export interface CompatGenerateContentResult {
  * normalized AIRequest calls and normalizing responses back.
  */
 export function createCompatClientFromAdapter(
-  adapter: AIProviderAdapter
+  adapter: AIProviderAdapter,
+  options?: { fundingSource?: AIUsageFundingSource }
 ): GeminiClientLike & {
   readonly activeProvider: AIProviderType;
   readonly activeModel: string;
@@ -531,6 +533,11 @@ export function createCompatClientFromAdapter(
                 model: actualModel,
                 taskType: usageHooks.taskType,
                 status: 'success',
+                fundingSource:
+                  res.actualFundingSource ??
+                  options?.fundingSource ??
+                  usageHooks.fundingSource ??
+                  'unknown',
                 inputTokens,
                 outputTokens,
                 totalTokens,
@@ -604,6 +611,10 @@ export function createCompatClientFromAdapter(
                 model: adapter.model,
                 taskType: usageHooks.taskType,
                 status,
+                fundingSource:
+                  options?.fundingSource ??
+                  usageHooks.fundingSource ??
+                  'unknown',
                 inputTokens: null,
                 outputTokens: null,
                 totalTokens: null,

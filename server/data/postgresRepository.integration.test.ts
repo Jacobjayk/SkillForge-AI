@@ -7,7 +7,13 @@ import {
   isPostgresConfigured,
   VECTOR_DIMENSIONS,
 } from '../../src/db/index.ts';
-import { lessonEnrichmentJobs, pgVector768, referenceDocumentChunks } from '../../src/db/schema.ts';
+import {
+  aiUsageQuotas,
+  aiUsageRecords,
+  lessonEnrichmentJobs,
+  pgVector768,
+  referenceDocumentChunks,
+} from '../../src/db/schema.ts';
 import {
   buildLexicalFallbackQuerySpec,
   buildVectorSearchQuerySpec,
@@ -289,3 +295,29 @@ test(
     assert.equal(cancelled, 1);
   }
 );
+
+test('schema.ts and 0010_ai_quota_separation_and_funding_source.sql align on funding_source and separated platform/BYOK columns', () => {
+  const sqlPath = path.resolve(
+    process.cwd(),
+    'drizzle',
+    '0010_ai_quota_separation_and_funding_source.sql'
+  );
+  const sql = fs.readFileSync(sqlPath, 'utf-8');
+
+  assert.ok(sql.includes("ADD COLUMN IF NOT EXISTS funding_source TEXT NOT NULL DEFAULT 'unknown'"));
+  assert.ok(sql.includes("CHECK (funding_source IN ('platform', 'byok', 'unknown'))"));
+  assert.ok(sql.includes('idx_ai_usage_records_user_funding_created'));
+  assert.ok(sql.includes('ALTER COLUMN daily_request_limit DROP NOT NULL'));
+  assert.ok(sql.includes('ALTER COLUMN max_concurrent_requests DROP NOT NULL'));
+  assert.ok(sql.includes('ALTER COLUMN connection_tests_per_minute DROP NOT NULL'));
+  assert.ok(sql.includes('admin_platform_daily_request_limit'));
+  assert.ok(sql.includes('admin_platform_daily_token_limit'));
+  assert.ok(sql.includes('admin_platform_daily_cost_limit_usd'));
+  assert.ok(sql.includes('admin_platform_max_concurrent_requests'));
+  assert.ok(sql.includes('admin_platform_connection_tests_per_minute'));
+  assert.ok(sql.includes('admin_platform_byok_daily_request_ceiling'));
+
+  assert.ok('fundingSource' in aiUsageRecords);
+  assert.ok('adminPlatformDailyRequestLimit' in aiUsageQuotas);
+  assert.ok('adminPlatformByokDailyRequestCeiling' in aiUsageQuotas);
+});

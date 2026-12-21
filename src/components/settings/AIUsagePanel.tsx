@@ -76,17 +76,45 @@ export const AIUsagePanel: React.FC = () => {
     try {
       const resp = await apiClient.getAIUsage();
       setData(resp);
-      setDailyRequestLimit(String(resp.quota.dailyRequestLimit));
+      setDailyRequestLimit(
+        resp.personalByokLimits
+          ? resp.personalByokLimits.dailyRequestLimit !== null
+            ? String(resp.personalByokLimits.dailyRequestLimit)
+            : ''
+          : String(resp.quota.dailyRequestLimit)
+      );
       setDailyTokenLimit(
-        resp.quota.dailyTokenLimit !== null ? String(resp.quota.dailyTokenLimit) : ''
+        resp.personalByokLimits
+          ? resp.personalByokLimits.dailyTokenLimit !== null
+            ? String(resp.personalByokLimits.dailyTokenLimit)
+            : ''
+          : resp.quota.dailyTokenLimit !== null
+            ? String(resp.quota.dailyTokenLimit)
+            : ''
       );
       setDailyCostLimit(
-        resp.quota.dailyEstimatedCostLimitUsd !== null
-          ? String(resp.quota.dailyEstimatedCostLimitUsd)
-          : ''
+        resp.personalByokLimits
+          ? resp.personalByokLimits.dailyEstimatedCostLimitUsd !== null
+            ? String(resp.personalByokLimits.dailyEstimatedCostLimitUsd)
+            : ''
+          : resp.quota.dailyEstimatedCostLimitUsd !== null
+            ? String(resp.quota.dailyEstimatedCostLimitUsd)
+            : ''
       );
-      setMaxConcurrent(String(resp.quota.maxConcurrentRequests));
-      setConnTestsPerMin(String(resp.quota.connectionTestsPerMinute));
+      setMaxConcurrent(
+        resp.personalByokLimits
+          ? resp.personalByokLimits.maxConcurrentRequests !== null
+            ? String(resp.personalByokLimits.maxConcurrentRequests)
+            : ''
+          : String(resp.quota.maxConcurrentRequests)
+      );
+      setConnTestsPerMin(
+        resp.personalByokLimits
+          ? resp.personalByokLimits.connectionTestsPerMinute !== null
+            ? String(resp.personalByokLimits.connectionTestsPerMinute)
+            : ''
+          : String(resp.quota.connectionTestsPerMinute)
+      );
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Failed to load AI usage metrics.');
     } finally {
@@ -104,15 +132,21 @@ export const AIUsagePanel: React.FC = () => {
     setError(null);
     setSavedNotice(false);
     try {
-      const reqLimit = Math.max(1, parseInt(dailyRequestLimit, 10) || 250);
+      const reqLimit = dailyRequestLimit.trim()
+        ? Math.max(1, parseInt(dailyRequestLimit, 10) || 1)
+        : null;
       const tokenLimit = dailyTokenLimit.trim()
         ? Math.max(100, parseInt(dailyTokenLimit, 10) || 100)
         : null;
       const costLimit = dailyCostLimit.trim()
         ? Math.max(0.01, parseFloat(dailyCostLimit) || 0.01)
         : null;
-      const concurrentLimit = Math.max(1, parseInt(maxConcurrent, 10) || 4);
-      const testLimit = Math.max(1, parseInt(connTestsPerMin, 10) || 10);
+      const concurrentLimit = maxConcurrent.trim()
+        ? Math.max(1, parseInt(maxConcurrent, 10) || 1)
+        : null;
+      const testLimit = connTestsPerMin.trim()
+        ? Math.max(1, parseInt(connTestsPerMin, 10) || 1)
+        : null;
 
       await apiClient.updateAIUsageQuota({
         dailyRequestLimit: reqLimit,
@@ -241,20 +275,38 @@ export const AIUsagePanel: React.FC = () => {
             </div>
           </div>
 
-          {/* Per-User Quota & Guardrail Settings */}
+          {/* Personal BYOK Safety Limits (cannot raise platform ceilings) */}
           <form
             onSubmit={handleSaveQuota}
             className="p-4 rounded-lg border border-white/8 bg-[#0c101a] space-y-3"
           >
-            <div className="flex items-center justify-between gap-2">
-              <h3 className="text-xs font-semibold text-slate-200 uppercase tracking-wider flex items-center gap-1.5">
-                <Shield className="w-3.5 h-3.5 text-blue-400" />
-                <span>Usage Quotas &amp; Resource Guardrails</span>
-              </h3>
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div>
+                <h3 className="text-xs font-semibold text-slate-200 uppercase tracking-wider flex items-center gap-1.5">
+                  <Shield className="w-3.5 h-3.5 text-blue-400" />
+                  <span>Personal BYOK Safety Limits</span>
+                </h3>
+                <p className="text-[11px] text-slate-500 mt-0.5">
+                  Optional caps for your own API keys. Platform-enforced ceilings for SkillForge&apos;s
+                  shared key cannot be raised or removed here.
+                </p>
+              </div>
               <span className="text-[11px] text-slate-500">
                 Pricing registry: {data.pricingVersion}
               </span>
             </div>
+
+            {data.platformLimits && (
+              <div className="p-2.5 rounded-lg border border-blue-500/20 bg-blue-500/5 text-[11px] text-slate-300 flex flex-wrap gap-x-4 gap-y-1">
+                <span className="font-medium text-blue-300">Platform Ceilings (Read-only):</span>
+                <span>Shared req/day: {data.platformLimits.dailyRequestLimit.toLocaleString()}</span>
+                <span>Shared tokens/day: {data.platformLimits.dailyTokenLimit.toLocaleString()}</span>
+                <span>Shared cost/day: ${data.platformLimits.dailyEstimatedCostLimitUsd.toFixed(2)}</span>
+                <span>BYOK req/day max: {data.platformLimits.byokDailyRequestCeiling.toLocaleString()}</span>
+                <span>Max concurrent: {data.platformLimits.maxConcurrentRequests}</span>
+                <span>Tests/min: {data.platformLimits.connectionTestsPerMinute}</span>
+              </div>
+            )}
 
             <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-5 gap-3">
               <label className="block space-y-1">

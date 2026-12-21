@@ -48,6 +48,7 @@ export interface AIResponse {
   text: string;
   provider: AIProviderType;
   model: string;
+  actualFundingSource?: 'platform' | 'byok';
   toolCalls?: AIToolCall[];
   citations?: { title: string; uri: string }[];
   usage?: {
@@ -73,6 +74,7 @@ export interface ResolvedProviderConfig {
   baseUrl?: string;
   label?: string;
   configId?: string;
+  fundingSource?: 'platform' | 'byok';
 }
 
 export interface AIProviderAdapter {

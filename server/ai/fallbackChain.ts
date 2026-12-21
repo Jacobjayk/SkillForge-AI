@@ -228,6 +228,7 @@ export function classifyFallbackEligibility(
 export interface FallbackChainMember {
   configKey: string;
   adapter: AIProviderAdapter;
+  fundingSource?: 'platform' | 'byok';
 }
 
 export interface FallbackExecutionReport {
@@ -273,6 +274,20 @@ export class FallbackChainAdapter implements AIProviderAdapter {
         statusCode: 500,
         code: 'PROVIDER_NOT_CONFIGURED',
         message: 'FallbackChainAdapter requires at least one provider member.',
+      });
+    }
+    const declaredSources = new Set(
+      params.members
+        .map((m) => m.fundingSource)
+        .filter((s): s is 'platform' | 'byok' => s === 'platform' || s === 'byok')
+    );
+    if (declaredSources.size > 1) {
+      throw new AIProviderError({
+        statusCode: 400,
+        code: 'UNSUPPORTED_CAPABILITY',
+        retryable: false,
+        message:
+          'Mixed-funding fallback chains (combining BYOK and platform credentials) are not permitted.',
       });
     }
     this.userId = params.userId;
@@ -366,6 +381,9 @@ export class FallbackChainAdapter implements AIProviderAdapter {
           ...res,
           provider: actualProvider,
           model: actualModel,
+          ...(member.fundingSource
+            ? { actualFundingSource: member.fundingSource }
+            : {}),
           fallbackMeta: {
             requestedProvider,
             requestedModel,
@@ -405,6 +423,8 @@ export class FallbackChainAdapter implements AIProviderAdapter {
                 model: member.adapter.model,
                 taskType: usageHooks.taskType,
                 status,
+                fundingSource:
+                  member.fundingSource ?? usageHooks.fundingSource ?? 'unknown',
                 inputTokens: null,
                 outputTokens: null,
                 totalTokens: null,

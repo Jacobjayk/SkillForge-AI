@@ -32,6 +32,7 @@ export function SettingsView({
   const [savedNotice, setSavedNotice] = useState(false);
   const [confirmReset, setConfirmReset] = useState(false);
   const [resetting, setResetting] = useState(false);
+  const [resetError, setResetError] = useState<string | null>(null);
 
   const handleSave = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -54,9 +55,15 @@ export function SettingsView({
 
   const handleReset = async () => {
     setResetting(true);
+    setResetError(null);
     try {
       await apiClient.resetWorkspace();
       await onWorkspaceRefresh();
+      setConfirmReset(false);
+    } catch (err) {
+      setResetError(
+        err instanceof Error ? err.message : 'Workspace reset is unavailable.'
+      );
       setConfirmReset(false);
     } finally {
       setResetting(false);
@@ -237,6 +244,9 @@ export function SettingsView({
         <div className="pt-3 border-t border-white/8 flex flex-wrap items-center justify-between gap-4">
           <div className="text-xs text-slate-400">
             Clear all learning paths and progress to start fresh from scratch.
+            {resetError && (
+              <p className="text-red-300 mt-1">{resetError}</p>
+            )}
           </div>
           {confirmReset ? (
             <div className="flex items-center gap-2">

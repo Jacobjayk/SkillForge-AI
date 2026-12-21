@@ -7,7 +7,7 @@ RUN npm ci --legacy-peer-deps
 
 FROM deps-build AS builder
 WORKDIR /app
-COPY index.html tsconfig.json vite.config.ts server.ts worker.ts ./
+COPY index.html tsconfig.json vite.config.ts firebase-applet-config.json server.ts worker.ts ./
 COPY shared ./shared
 COPY src ./src
 COPY server ./server

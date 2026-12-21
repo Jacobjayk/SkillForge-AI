@@ -119,7 +119,7 @@ test('toCodeExecutionResultFromLabResult maps unavailable_runtime and security_b
   });
   assert.equal(blocked.executed, false);
   assert.equal(blocked.passed, false);
-  assert.equal(blocked.status, 'unsupported_challenge');
+  assert.equal(blocked.status, 'security_blocked');
   assert.equal(blocked.unsupportedReason, 'Blocked subprocess import');
 
   const passed = toCodeExecutionResultFromLabResult({

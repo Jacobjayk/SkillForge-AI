@@ -88,6 +88,7 @@ import type {
   ReviewPrompt,
   ReviewSchedule,
   ReviewScheduleStatus,
+  SandboxExecutionPolicyInfo,
   SaveAssessmentResponseRequest,
   StartAdaptiveAssessmentRequest,
   StartPracticeSessionRequest,
@@ -1004,6 +1005,7 @@ export const apiClient = {
       recommendedProductionBackend: string;
       unavailableReason?: string;
     };
+    sandboxPolicy?: SandboxExecutionPolicyInfo;
   }> {
     return request('/api/labs/runtimes');
   },

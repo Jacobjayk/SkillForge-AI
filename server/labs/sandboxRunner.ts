@@ -8,8 +8,10 @@ import type {
   LabFile,
   LabLanguage,
   LabTestCaseResult,
+  SandboxExecutionPolicyInfo,
 } from '../../shared/types';
 import { sanitizeEntryFileName } from '../../shared/challengeUtils';
+import { extractImportedPythonPackages } from '../../shared/runtimeRouting';
 import {
   detectAvailableRuntimes,
   findExerciseById,
@@ -79,26 +81,196 @@ export function detectContainerCapabilities(): ContainerCapabilities {
 }
 
 /**
- * Builds hardened rootless Docker argument vector for production isolated execution
- * (network disabled, read-only rootfs, dropped capabilities, strict CPU/RAM/PID limits).
+ * Resolves the active server sandbox runtime policy with strict fail-closed semantics:
+ * - Production (`NODE_ENV === 'production'`) ALWAYS enforces container/OS isolation and
+ *   ignores `ALLOW_DEV_SUBPROCESS_SANDBOX`, `SANDBOX_EXECUTION_MODE=dev_subprocess`, and
+ *   test overrides.
+ * - Non-production hosts without Docker/Podman/nsjail/bwrap also fail closed unless
+ *   `ALLOW_DEV_SUBPROCESS_SANDBOX=true` (or an explicit test-runner context).
+ */
+export function resolveSandboxExecutionPolicy(params?: {
+  env?: NodeJS.ProcessEnv;
+  containerCaps?: ContainerCapabilities;
+  allowDevSubprocessInTest?: boolean;
+}): SandboxExecutionPolicyInfo {
+  const env = params?.env ?? process.env;
+  const caps = params?.containerCaps ?? detectContainerCapabilities();
+  const isProduction = env.NODE_ENV === 'production';
+  const containerRuntime: SandboxExecutionPolicyInfo['containerRuntime'] =
+    caps.dockerDaemonReachable
+      ? 'docker'
+      : caps.podmanInstalled
+        ? 'podman'
+        : caps.nsjailInstalled
+          ? 'nsjail'
+          : caps.bwrapInstalled
+            ? 'bwrap'
+            : null;
+
+  if (isProduction) {
+    if (containerRuntime) {
+      return {
+        configuredMode: 'container_required',
+        selectedBackend: 'container_sandbox',
+        containerRuntime,
+        productionMultiTenantSafe: true,
+        isProduction: true,
+        devFallbackExplicitlyEnabled: false,
+      };
+    }
+    return {
+      configuredMode: 'container_required',
+      selectedBackend: 'unavailable',
+      containerRuntime: null,
+      productionMultiTenantSafe: false,
+      isProduction: true,
+      devFallbackExplicitlyEnabled: false,
+      unavailableReason: `${caps.unavailableReason ? `${caps.unavailableReason} ` : 'Secure isolated execution (Docker daemon, Podman, nsjail, or bwrap) is unavailable in this runtime environment. '}Host dev_subprocess execution is disabled in production.`,
+    };
+  }
+
+  const explicitlyRequiresContainer =
+    env.REQUIRE_CONTAINER_SANDBOX === 'true' ||
+    env.SANDBOX_EXECUTION_MODE === 'container_required';
+
+  if (explicitlyRequiresContainer) {
+    if (containerRuntime) {
+      return {
+        configuredMode: 'container_required',
+        selectedBackend: 'container_sandbox',
+        containerRuntime,
+        productionMultiTenantSafe: true,
+        isProduction: false,
+        devFallbackExplicitlyEnabled: false,
+      };
+    }
+    return {
+      configuredMode: 'container_required',
+      selectedBackend: 'unavailable',
+      containerRuntime: null,
+      productionMultiTenantSafe: false,
+      isProduction: false,
+      devFallbackExplicitlyEnabled: false,
+      unavailableReason:
+        caps.unavailableReason ||
+        'Secure isolated execution (Docker daemon, Podman, nsjail, or bwrap) is required but unavailable in this runtime environment.',
+    };
+  }
+
+  if (containerRuntime && env.SANDBOX_EXECUTION_MODE !== 'dev_subprocess') {
+    return {
+      configuredMode: 'container_required',
+      selectedBackend: 'container_sandbox',
+      containerRuntime,
+      productionMultiTenantSafe: true,
+      isProduction: false,
+      devFallbackExplicitlyEnabled: false,
+    };
+  }
+
+  if (env.ALLOW_DEV_SUBPROCESS_SANDBOX === 'false') {
+    return {
+      configuredMode: 'container_required',
+      selectedBackend: 'unavailable',
+      containerRuntime: null,
+      productionMultiTenantSafe: false,
+      isProduction: false,
+      devFallbackExplicitlyEnabled: false,
+      unavailableReason:
+        caps.unavailableReason ||
+        'Secure isolated execution is unavailable and ALLOW_DEV_SUBPROCESS_SANDBOX=false disables host subprocess fallback.',
+    };
+  }
+
+  const devOptIn =
+    env.ALLOW_DEV_SUBPROCESS_SANDBOX === 'true' ||
+    env.SANDBOX_EXECUTION_MODE === 'dev_subprocess' ||
+    params?.allowDevSubprocessInTest === true;
+
+  if (devOptIn) {
+    return {
+      configuredMode: 'dev_subprocess',
+      selectedBackend: 'dev_subprocess',
+      containerRuntime: null,
+      productionMultiTenantSafe: false,
+      isProduction: false,
+      devFallbackExplicitlyEnabled: true,
+      developmentWarning:
+        'Development-only host subprocess fallback (not production-safe; lacks container/OS isolation).',
+    };
+  }
+
+  const inTestContext =
+    (Boolean(env.NODE_TEST_CONTEXT) || env.NODE_ENV === 'test') &&
+    params?.allowDevSubprocessInTest !== false;
+
+  if (inTestContext) {
+    return {
+      configuredMode: 'dev_subprocess',
+      selectedBackend: 'dev_subprocess',
+      containerRuntime: null,
+      productionMultiTenantSafe: false,
+      isProduction: false,
+      devFallbackExplicitlyEnabled: false,
+      developmentWarning:
+        'Test-runner host subprocess fallback (not production-safe).',
+    };
+  }
+
+  return {
+    configuredMode: 'container_required',
+    selectedBackend: 'unavailable',
+    containerRuntime: null,
+    productionMultiTenantSafe: false,
+    isProduction: false,
+    devFallbackExplicitlyEnabled: false,
+    unavailableReason:
+      'Secure isolated execution (Docker daemon, Podman, nsjail, or bwrap) is unavailable. Host dev_subprocess execution is disabled by default; for local non-production development only, set ALLOW_DEV_SUBPROCESS_SANDBOX=true.',
+  };
+}
+
+/**
+ * Builds hardened rootless container argument vector for production isolated execution
+ * (non-root UID/GID, network disabled, read-only rootfs, dropped capabilities, strict CPU/RAM/swap/PID limits).
  */
 export function buildContainerRunArgs(params: {
   image: string;
   workspaceHostDir: string;
+  containerName?: string;
+  user?: string;
   memoryLimit?: string;
   cpuLimit?: string;
   pidsLimit?: number;
+  envVars?: Record<string, string>;
   command: string[];
 }): string[] {
+  const mem = params.memoryLimit ?? '128m';
+  const mergedEnv: Record<string, string> = {
+    HOME: '/tmp',
+    TMPDIR: '/tmp',
+    PYTHONDONTWRITEBYTECODE: '1',
+    PYTHONUNBUFFERED: '1',
+    PYTHONPATH: '/submission',
+    NODE_NO_WARNINGS: '1',
+    ...(params.envVars ?? {}),
+  };
+  const envFlags: string[] = [];
+  for (const [k, v] of Object.entries(mergedEnv)) {
+    envFlags.push('-e', `${k}=${v}`);
+  }
   return [
     'run',
     '--rm',
     '--init',
+    ...(params.containerName ? ['--name', params.containerName] : []),
+    '--user',
+    params.user ?? '65532:65532',
     '--read-only',
     '--network=none',
     '--cap-drop=ALL',
     '--security-opt=no-new-privileges',
-    `--memory=${params.memoryLimit ?? '128m'}`,
+    `--memory=${mem}`,
+    `--memory-swap=${mem}`,
     `--cpus=${params.cpuLimit ?? '0.5'}`,
     `--pids-limit=${params.pidsLimit ?? 32}`,
     '--tmpfs',
@@ -109,9 +281,127 @@ export function buildContainerRunArgs(params: {
     `${params.workspaceHostDir}:/submission:ro`,
     '-w',
     '/workspace',
+    ...envFlags,
     params.image,
     ...params.command,
   ];
+}
+
+export function buildBwrapRunArgs(params: {
+  workspaceHostDir: string;
+  command: string[];
+  roBindDirs?: string[];
+}): string[] {
+  const extraBinds = (params.roBindDirs ?? []).flatMap((dir) => ['--ro-bind', dir, dir]);
+  return [
+    '--unshare-all',
+    '--die-with-parent',
+    '--ro-bind',
+    '/usr',
+    '/usr',
+    ...extraBinds,
+    '--ro-bind',
+    params.workspaceHostDir,
+    '/submission',
+    '--tmpfs',
+    '/tmp',
+    '--tmpfs',
+    '/workspace',
+    '--proc',
+    '/proc',
+    '--dev',
+    '/dev',
+    '--chdir',
+    '/workspace',
+    '--clearenv',
+    '--setenv',
+    'HOME',
+    '/tmp',
+    '--setenv',
+    'TMPDIR',
+    '/tmp',
+    '--setenv',
+    'PYTHONDONTWRITEBYTECODE',
+    '1',
+    '--setenv',
+    'PYTHONUNBUFFERED',
+    '1',
+    '--setenv',
+    'PYTHONPATH',
+    '/submission',
+    ...params.command,
+  ];
+}
+
+export function buildNsjailRunArgs(params: {
+  workspaceHostDir: string;
+  command: string[];
+  memoryLimitBytes?: number;
+  cpuSeconds?: number;
+  pidsLimit?: number;
+}): string[] {
+  return [
+    '--mode',
+    'o',
+    '--disable_proc',
+    '--rlimit_as',
+    String(params.memoryLimitBytes ?? 256 * 1024 * 1024),
+    '--time_limit',
+    String(params.cpuSeconds ?? 5),
+    '--cgroup_pids_max',
+    String(params.pidsLimit ?? 32),
+    '--bindmount_ro',
+    '/usr',
+    '--bindmount_ro',
+    `${params.workspaceHostDir}:/submission`,
+    '--tmpfsmount',
+    '/tmp',
+    '--cwd',
+    '/submission',
+    '--env',
+    'HOME=/tmp',
+    '--env',
+    'TMPDIR=/tmp',
+    '--env',
+    'PYTHONDONTWRITEBYTECODE=1',
+    '--env',
+    'PYTHONUNBUFFERED=1',
+    '--env',
+    'PYTHONPATH=/submission',
+    '--',
+    ...params.command,
+  ];
+}
+
+function getContainerImageForLanguage(language: LabLanguage): string {
+  if (language === 'python') {
+    return process.env.SKILLFORGE_PYTHON_SANDBOX_IMAGE?.trim() || 'python:3.11-alpine';
+  }
+  if (language === 'javascript' || language === 'typescript') {
+    return process.env.SKILLFORGE_NODE_SANDBOX_IMAGE?.trim() || 'node:22-alpine';
+  }
+  if (language === 'go') return 'golang:1.22-alpine';
+  return 'mcr.microsoft.com/dotnet/sdk:8.0';
+}
+
+function buildContainerClientEnv(tmpDir: string): NodeJS.ProcessEnv {
+  return {
+    PATH: process.env.PATH || '/usr/local/bin:/usr/bin:/bin',
+    HOME: process.env.HOME || tmpDir,
+    TMPDIR: tmpDir,
+    TEMP: tmpDir,
+    ...(process.env.USERPROFILE ? { USERPROFILE: process.env.USERPROFILE } : {}),
+    ...(process.env.DOCKER_HOST ? { DOCKER_HOST: process.env.DOCKER_HOST } : {}),
+    ...(process.env.DOCKER_CONFIG ? { DOCKER_CONFIG: process.env.DOCKER_CONFIG } : {}),
+    ...(process.env.DOCKER_TLS_VERIFY ? { DOCKER_TLS_VERIFY: process.env.DOCKER_TLS_VERIFY } : {}),
+    ...(process.env.DOCKER_CERT_PATH ? { DOCKER_CERT_PATH: process.env.DOCKER_CERT_PATH } : {}),
+    ...(process.platform === 'win32'
+      ? {
+          ...(process.env.SystemRoot ? { SystemRoot: process.env.SystemRoot } : {}),
+          ...(process.env.WINDIR ? { WINDIR: process.env.WINDIR } : {}),
+        }
+      : {}),
+  };
 }
 
 export class ContainerSandboxAdapter implements LabExecutionBackend {
@@ -122,19 +412,36 @@ export class ContainerSandboxAdapter implements LabExecutionBackend {
     language: LabLanguage;
     workspaceHostDir: string;
     entrypointCommand: string[];
-  }): { binary: string; args: string[] } {
-    const imageByLang: Record<LabLanguage, string> = {
-      javascript: 'node:22-alpine',
-      typescript: 'node:22-alpine',
-      python: 'python:3.11-alpine',
-      go: 'golang:1.22-alpine',
-      csharp: 'mcr.microsoft.com/dotnet/sdk:8.0',
-    };
+    containerName?: string;
+    runtime?: 'docker' | 'podman' | 'nsjail' | 'bwrap';
+  }): { binary: string; args: string[]; containerName?: string } {
+    const runtime = params.runtime ?? 'docker';
+    if (runtime === 'bwrap') {
+      return {
+        binary: 'bwrap',
+        args: buildBwrapRunArgs({
+          workspaceHostDir: params.workspaceHostDir,
+          command: params.entrypointCommand,
+        }),
+      };
+    }
+    if (runtime === 'nsjail') {
+      return {
+        binary: 'nsjail',
+        args: buildNsjailRunArgs({
+          workspaceHostDir: params.workspaceHostDir,
+          command: params.entrypointCommand,
+        }),
+      };
+    }
+    const image = getContainerImageForLanguage(params.language);
     return {
-      binary: 'docker',
+      binary: runtime,
+      ...(params.containerName ? { containerName: params.containerName } : {}),
       args: buildContainerRunArgs({
-        image: imageByLang[params.language],
+        image,
         workspaceHostDir: params.workspaceHostDir,
+        containerName: params.containerName,
         command: params.entrypointCommand,
       }),
     };
@@ -148,6 +455,7 @@ export class ContainerSandboxAdapter implements LabExecutionBackend {
     timeoutMs?: number;
   }): Promise<LabExecutionResult> {
     const caps = detectContainerCapabilities();
+    const policy = resolveSandboxExecutionPolicy({ containerCaps: caps });
     const now = new Date().toISOString();
     const timeoutMs = Math.max(
       500,
@@ -155,35 +463,120 @@ export class ContainerSandboxAdapter implements LabExecutionBackend {
     );
     const reason =
       caps.unavailableReason ||
-      'Container isolation backend required for multi-tenant execution, but container execution is blocked by host infrastructure.';
+      policy.unavailableReason ||
+      'Container isolation backend required for multi-tenant execution, but container execution is unavailable on host infrastructure.';
 
-    return {
-      id: `exec-${Date.now()}`,
-      submissionId: params.submissionId,
-      language: params.language,
-      status: 'security_blocked',
-      passed: false,
-      passedTests: 0,
-      totalTests: 0,
-      testResults: [],
-      stdout: '',
-      stderr: reason,
-      durationMs: 0,
-      timedOut: false,
-      blockedReason: reason,
-      sandboxIsolation: {
-        mode: 'container_sandbox',
-        productionMultiTenantSafe: true,
-        containerUnavailableReason: reason,
-        separateProcess: false,
-        strippedEnv: true,
-        ephemeralWorkspaceCleaned: true,
-        networkGuardApplied: true,
+    if (!caps.productionMultiTenantIsolated || !policy.containerRuntime) {
+      return {
+        id: `exec-${Date.now()}`,
+        submissionId: params.submissionId,
+        language: params.language,
+        status: 'unavailable_runtime',
+        passed: false,
+        passedTests: 0,
+        totalTests: 0,
+        testResults: [],
+        stdout: '',
+        stderr: reason,
+        durationMs: 0,
+        timedOut: false,
+        blockedReason: reason,
+        blockedSource: 'infrastructure',
+        infrastructureFailure: true,
+        sandboxIsolation: {
+          mode: 'container_sandbox',
+          containerRuntime: null,
+          productionMultiTenantSafe: true,
+          containerUnavailableReason: reason,
+          separateProcess: false,
+          strippedEnv: true,
+          ephemeralWorkspaceCleaned: true,
+          networkGuardApplied: true,
+          timeoutMs,
+          maxOutputBytes: MAX_OUTPUT_BYTES,
+        },
+        executedAt: now,
+      };
+    }
+
+    // When container/OS sandbox runtime IS available and files are provided, execute inside it.
+    if (params.files.length === 0) {
+      return {
+        id: `exec-${Date.now()}`,
+        submissionId: params.submissionId,
+        language: params.language,
+        status: 'failed',
+        passed: false,
+        passedTests: 0,
+        totalTests: 0,
+        testResults: [],
+        stdout: '',
+        stderr: 'No source files supplied for container execution.',
+        durationMs: 0,
+        timedOut: false,
+        sandboxIsolation: {
+          mode: 'container_sandbox',
+          containerRuntime: policy.containerRuntime,
+          productionMultiTenantSafe: true,
+          separateProcess: true,
+          strippedEnv: true,
+          ephemeralWorkspaceCleaned: true,
+          networkGuardApplied: true,
+          timeoutMs,
+          maxOutputBytes: MAX_OUTPUT_BYTES,
+        },
+        executedAt: now,
+      };
+    }
+
+    const entryFile = params.files[0].name;
+    const entrypointCommand =
+      params.language === 'python'
+        ? ['python3', '-I', '-B', `/submission/${entryFile}`]
+        : params.language === 'typescript'
+          ? ['node', '--experimental-strip-types', `/submission/${entryFile}`]
+          : ['node', `/submission/${entryFile}`];
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'skillforge-ctr-'));
+    try {
+      for (const f of params.files) {
+        fs.writeFileSync(path.join(tmpDir, f.name), f.content, 'utf-8');
+      }
+      const proc = await spawnInContainerOrOsSandbox({
+        runtime: policy.containerRuntime,
+        language: params.language,
+        workspaceHostDir: tmpDir,
+        entrypointCommand,
         timeoutMs,
-        maxOutputBytes: MAX_OUTPUT_BYTES,
-      },
-      executedAt: now,
-    };
+      });
+      return {
+        id: `exec-${Date.now()}`,
+        submissionId: params.submissionId,
+        language: params.language,
+        status: proc.timedOut ? 'timeout' : proc.exitCode === 0 ? 'passed' : 'runtime_error',
+        passed: !proc.timedOut && proc.exitCode === 0,
+        passedTests: !proc.timedOut && proc.exitCode === 0 ? 1 : 0,
+        totalTests: 1,
+        testResults: [],
+        stdout: proc.stdout,
+        stderr: proc.stderr,
+        durationMs: proc.durationMs,
+        timedOut: proc.timedOut,
+        sandboxIsolation: {
+          mode: 'container_sandbox',
+          containerRuntime: policy.containerRuntime,
+          productionMultiTenantSafe: true,
+          separateProcess: true,
+          strippedEnv: true,
+          ephemeralWorkspaceCleaned: true,
+          networkGuardApplied: true,
+          timeoutMs,
+          maxOutputBytes: MAX_OUTPUT_BYTES,
+        },
+        executedAt: now,
+      };
+    } finally {
+      fs.rmSync(tmpDir, { recursive: true, force: true, maxRetries: 4, retryDelay: 50 });
+    }
   }
 }
 
@@ -223,19 +616,23 @@ const JS_TS_SECURITY_RULES: SecurityPattern[] = [
 
 const PYTHON_SECURITY_RULES: SecurityPattern[] = [
   {
-    pattern: /^\s*(import|from)\s+(subprocess|socket|http|urllib|requests|ctypes|pty|shutil|importlib|webbrowser|multiprocessing)\b/m,
+    pattern: /^\s*(?:from\s+(subprocess|socket|http|urllib|requests|ctypes|pty|shutil|importlib|webbrowser|multiprocessing|pathlib|glob|ftplib|smtplib|ssl|_posixsubprocess|_winapi|posix|nt)\b|import\s+(?:[A-Za-z0-9_.]+\s*(?:as\s+\w+\s*)?,\s*)*(subprocess|socket|http|urllib|requests|ctypes|pty|shutil|importlib|webbrowser|multiprocessing|pathlib|glob|ftplib|smtplib|ssl|_posixsubprocess|_winapi|posix|nt)\b)/m,
     reason: 'Restricted Python system/network/subprocess module import is blocked in sandbox.',
   },
   {
-    pattern: /\bos\s*\.\s*(system|popen|spawn\w*|exec\w*|environ|fork|kill|remove|unlink|rmdir)\b/,
-    reason: 'Host OS process or filesystem mutation calls are blocked in sandbox.',
+    pattern: /\b(?:os|posix|nt)\s*\.\s*(system|popen|spawn\w*|exec\w*|environ|fork|kill|remove|unlink|rmdir|listdir|scandir|chmod|rename|replace|makedirs|mkdir)\b|^\s*from\s+(?:os|posix|nt)\s+import\s+/m,
+    reason: 'Host OS process, environment, or filesystem calls are blocked in sandbox.',
   },
   {
-    pattern: /\b(__import__|eval|exec|compile)\s*\(/,
+    pattern: /\basyncio\s*\.\s*(create_subprocess_\w+|open_connection|start_server|open_unix_connection)\b/,
+    reason: 'Async subprocess and network socket primitives are blocked in sandbox.',
+  },
+  {
+    pattern: /\b(__import__|eval|exec|compile|io\.open|codecs\.open)\s*\(/,
     reason: 'Dynamic code execution primitives are blocked in sandbox.',
   },
   {
-    pattern: /\bopen\s*\(\s*['"`](\/|\\|\.\.)/,
+    pattern: /\bopen\s*\(\s*['"`](?:\/|\\|\.\.|[A-Za-z]:[/\\])/,
     reason: 'Direct host filesystem traversal outside workspace is blocked in sandbox.',
   },
   {
@@ -258,7 +655,7 @@ const PYTHON_HARNESS_SECURITY_RULES: SecurityPattern[] = [
     reason: 'Dynamic code execution primitives are blocked in sandbox.',
   },
   {
-    pattern: /\bopen\s*\(\s*['"`](\/|\\|\.\.)/,
+    pattern: /\bopen\s*\(\s*['"`](?:\/|\\|\.\.|[A-Za-z]:[/\\])/,
     reason: 'Direct host filesystem traversal outside workspace is blocked in sandbox.',
   },
 ];
@@ -326,7 +723,7 @@ function truncateUtf8(str: string, maxBytes: number): string {
   return `${buf.subarray(0, maxBytes).toString('utf8')}\n...[output truncated at ${maxBytes} bytes]`;
 }
 
-function buildMinimalEnv(tmpDir: string): NodeJS.ProcessEnv {
+export function buildMinimalEnv(tmpDir: string): NodeJS.ProcessEnv {
   return {
     PATH: process.env.PATH || '/usr/local/bin:/usr/bin:/bin',
     HOME: tmpDir,
@@ -339,12 +736,190 @@ function buildMinimalEnv(tmpDir: string): NodeJS.ProcessEnv {
     ...(process.platform === 'win32'
       ? {
           APPDATA: tmpDir,
+          LOCALAPPDATA: tmpDir,
           ...(process.env.SystemRoot ? { SystemRoot: process.env.SystemRoot } : {}),
           ...(process.env.WINDIR ? { WINDIR: process.env.WINDIR } : {}),
-          ...(process.env.LOCALAPPDATA ? { LOCALAPPDATA: process.env.LOCALAPPDATA } : {}),
         }
       : {}),
   };
+}
+
+function buildPythonSandboxRuntimePreamble(workspaceDirExpr = 'os.path.realpath(".")'): string {
+  return `
+try:
+    import resource as _sf_resource
+    for _sf_lim_name, _sf_lim_val in (
+        ("RLIMIT_CPU", (4, 4)),
+        ("RLIMIT_FSIZE", (1024 * 1024, 1024 * 1024)),
+        ("RLIMIT_AS", (512 * 1024 * 1024, 512 * 1024 * 1024)),
+    ):
+        _sf_lim = getattr(_sf_resource, _sf_lim_name, None)
+        if _sf_lim is not None:
+            try:
+                _sf_resource.setrlimit(_sf_lim, _sf_lim_val)
+            except Exception:
+                pass
+except Exception:
+    pass
+
+def _sf_install_audit_hook():
+    import os as _aud_os
+    import sys as _aud_sys
+    import socket as _aud_socket
+    _ws_root = _aud_os.path.realpath(${workspaceDirExpr})
+    _harness_file = _aud_os.path.realpath(__file__)
+    _runtime_roots = tuple(
+        _aud_os.path.realpath(p)
+        for p in (
+            getattr(_aud_sys, "prefix", ""),
+            getattr(_aud_sys, "base_prefix", ""),
+            getattr(_aud_sys, "exec_prefix", ""),
+            getattr(_aud_sys, "base_exec_prefix", ""),
+            *_aud_sys.path,
+        )
+        if p and _aud_os.path.realpath(p) != _ws_root
+    )
+    _stdlib_roots = tuple(
+        _aud_os.path.realpath(p)
+        for p in (
+            getattr(_aud_sys, "prefix", ""),
+            getattr(_aud_sys, "base_prefix", ""),
+            getattr(_aud_sys, "exec_prefix", ""),
+            getattr(_aud_sys, "base_exec_prefix", ""),
+        )
+        if p
+    )
+    _sp_active = [False]
+    _orig_socketpair = getattr(_aud_socket, "socketpair", None)
+    if callable(_orig_socketpair):
+        def _sf_socketpair(*args, **kwargs):
+            _sp_active[0] = True
+            try:
+                return _orig_socketpair(*args, **kwargs)
+            finally:
+                _sp_active[0] = False
+        _aud_socket.socketpair = _sf_socketpair
+
+    def _called_from_stdlib_socket():
+        try:
+            f = _aud_sys._getframe(1)
+            while f is not None:
+                fn = _aud_os.path.realpath(f.f_code.co_filename or "")
+                if any(fn.startswith(r + _aud_os.sep) for r in _stdlib_roots) and fn.endswith("socket.py"):
+                    return True
+                f = f.f_back
+        except Exception:
+            return False
+        return False
+
+    def _is_within(path_str, root):
+        return path_str == root or path_str.startswith(root + _aud_os.sep)
+
+    def _resolve_target(raw_path):
+        if isinstance(raw_path, bytes):
+            raw_path = raw_path.decode("utf-8", errors="ignore")
+        if not isinstance(raw_path, str):
+            return None
+        return _aud_os.path.realpath(raw_path)
+
+    def _audit(event, args):
+        if event in (
+            "subprocess.Popen",
+            "os.system",
+            "os.posix_spawn",
+            "os.fork",
+            "os.spawn",
+            "os.kill",
+            "ctypes.dlopen",
+            "ctypes.dlsym",
+            "urllib.Request",
+        ):
+            raise PermissionError(f"Sandbox audit hook blocked prohibited operation: {event}")
+
+        if event == "socket.bind":
+            addr = args[1] if len(args) > 1 else None
+            if not (
+                _sp_active[0]
+                and _called_from_stdlib_socket()
+                and isinstance(addr, tuple)
+                and len(addr) >= 2
+                and addr[0] in ("127.0.0.1", "::1")
+                and addr[1] == 0
+            ):
+                raise PermissionError(f"Sandbox audit hook blocked socket.bind: {addr}")
+            return
+
+        if event == "socket.connect":
+            addr = args[1] if len(args) > 1 else None
+            if not (
+                _sp_active[0]
+                and _called_from_stdlib_socket()
+                and isinstance(addr, tuple)
+                and len(addr) >= 2
+                and addr[0] in ("127.0.0.1", "::1")
+            ):
+                raise PermissionError(f"Sandbox audit hook blocked outbound network connect: {addr}")
+            return
+
+        if event in ("socket.getaddrinfo",):
+            host = args[0] if args else None
+            if isinstance(host, bytes):
+                host = host.decode("utf-8", errors="ignore")
+            if host not in (None, "", "127.0.0.1", "::1", "localhost"):
+                raise PermissionError(f"Sandbox audit hook blocked DNS/network resolution: {host}")
+            return
+
+        if event in ("socket.sendto", "socket.sendmsg"):
+            raise PermissionError(f"Sandbox audit hook blocked socket datagram send: {event}")
+
+        if event == "open":
+            if not args or not isinstance(args[0], (str, bytes)):
+                return
+            resolved = _resolve_target(args[0])
+            if resolved is None:
+                return
+            if resolved == _harness_file:
+                raise PermissionError("Sandbox audit hook blocked access to private harness file.")
+            mode = args[1] if len(args) > 1 and isinstance(args[1], str) else ""
+            flags = args[2] if len(args) > 2 and isinstance(args[2], int) else 0
+            is_write = (
+                any(ch in mode for ch in ("w", "a", "x", "+"))
+                or bool(flags & (getattr(_aud_os, "O_WRONLY", 1) | getattr(_aud_os, "O_RDWR", 2) | getattr(_aud_os, "O_CREAT", 0) | getattr(_aud_os, "O_TRUNC", 0) | getattr(_aud_os, "O_APPEND", 0)))
+            )
+            if is_write:
+                if not _is_within(resolved, _ws_root):
+                    raise PermissionError(f"Sandbox audit hook blocked write outside workspace: {resolved}")
+            else:
+                if not (_is_within(resolved, _ws_root) or any(_is_within(resolved, r) for r in _runtime_roots)):
+                    raise PermissionError(f"Sandbox audit hook blocked read outside workspace: {resolved}")
+            return
+
+        if event in ("os.remove", "os.unlink", "os.rmdir", "os.chmod", "shutil.rmtree"):
+            target = _resolve_target(args[0] if args else None)
+            if target == _harness_file or (target is not None and not _is_within(target, _ws_root)):
+                raise PermissionError(f"Sandbox audit hook blocked {event} outside workspace.")
+            return
+
+        if event in ("os.rename",):
+            src = _resolve_target(args[0] if len(args) > 0 else None)
+            dst = _resolve_target(args[1] if len(args) > 1 else None)
+            if src == _harness_file or dst == _harness_file or (src and not _is_within(src, _ws_root)) or (dst and not _is_within(dst, _ws_root)):
+                raise PermissionError("Sandbox audit hook blocked rename outside workspace.")
+            return
+
+        if event in ("os.listdir", "os.scandir"):
+            raw = args[0] if args else "."
+            if isinstance(raw, int):
+                return
+            target = _resolve_target(raw)
+            if target is not None and not (_is_within(target, _ws_root) or any(_is_within(target, r) for r in _runtime_roots)):
+                raise PermissionError(f"Sandbox audit hook blocked directory listing outside workspace: {target}")
+            return
+
+    _aud_sys.addaudithook(_audit)
+
+_sf_install_audit_hook()
+`;
 }
 
 function spawnIsolatedProcess(params: {
@@ -352,6 +927,8 @@ function spawnIsolatedProcess(params: {
   args: string[];
   cwd: string;
   timeoutMs: number;
+  env?: NodeJS.ProcessEnv;
+  onTimeout?: () => void;
 }): Promise<{
   exitCode: number | null;
   stdout: string;
@@ -370,14 +947,28 @@ function spawnIsolatedProcess(params: {
 
     const child = spawn(params.cmd, params.args, {
       cwd: params.cwd,
-      env: buildMinimalEnv(params.cwd),
+      env: params.env ?? buildMinimalEnv(params.cwd),
       stdio: ['ignore', 'pipe', 'pipe'],
       detached: process.platform !== 'win32',
     });
 
     const killProcessTree = () => {
       try {
-        if (child.pid && process.platform !== 'win32') {
+        params.onTimeout?.();
+      } catch {
+        // Ignore hook failure
+      }
+      try {
+        if (child.pid && process.platform === 'win32') {
+          try {
+            execFileSync('taskkill', ['/PID', String(child.pid), '/T', '/F'], {
+              stdio: 'ignore',
+              timeout: 2000,
+            });
+          } catch {
+            child.kill('SIGKILL');
+          }
+        } else if (child.pid && process.platform !== 'win32') {
           process.kill(-child.pid, 'SIGKILL');
         } else {
           child.kill('SIGKILL');
@@ -446,6 +1037,56 @@ function spawnIsolatedProcess(params: {
   });
 }
 
+async function spawnInContainerOrOsSandbox(params: {
+  runtime: 'docker' | 'podman' | 'nsjail' | 'bwrap';
+  language: LabLanguage;
+  workspaceHostDir: string;
+  entrypointCommand: string[];
+  timeoutMs: number;
+}): Promise<{
+  exitCode: number | null;
+  stdout: string;
+  stderr: string;
+  timedOut: boolean;
+  durationMs: number;
+}> {
+  const containerName =
+    params.runtime === 'docker' || params.runtime === 'podman'
+      ? `sf-sbx-${crypto.randomUUID().slice(0, 12)}`
+      : undefined;
+  const adapter = new ContainerSandboxAdapter();
+  const inv = adapter.buildInvocation({
+    language: params.language,
+    workspaceHostDir: params.workspaceHostDir,
+    entrypointCommand: params.entrypointCommand,
+    containerName,
+    runtime: params.runtime,
+  });
+  return spawnIsolatedProcess({
+    cmd: inv.binary,
+    args: inv.args,
+    cwd: params.workspaceHostDir,
+    timeoutMs: params.timeoutMs,
+    env:
+      params.runtime === 'docker' || params.runtime === 'podman'
+        ? buildContainerClientEnv(params.workspaceHostDir)
+        : buildMinimalEnv(params.workspaceHostDir),
+    onTimeout: containerName
+      ? () => {
+          try {
+            execFileSync(params.runtime, ['kill', containerName], {
+              stdio: 'ignore',
+              timeout: 2000,
+              env: buildContainerClientEnv(params.workspaceHostDir),
+            });
+          } catch {
+            // Best-effort container cleanup
+          }
+        }
+      : undefined,
+  });
+}
+
 function stripBenignLauncherWarnings(stderr: string): string {
   if (!stderr) return '';
   return stderr
@@ -487,15 +1128,100 @@ function parseMarkerResults(rawStdout: string): {
 }
 
 /**
+ * Builds the `sandboxIsolation` metadata and, when the resolved policy selects
+ * `'unavailable'`, returns a fail-closed `unavailable_runtime` `LabExecutionResult`.
+ */
+function prepareExecutionPolicy(params: {
+  submissionId: string;
+  language: LabLanguage;
+  timeoutMs: number;
+  allowDevSubprocessInTest?: boolean;
+  idPrefix: string;
+  now: string;
+}):
+  | {
+      blockedResult: LabExecutionResult;
+    }
+  | {
+      blockedResult: null;
+      policy: SandboxExecutionPolicyInfo;
+      baseIsolation: LabExecutionResult['sandboxIsolation'];
+    } {
+  const containerCaps = detectContainerCapabilities();
+  const policy = resolveSandboxExecutionPolicy({
+    containerCaps,
+    allowDevSubprocessInTest: params.allowDevSubprocessInTest,
+  });
+
+  if (policy.selectedBackend === 'unavailable') {
+    const reason =
+      policy.unavailableReason ||
+      'Secure isolated execution (Docker daemon, Podman, nsjail, or bwrap) is unavailable in this runtime environment.';
+    return {
+      blockedResult: {
+        id: `${params.idPrefix}-${Date.now()}`,
+        submissionId: params.submissionId,
+        language: params.language,
+        status: 'unavailable_runtime',
+        passed: false,
+        passedTests: 0,
+        totalTests: 0,
+        testResults: [],
+        stdout: '',
+        stderr: reason,
+        durationMs: 0,
+        timedOut: false,
+        blockedReason: reason,
+        blockedSource: 'infrastructure',
+        infrastructureFailure: true,
+        sandboxIsolation: {
+          mode: 'container_sandbox',
+          containerRuntime: null,
+          productionMultiTenantSafe: true,
+          containerUnavailableReason: reason,
+          separateProcess: false,
+          strippedEnv: true,
+          ephemeralWorkspaceCleaned: true,
+          networkGuardApplied: true,
+          timeoutMs: params.timeoutMs,
+          maxOutputBytes: MAX_OUTPUT_BYTES,
+        },
+        executedAt: params.now,
+      },
+    };
+  }
+
+  const isContainer = policy.selectedBackend === 'container_sandbox';
+  return {
+    blockedResult: null,
+    policy,
+    baseIsolation: {
+      mode: isContainer ? 'container_sandbox' : 'dev_subprocess',
+      containerRuntime: policy.containerRuntime,
+      productionMultiTenantSafe: isContainer,
+      ...(containerCaps.unavailableReason && !isContainer
+        ? { containerUnavailableReason: containerCaps.unavailableReason }
+        : {}),
+      ...(policy.developmentWarning
+        ? { developmentWarning: policy.developmentWarning }
+        : {}),
+      ...(params.language === 'python' ? { auditHookApplied: true } : {}),
+      separateProcess: true,
+      strippedEnv: true,
+      ephemeralWorkspaceCleaned: true,
+      networkGuardApplied: true,
+      timeoutMs: params.timeoutMs,
+      maxOutputBytes: MAX_OUTPUT_BYTES,
+    },
+  };
+}
+
+/**
  * Executes learner code.
- * - In container-enforced or production mode without an isolated container runtime
- *   (Docker daemon / Podman / nsjail / bwrap), fails closed with `security_blocked`
- *   rather than executing untrusted code directly in a host subprocess.
- * - In local development/test (`REQUIRE_CONTAINER_SANDBOX !== 'true'`), delegates
- *   to the isolated local subprocess runner (`node --permission`, `python3 -I -B`,
- *   stripped env, process-group SIGKILL timeout, truncated output, ephemeral dir cleanup)
- *   and explicitly marks `sandboxIsolation.mode = 'dev_subprocess'` and
- *   `productionMultiTenantSafe = false`.
+ * - Fails closed with `unavailable_runtime` when container/OS isolation is unavailable
+ *   unless explicitly opted into non-production local development (`ALLOW_DEV_SUBPROCESS_SANDBOX=true`
+ *   or active test-runner context).
+ * - Never permits `dev_subprocess` execution when `NODE_ENV === 'production'`.
  */
 export async function executeLabInSandbox(params: {
   submissionId: string;
@@ -510,50 +1236,45 @@ export async function executeLabInSandbox(params: {
     Math.min(8000, params.timeoutMs ?? DEFAULT_TIMEOUT_MS)
   );
   const now = new Date().toISOString();
-  const containerCaps = detectContainerCapabilities();
-  const requireContainer =
-    process.env.REQUIRE_CONTAINER_SANDBOX === 'true' ||
-    (process.env.NODE_ENV === 'production' && !params.allowDevSubprocessInTest);
-
-  if (requireContainer && !containerCaps.productionMultiTenantIsolated) {
-    const adapter = new ContainerSandboxAdapter();
-    return adapter.execute(params);
-  }
-
-  const baseIsolation = {
-    mode: 'dev_subprocess' as const,
-    productionMultiTenantSafe: false,
-    containerUnavailableReason: containerCaps.unavailableReason,
-    separateProcess: true,
-    strippedEnv: true,
-    ephemeralWorkspaceCleaned: true,
-    networkGuardApplied: true,
+  const prep = prepareExecutionPolicy({
+    submissionId: params.submissionId,
+    language: params.language,
     timeoutMs,
-    maxOutputBytes: MAX_OUTPUT_BYTES,
-  };
+    allowDevSubprocessInTest: params.allowDevSubprocessInTest,
+    idPrefix: 'exec',
+    now,
+  });
+  if (prep.blockedResult) {
+    return prep.blockedResult;
+  }
+  const { policy, baseIsolation } = prep;
 
-  const runtimes = detectAvailableRuntimes();
-  if (!runtimes[params.language]) {
-    const ex = findExerciseById(params.exerciseId);
-    return {
-      id: `exec-${Date.now()}`,
-      submissionId: params.submissionId,
-      language: params.language,
-      status: 'unavailable_runtime',
-      passed: false,
-      passedTests: 0,
-      totalTests: 0,
-      testResults: [],
-      stdout: '',
-      stderr:
-        ex?.unavailableReason ||
-        `No compiler/runtime binary for ${params.language} is installed in this server container.`,
-      durationMs: 0,
-      timedOut: false,
-      blockedReason: `Runtime unavailable: ${params.language}`,
-      sandboxIsolation: baseIsolation,
-      executedAt: now,
-    };
+  if (policy.selectedBackend === 'dev_subprocess') {
+    const runtimes = detectAvailableRuntimes();
+    if (!runtimes[params.language]) {
+      const ex = findExerciseById(params.exerciseId);
+      return {
+        id: `exec-${Date.now()}`,
+        submissionId: params.submissionId,
+        language: params.language,
+        status: 'unavailable_runtime',
+        passed: false,
+        passedTests: 0,
+        totalTests: 0,
+        testResults: [],
+        stdout: '',
+        stderr:
+          ex?.unavailableReason ||
+          `No compiler/runtime binary for ${params.language} is installed in this server container.`,
+        durationMs: 0,
+        timedOut: false,
+        blockedReason: `Runtime unavailable: ${params.language}`,
+        blockedSource: 'infrastructure',
+        infrastructureFailure: true,
+        sandboxIsolation: baseIsolation,
+        executedAt: now,
+      };
+    }
   }
 
   const securityViolation = scanFilesForSecurityViolations(
@@ -671,23 +1392,20 @@ console.log('${RESULT_MARKER}' + JSON.stringify([{ name: 'TypeScript module exec
       ];
     } else if (params.language === 'python') {
       const driverCode = `
-import json, sys, time, traceback
+import json, os, sys, time, traceback
 
-sys.path.insert(0, ".")
+_sf_ws_dir = os.path.dirname(os.path.realpath(__file__))
+if _sf_ws_dir not in sys.path:
+    sys.path.insert(0, _sf_ws_dir)
 
-try:
-    import resource
-    resource.setrlimit(resource.RLIMIT_CPU, (4, 4))
-    resource.setrlimit(resource.RLIMIT_FSIZE, (1024 * 1024, 1024 * 1024))
-except Exception:
-    pass
+${buildPythonSandboxRuntimePreamble('os.path.dirname(os.path.realpath(__file__))')}
 
 ${
   ex
     ? ex.harnessCode
     : `
 import importlib.util
-spec = importlib.util.spec_from_file_location("submission", "${params.files[0].name}")
+spec = importlib.util.spec_from_file_location("submission", os.path.join(_sf_ws_dir, "${params.files[0].name}"))
 m = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(m)
 TESTS = [("module imports cleanly", lambda: None)]
@@ -727,25 +1445,54 @@ if any(not r["passed"] for r in results):
     sys.exit(1)
 `;
       fs.writeFileSync(path.join(tmpDir, '__harness__.py'), driverCode, 'utf-8');
-      const py = resolvePythonInterpreter();
-      cmd = py.cmd;
-      args = [...py.prefixArgs, '-I', '-B', '__harness__.py'];
+      if (policy.selectedBackend === 'container_sandbox') {
+        args = ['python3', '-I', '-B', '/submission/__harness__.py'];
+      } else {
+        const py = resolvePythonInterpreter();
+        cmd = py.cmd;
+        args = [...py.prefixArgs, '-I', '-B', '__harness__.py'];
+      }
     }
 
-    const proc = await spawnIsolatedProcess({
-      cmd,
-      args,
-      cwd: tmpDir,
-      timeoutMs,
-    });
+    const proc =
+      policy.selectedBackend === 'container_sandbox' && policy.containerRuntime
+        ? await spawnInContainerOrOsSandbox({
+            runtime: policy.containerRuntime,
+            language: params.language,
+            workspaceHostDir: tmpDir,
+            entrypointCommand:
+              params.language === 'python'
+                ? args
+                : params.language === 'typescript'
+                  ? ['node', '--experimental-strip-types', '/submission/__harness__.ts']
+                  : ['node', '/submission/__harness__.cjs'],
+            timeoutMs,
+          })
+        : await spawnIsolatedProcess({
+            cmd,
+            args,
+            cwd: tmpDir,
+            timeoutMs,
+          });
 
     const { cleanStdout, testResults } = parseMarkerResults(proc.stdout);
     const totalTests = testResults.length;
     const passedTests = testResults.filter((t) => t.passed).length;
 
+    const auditHookTripped =
+      proc.stderr.includes('Sandbox audit hook blocked') ||
+      testResults.some((t) => !t.passed && (t.message ?? '').includes('Sandbox audit hook blocked'));
+
     let status: LabExecutionResult['status'] = 'passed';
+    let blockedReason: string | undefined;
+    let blockedSource: LabExecutionResult['blockedSource'];
     if (proc.timedOut) {
       status = 'timeout';
+    } else if (auditHookTripped) {
+      status = 'security_blocked';
+      blockedSource = 'learner_code';
+      blockedReason =
+        'Runtime sandbox audit hook blocked a restricted host filesystem, network, or subprocess operation.';
     } else if (totalTests === 0 && proc.exitCode !== 0) {
       status =
         proc.stderr.includes('SyntaxError') ||
@@ -767,13 +1514,16 @@ if any(not r["passed"] for r in results):
       passed,
       passedTests,
       totalTests,
-      testResults,
+      testResults: auditHookTripped ? [] : testResults,
       stdout: cleanStdout,
       stderr: proc.timedOut
         ? `Execution aborted after exceeding ${timeoutMs}ms sandbox wall-clock timeout.`
         : stripBenignLauncherWarnings(proc.stderr),
       durationMs: proc.durationMs,
       timedOut: proc.timedOut,
+      ...(blockedReason ? { blockedReason } : {}),
+      ...(blockedSource ? { blockedSource } : {}),
+      ...(auditHookTripped ? { infrastructureFailure: false } : {}),
       sandboxIsolation: {
         ...baseIsolation,
         ephemeralWorkspaceCleaned: true,
@@ -1128,6 +1878,7 @@ export async function executePracticeCodeInSandbox(params: {
   learnerCode: string;
   harnessCode: string;
   entryFileName?: string;
+  requiredPackages?: string[];
   timeoutMs?: number;
   allowDevSubprocessInTest?: boolean;
 }): Promise<LabExecutionResult> {
@@ -1136,53 +1887,42 @@ export async function executePracticeCodeInSandbox(params: {
     Math.min(6000, params.timeoutMs ?? DEFAULT_TIMEOUT_MS)
   );
   const now = new Date().toISOString();
-  const containerCaps = detectContainerCapabilities();
-  const requireContainer =
-    process.env.REQUIRE_CONTAINER_SANDBOX === 'true' ||
-    (process.env.NODE_ENV === 'production' && !params.allowDevSubprocessInTest);
-
-  if (requireContainer && !containerCaps.productionMultiTenantIsolated) {
-    const adapter = new ContainerSandboxAdapter();
-    return adapter.execute({
-      submissionId: params.submissionId,
-      exerciseId: 'adaptive-practice',
-      language: params.language,
-      files: [],
-      timeoutMs,
-    });
-  }
-
-  const baseIsolation = {
-    mode: 'dev_subprocess' as const,
-    productionMultiTenantSafe: false,
-    containerUnavailableReason: containerCaps.unavailableReason,
-    separateProcess: true,
-    strippedEnv: true,
-    ephemeralWorkspaceCleaned: true,
-    networkGuardApplied: true,
+  const prep = prepareExecutionPolicy({
+    submissionId: params.submissionId,
+    language: params.language,
     timeoutMs,
-    maxOutputBytes: MAX_OUTPUT_BYTES,
-  };
+    allowDevSubprocessInTest: params.allowDevSubprocessInTest,
+    idPrefix: 'exec-prac',
+    now,
+  });
+  if (prep.blockedResult) {
+    return prep.blockedResult;
+  }
+  const { policy, baseIsolation } = prep;
 
-  const runtimes = detectAvailableRuntimes();
-  if (!runtimes[params.language]) {
-    return {
-      id: `exec-prac-${Date.now()}`,
-      submissionId: params.submissionId,
-      language: params.language,
-      status: 'unavailable_runtime',
-      passed: false,
-      passedTests: 0,
-      totalTests: 0,
-      testResults: [],
-      stdout: '',
-      stderr: `No compiler/runtime binary for ${params.language} is installed in this server container.`,
-      durationMs: 0,
-      timedOut: false,
-      blockedReason: `Runtime unavailable: ${params.language}`,
-      sandboxIsolation: baseIsolation,
-      executedAt: now,
-    };
+  if (policy.selectedBackend === 'dev_subprocess') {
+    const runtimes = detectAvailableRuntimes();
+    if (!runtimes[params.language]) {
+      return {
+        id: `exec-prac-${Date.now()}`,
+        submissionId: params.submissionId,
+        language: params.language,
+        status: 'unavailable_runtime',
+        passed: false,
+        passedTests: 0,
+        totalTests: 0,
+        testResults: [],
+        stdout: '',
+        stderr: `No compiler/runtime binary for ${params.language} is installed in this server container.`,
+        durationMs: 0,
+        timedOut: false,
+        blockedReason: `Runtime unavailable: ${params.language}`,
+        blockedSource: 'infrastructure',
+        infrastructureFailure: true,
+        sandboxIsolation: baseIsolation,
+        executedAt: now,
+      };
+    }
   }
 
   const defaultEntryFileName =
@@ -1205,10 +1945,9 @@ export async function executePracticeCodeInSandbox(params: {
     { name: entryFileName, language: params.language, content: params.learnerCode },
   ];
 
-  const securityViolation =
-    scanFilesForSecurityViolations(params.language, filesToScan) ??
-    scanHarnessForSecurityViolations(params.language, normalizedHarnessCode);
-  if (securityViolation) {
+  // Enforce strict trust-boundary separation between untrusted learner code and private test harness
+  const learnerViolation = scanFilesForSecurityViolations(params.language, filesToScan);
+  if (learnerViolation) {
     return {
       id: `exec-prac-${Date.now()}`,
       submissionId: params.submissionId,
@@ -1219,10 +1958,38 @@ export async function executePracticeCodeInSandbox(params: {
       totalTests: 0,
       testResults: [],
       stdout: '',
-      stderr: `Sandbox Security Guard rejected practice submission: ${securityViolation}`,
+      stderr: `Sandbox Security Guard rejected learner submission: ${learnerViolation}`,
       durationMs: 0,
       timedOut: false,
-      blockedReason: securityViolation,
+      blockedReason: learnerViolation,
+      blockedSource: 'learner_code',
+      infrastructureFailure: false,
+      sandboxIsolation: baseIsolation,
+      executedAt: now,
+    };
+  }
+
+  const harnessViolation = scanHarnessForSecurityViolations(
+    params.language,
+    normalizedHarnessCode
+  );
+  if (harnessViolation) {
+    return {
+      id: `exec-prac-${Date.now()}`,
+      submissionId: params.submissionId,
+      language: params.language,
+      status: 'security_blocked',
+      passed: false,
+      passedTests: 0,
+      totalTests: 0,
+      testResults: [],
+      stdout: '',
+      stderr: `Sandbox Security Guard rejected private test harness: ${harnessViolation}`,
+      durationMs: 0,
+      timedOut: false,
+      blockedReason: harnessViolation,
+      blockedSource: 'private_harness',
+      infrastructureFailure: true,
       sandboxIsolation: baseIsolation,
       executedAt: now,
     };
@@ -1350,16 +2117,13 @@ if (results.length === 0 || results.some((r) => !r.passed)) process.exitCode = 1
       const entryModuleName = entryFileName.replace(/\.py$/i, '');
       const hasTopLevelPyAssert = hasTopLevelPythonAssertion(normalizedHarnessCode);
       const driverCode = `
-import json, sys, time, unittest
+import json, os, sys, time, unittest
 
-sys.path.insert(0, ".")
+_sf_ws_dir = os.path.dirname(os.path.realpath(__file__))
+if _sf_ws_dir not in sys.path:
+    sys.path.insert(0, _sf_ws_dir)
 
-try:
-    import resource
-    resource.setrlimit(resource.RLIMIT_CPU, (4, 4))
-    resource.setrlimit(resource.RLIMIT_FSIZE, (1024 * 1024, 1024 * 1024))
-except Exception:
-    pass
+${buildPythonSandboxRuntimePreamble('os.path.dirname(os.path.realpath(__file__))')}
 
 import importlib, importlib.util
 _sf_sol = importlib.import_module(${JSON.stringify(entryModuleName)})
@@ -1370,9 +2134,9 @@ for _sf_alias in ("solution", "student_code", "submission", "user_code", "learne
 globals().setdefault(${JSON.stringify(entryModuleName)}, _sf_sol)
 globals().setdefault("solution", _sf_sol)
 _sf_reserved = {
-    "json", "sys", "time", "unittest", "importlib", "resource",
-    "TESTS", "results", "_sf_sol", "_sf_alias", "_sf_reserved", "_sf_sym", "_sf_val",
-    "_sf_import", "_sf_blocked_imports", "_sf_pytest_shim",
+    "json", "os", "sys", "time", "unittest", "importlib",
+    "TESTS", "results", "_sf_sol", "_sf_alias", "_sf_reserved", "_sf_sym", "_sf_val", "_sf_ws_dir",
+    "_sf_import", "_sf_blocked_imports", "_sf_pytest_shim", "_sf_install_audit_hook",
     "_sf_start_t0", "_sf_results_emitted", "_sf_prev_excepthook", "_sf_harness_excepthook",
     "_sf_is_callable_test_list", "_sf_raw_tests", "_sf_runnable_tests",
 }
@@ -1522,32 +2286,99 @@ if len(results) == 0 or any(not r["passed"] for r in results):
     sys.exit(1)
 `;
       fs.writeFileSync(path.join(tmpDir, '__harness__.py'), driverCode, 'utf-8');
-      const py = resolvePythonInterpreter();
-      cmd = py.cmd;
-      args = [...py.prefixArgs, '-I', '-B', '__harness__.py'];
+      if (policy.selectedBackend === 'container_sandbox') {
+        args = ['python3', '-I', '-B', '/submission/__harness__.py'];
+      } else {
+        const py = resolvePythonInterpreter();
+        cmd = py.cmd;
+        args = [...py.prefixArgs, '-I', '-B', '__harness__.py'];
+      }
     }
 
-    const proc = await spawnIsolatedProcess({
-      cmd,
-      args,
-      cwd: tmpDir,
-      timeoutMs,
-    });
+    const proc =
+      policy.selectedBackend === 'container_sandbox' && policy.containerRuntime
+        ? await spawnInContainerOrOsSandbox({
+            runtime: policy.containerRuntime,
+            language: params.language,
+            workspaceHostDir: tmpDir,
+            entrypointCommand:
+              params.language === 'python'
+                ? args
+                : params.language === 'typescript'
+                  ? ['node', '--experimental-strip-types', '/submission/__harness__.ts']
+                  : ['node', '/submission/__harness__.cjs'],
+            timeoutMs,
+          })
+        : await spawnIsolatedProcess({
+            cmd,
+            args,
+            cwd: tmpDir,
+            timeoutMs,
+          });
 
     const { cleanStdout, testResults } = parseMarkerResults(proc.stdout);
     const totalTests = testResults.length;
     const passedTests = testResults.filter((t) => t.passed).length;
 
+    const auditHookTripped =
+      proc.stderr.includes('Sandbox audit hook blocked') ||
+      testResults.some((t) => !t.passed && (t.message ?? '').includes('Sandbox audit hook blocked'));
+
     let status: LabExecutionResult['status'] = 'passed';
+    let missingDependency: string | undefined;
+    let blockedReason: string | undefined;
+    let blockedSource: LabExecutionResult['blockedSource'];
+    let infrastructureFailure = false;
+
     if (proc.timedOut) {
       status = 'timeout';
+    } else if (auditHookTripped) {
+      status = 'security_blocked';
+      blockedSource = 'learner_code';
+      blockedReason =
+        'Runtime sandbox audit hook blocked a restricted host filesystem, network, or subprocess operation.';
+      infrastructureFailure = false;
     } else if (totalTests === 0 && proc.exitCode !== 0) {
-      status =
-        proc.stderr.includes('SyntaxError') ||
-        proc.stderr.includes('IndentationError') ||
-        proc.stderr.includes('TS')
-          ? 'compile_error'
-          : 'runtime_error';
+      const modNotFoundMatch =
+        params.language === 'python'
+          ? proc.stderr.match(/ModuleNotFoundError:\s*No module named\s*['"]([A-Za-z0-9_.-]+)['"]/)
+          : null;
+      if (modNotFoundMatch) {
+        const missingRootRaw = modNotFoundMatch[1].split('.')[0];
+        const missingNorm = missingRootRaw.toLowerCase().replace(/_/g, '-');
+        const entryBaseNorm = entryFileName.replace(/\.py$/i, '').toLowerCase().replace(/_/g, '-');
+        const requiredPkgSet = new Set(
+          [
+            ...(params.requiredPackages ?? []).map((p) => p.trim().toLowerCase().replace(/_/g, '-')),
+            ...extractImportedPythonPackages(normalizedHarnessCode),
+          ].filter(
+            (p) =>
+              p &&
+              p !== entryBaseNorm &&
+              p !== 'solution' &&
+              p !== 'main' &&
+              p !== 'app' &&
+              p !== 'student-code' &&
+              p !== 'pytest'
+          )
+        );
+        if (requiredPkgSet.has(missingNorm)) {
+          status = 'unavailable_runtime';
+          missingDependency = missingRootRaw;
+          blockedSource = 'infrastructure';
+          infrastructureFailure = true;
+          blockedReason = `Required Python dependency "${missingRootRaw}" is not installed in the server execution environment.`;
+        } else {
+          status = 'runtime_error';
+        }
+      } else {
+        status =
+          proc.stderr.includes('SyntaxError') ||
+          proc.stderr.includes('IndentationError') ||
+          proc.stderr.includes('TS')
+            ? 'compile_error'
+            : 'runtime_error';
+      }
     } else if (totalTests === 0 || passedTests < totalTests || proc.exitCode !== 0) {
       status = 'failed';
     }
@@ -1562,13 +2393,17 @@ if len(results) == 0 or any(not r["passed"] for r in results):
       passed,
       passedTests,
       totalTests,
-      testResults,
+      testResults: auditHookTripped ? [] : testResults,
       stdout: cleanStdout,
       stderr: proc.timedOut
         ? `Execution aborted after exceeding ${timeoutMs}ms sandbox wall-clock timeout.`
         : stripBenignLauncherWarnings(proc.stderr),
       durationMs: proc.durationMs,
       timedOut: proc.timedOut,
+      ...(blockedReason ? { blockedReason } : {}),
+      ...(blockedSource ? { blockedSource } : {}),
+      ...(missingDependency ? { missingDependency } : {}),
+      ...(infrastructureFailure ? { infrastructureFailure: true } : {}),
       sandboxIsolation: {
         ...baseIsolation,
         ephemeralWorkspaceCleaned: true,

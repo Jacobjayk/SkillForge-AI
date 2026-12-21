@@ -38,6 +38,7 @@ import type {
   PracticeAttemptRecord,
   PracticeSessionPublic,
   PracticeSubmissionPayload,
+  SandboxExecutionPolicyInfo,
 } from '../../../shared/types';
 import {
   buildSubmittedSandboxTestResults,
@@ -195,6 +196,9 @@ export function LessonChallengeSection({
   const [serverRuntimes, setServerRuntimes] = useState<
     Partial<Record<LabLanguage, boolean>> | undefined
   >(undefined);
+  const [sandboxPolicy, setSandboxPolicy] = useState<
+    SandboxExecutionPolicyInfo | undefined
+  >(undefined);
   const [terminalOutput, setTerminalOutput] = useState<CodeTerminalOutput | null>(null);
   const [celebrateAttempt, setCelebrateAttempt] = useState<PracticeAttemptRecord | null>(null);
   const [autoAdvance, setAutoAdvance] = useState<boolean>(() => loadAutoAdvancePreference());
@@ -242,6 +246,7 @@ export function LessonChallengeSection({
       .then((res) => {
         if (!cancelled) {
           setServerRuntimes(res.runtimes);
+          setSandboxPolicy(res.sandboxPolicy);
         }
       })
       .catch(() => {
@@ -408,12 +413,37 @@ export function LessonChallengeSection({
       })
     : null;
   const runtimeBadge: CodeRuntimeBadge | null = runtimeDecision
-    ? {
-        label: runtimeDecision.runtimeLabel,
-        supported: runtimeDecision.supported,
-        mode: runtimeDecision.mode,
-        reason: runtimeDecision.reason,
-      }
+    ? runtimeDecision.target === 'server_sandbox' && sandboxPolicy
+      ? sandboxPolicy.selectedBackend === 'unavailable'
+        ? {
+            label: 'Server Sandbox Unavailable',
+            supported: false,
+            mode: 'server_authoritative',
+            reason:
+              sandboxPolicy.unavailableReason ||
+              'Isolated server Python execution is unavailable in this runtime environment.',
+          }
+        : sandboxPolicy.selectedBackend === 'dev_subprocess'
+          ? {
+              label: `${runtimeDecision.runtimeLabel} (Dev Local)`,
+              supported: runtimeDecision.supported,
+              mode: 'server_authoritative',
+              reason:
+                sandboxPolicy.developmentWarning ||
+                'Development-only host subprocess fallback (not production-safe; lacks container/OS isolation).',
+            }
+          : {
+              label: `${runtimeDecision.runtimeLabel} (Container)`,
+              supported: runtimeDecision.supported,
+              mode: 'server_authoritative',
+              reason: `Isolated via ${sandboxPolicy.containerRuntime ?? 'container sandbox'}`,
+            }
+      : {
+          label: runtimeDecision.runtimeLabel,
+          supported: runtimeDecision.supported,
+          mode: runtimeDecision.mode,
+          reason: runtimeDecision.reason,
+        }
     : null;
 
   const activeEntryFileName = resolveChallengeEntryFileName({
@@ -465,7 +495,9 @@ export function LessonChallengeSection({
       : [];
 
   const submittedTestSummary =
-    submittedTestResults.length > 0 && viewedAttempt
+    viewedAttempt &&
+    (submittedTestResults.length > 0 ||
+      viewedAttempt.evaluation.sandboxSummary !== undefined)
       ? {
           passed: viewedAttempt.evaluation.outcome === 'correct',
           passedTests:
@@ -476,6 +508,15 @@ export function LessonChallengeSection({
             submittedTestResults.length,
           durationMs: viewedAttempt.evaluation.sandboxSummary?.durationMs,
           scorePercent: viewedAttempt.evaluation.scorePercent,
+          status: viewedAttempt.evaluation.sandboxSummary?.status,
+          executed: viewedAttempt.evaluation.sandboxSummary?.executed,
+          infrastructureFailure:
+            viewedAttempt.evaluation.sandboxSummary?.infrastructureFailure,
+          blockedSource: viewedAttempt.evaluation.sandboxSummary?.blockedSource,
+          missingDependency:
+            viewedAttempt.evaluation.sandboxSummary?.missingDependency,
+          note: viewedAttempt.evaluation.sandboxSummary?.note,
+          stderr: viewedAttempt.evaluation.sandboxSummary?.stderr,
         }
       : null;
 
@@ -695,6 +736,7 @@ export function LessonChallengeSection({
     submittedJustNowRef.current = true;
     const submittedAttempt = await onSubmitAnswer(payload);
     if (submittedAttempt) {
+      setTerminalOutput(null);
       if (draftKey) {
         clearDraft(draftKey);
       }
@@ -848,8 +890,39 @@ export function LessonChallengeSection({
               <XCircle className="w-4 h-4 text-red-400" />
             )}
             <span className="text-white">
-              {formatPracticeOutcomeLabel(viewedAttempt.evaluation.outcome)} (
-              {Math.round(viewedAttempt.evaluation.scorePercent)}%)
+              {(() => {
+                const sb = viewedAttempt.evaluation.sandboxSummary;
+                const isInfra = Boolean(
+                  sb &&
+                    (sb.infrastructureFailure ||
+                      sb.status === 'unavailable_runtime' ||
+                      sb.status === 'unsupported_challenge' ||
+                      (sb.status === 'security_blocked' &&
+                        sb.blockedSource === 'private_harness'))
+                );
+                if (isInfra && sb) {
+                  return sb.missingDependency
+                    ? `Runtime Dependency Missing (${sb.missingDependency})`
+                    : sb.status === 'security_blocked'
+                      ? 'Private Harness Infrastructure Error (Not Executed)'
+                      : 'Execution Infrastructure Unavailable (Not Executed)';
+                }
+                if (sb?.status === 'security_blocked') {
+                  return 'Security Policy Violation (Not Executed)';
+                }
+                if (
+                  sb &&
+                  sb.totalTests === 0 &&
+                  viewedAttempt.evaluation.outcome !== 'correct'
+                ) {
+                  return sb.status === 'compile_error'
+                    ? 'Compilation / Syntax Error (0 tests ran)'
+                    : sb.status === 'timeout'
+                      ? 'Execution Timed Out (0 tests ran)'
+                      : 'Runtime Error (0 tests ran)';
+                }
+                return `${formatPracticeOutcomeLabel(viewedAttempt.evaluation.outcome)} (${Math.round(viewedAttempt.evaluation.scorePercent)}%)`;
+              })()}
             </span>
           </div>
 
@@ -904,10 +977,11 @@ export function LessonChallengeSection({
         {viewedAttempt.evaluation.sandboxSummary && (
           <div className="p-2.5 rounded bg-[#0B0E14] border border-white/10 text-[11px] font-mono text-slate-300 space-y-1">
             <div>
-              Sandbox ({viewedAttempt.evaluation.sandboxSummary.language}):{' '}
-              {viewedAttempt.evaluation.sandboxSummary.passedTests}/
-              {viewedAttempt.evaluation.sandboxSummary.totalTests} tests passed (
-              {viewedAttempt.evaluation.sandboxSummary.durationMs}ms)
+              {viewedAttempt.evaluation.sandboxSummary.infrastructureFailure ||
+              viewedAttempt.evaluation.sandboxSummary.executed === false ||
+              viewedAttempt.evaluation.sandboxSummary.totalTests === 0
+                ? `Sandbox (${viewedAttempt.evaluation.sandboxSummary.language}) · ${viewedAttempt.evaluation.sandboxSummary.status}: ${viewedAttempt.evaluation.sandboxSummary.note}`
+                : `Sandbox (${viewedAttempt.evaluation.sandboxSummary.language}): ${viewedAttempt.evaluation.sandboxSummary.passedTests}/${viewedAttempt.evaluation.sandboxSummary.totalTests} tests passed (${viewedAttempt.evaluation.sandboxSummary.durationMs}ms)`}
             </div>
             {viewedAttempt.evaluation.sandboxSummary.stdout && (
               <pre className="overflow-x-auto whitespace-pre-wrap text-slate-400">
@@ -953,7 +1027,8 @@ export function LessonChallengeSection({
           )}
         </div>
 
-        {exercise.workedSolution && (
+        {exercise.workedSolution &&
+          Boolean(viewedAttempt.evaluation.referenceSolution?.trim()) && (
           <details className="pt-2 border-t border-white/10">
             <summary className="cursor-pointer text-xs font-medium text-slate-300 hover:text-white">
               View Reference Solution &amp; Explanation
@@ -1030,17 +1105,42 @@ export function LessonChallengeSection({
     const setActiveValue = isCodePracticeFormat(exercise.format)
       ? setCodeDraft
       : setTextDraft;
-    const resultBadge = viewedAttempt
-      ? {
-          label: `${Math.round(viewedAttempt.evaluation.scorePercent)}%`,
-          tone:
-            viewedAttempt.evaluation.outcome === 'correct'
-              ? ('pass' as const)
-              : viewedAttempt.evaluation.outcome === 'partially_correct'
-                ? ('partial' as const)
-                : ('fail' as const),
-        }
-      : null;
+    const resultBadge = (() => {
+      if (!viewedAttempt) return null;
+      const sb = viewedAttempt.evaluation.sandboxSummary;
+      if (
+        sb &&
+        (sb.infrastructureFailure ||
+          sb.status === 'unavailable_runtime' ||
+          sb.status === 'unsupported_challenge' ||
+          (sb.status === 'security_blocked' && sb.blockedSource === 'private_harness'))
+      ) {
+        return { label: 'Unavailable', tone: 'partial' as const };
+      }
+      if (sb?.status === 'security_blocked') {
+        return { label: 'Blocked', tone: 'fail' as const };
+      }
+      if (sb && sb.totalTests === 0 && viewedAttempt.evaluation.outcome !== 'correct') {
+        return {
+          label:
+            sb.status === 'compile_error'
+              ? 'Syntax Error'
+              : sb.status === 'timeout'
+                ? 'Timeout'
+                : 'Error',
+          tone: 'fail' as const,
+        };
+      }
+      return {
+        label: `${Math.round(viewedAttempt.evaluation.scorePercent)}%`,
+        tone:
+          viewedAttempt.evaluation.outcome === 'correct'
+            ? ('pass' as const)
+            : viewedAttempt.evaluation.outcome === 'partially_correct'
+              ? ('partial' as const)
+              : ('fail' as const),
+      };
+    })();
 
     return (
       <section
@@ -1823,8 +1923,39 @@ export function LessonChallengeSection({
                     <XCircle className="w-4 h-4 text-red-400" />
                   )}
                   <span className="text-white">
-                    {formatPracticeOutcomeLabel(viewedAttempt.evaluation.outcome)} (
-                    {Math.round(viewedAttempt.evaluation.scorePercent)}%)
+                    {(() => {
+                      const sb = viewedAttempt.evaluation.sandboxSummary;
+                      const isInfra = Boolean(
+                        sb &&
+                          (sb.infrastructureFailure ||
+                            sb.status === 'unavailable_runtime' ||
+                            sb.status === 'unsupported_challenge' ||
+                            (sb.status === 'security_blocked' &&
+                              sb.blockedSource === 'private_harness'))
+                      );
+                      if (isInfra && sb) {
+                        return sb.missingDependency
+                          ? `Runtime Dependency Missing (${sb.missingDependency})`
+                          : sb.status === 'security_blocked'
+                            ? 'Private Harness Infrastructure Error (Not Executed)'
+                            : 'Execution Infrastructure Unavailable (Not Executed)';
+                      }
+                      if (sb?.status === 'security_blocked') {
+                        return 'Security Policy Violation (Not Executed)';
+                      }
+                      if (
+                        sb &&
+                        sb.totalTests === 0 &&
+                        viewedAttempt.evaluation.outcome !== 'correct'
+                      ) {
+                        return sb.status === 'compile_error'
+                          ? 'Compilation / Syntax Error (0 tests ran)'
+                          : sb.status === 'timeout'
+                            ? 'Execution Timed Out (0 tests ran)'
+                            : 'Runtime Error (0 tests ran)';
+                      }
+                      return `${formatPracticeOutcomeLabel(viewedAttempt.evaluation.outcome)} (${Math.round(viewedAttempt.evaluation.scorePercent)}%)`;
+                    })()}
                   </span>
                 </div>
 
@@ -1896,10 +2027,11 @@ export function LessonChallengeSection({
               {viewedAttempt.evaluation.sandboxSummary && (
                 <div className="p-2.5 rounded-lg bg-[#0B0E14] border border-white/10 text-[11px] font-mono text-slate-300 space-y-1">
                   <div>
-                    Sandbox ({viewedAttempt.evaluation.sandboxSummary.language}):{' '}
-                    {viewedAttempt.evaluation.sandboxSummary.passedTests}/
-                    {viewedAttempt.evaluation.sandboxSummary.totalTests} tests passed (
-                    {viewedAttempt.evaluation.sandboxSummary.durationMs}ms)
+                    {viewedAttempt.evaluation.sandboxSummary.infrastructureFailure ||
+                    viewedAttempt.evaluation.sandboxSummary.executed === false ||
+                    viewedAttempt.evaluation.sandboxSummary.totalTests === 0
+                      ? `Sandbox (${viewedAttempt.evaluation.sandboxSummary.language}) · ${viewedAttempt.evaluation.sandboxSummary.status}: ${viewedAttempt.evaluation.sandboxSummary.note}`
+                      : `Sandbox (${viewedAttempt.evaluation.sandboxSummary.language}): ${viewedAttempt.evaluation.sandboxSummary.passedTests}/${viewedAttempt.evaluation.sandboxSummary.totalTests} tests passed (${viewedAttempt.evaluation.sandboxSummary.durationMs}ms)`}
                   </div>
                   {viewedAttempt.evaluation.sandboxSummary.stdout && (
                     <pre className="overflow-x-auto whitespace-pre-wrap text-slate-400">
@@ -1933,7 +2065,8 @@ export function LessonChallengeSection({
                 </button>
               )}
 
-              {exercise.workedSolution && (
+              {exercise.workedSolution &&
+          Boolean(viewedAttempt.evaluation.referenceSolution?.trim()) && (
                 <details className="pt-2 border-t border-white/10">
                   <summary className="cursor-pointer text-xs font-medium text-slate-300 hover:text-white">
                     View Reference Solution &amp; Explanation

@@ -340,8 +340,10 @@ test('detectRuntimeCapabilities explicitly probes all 5 runtimes and sandboxRunn
         language: 'javascript',
         files: [{ name: 'rateLimiter.js', language: 'javascript', content: 'module.exports = {};' }],
       });
-      assert.equal(blocked.status, 'security_blocked');
+      assert.equal(blocked.status, 'unavailable_runtime');
       assert.equal(blocked.passed, false);
+      assert.equal(blocked.infrastructureFailure, true);
+      assert.equal(blocked.blockedSource, 'infrastructure');
       assert.equal(blocked.sandboxIsolation.mode, 'container_sandbox');
       assert.ok(blocked.blockedReason?.toLowerCase().includes('unavailable'));
     } finally {

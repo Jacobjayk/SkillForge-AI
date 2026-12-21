@@ -33,6 +33,9 @@ export interface CodeTerminalOutput {
   unavailableReason?: string;
   unsupportedReason?: string;
   limitationNote?: string;
+  blockedSource?: 'learner_code' | 'private_harness' | 'infrastructure';
+  missingDependency?: string;
+  infrastructureFailure?: boolean;
 }
 
 export interface CodeRuntimeBadge {
@@ -88,6 +91,13 @@ interface CodeIdeEditorProps {
     totalTests: number;
     durationMs?: number;
     scorePercent?: number;
+    status?: string;
+    executed?: boolean;
+    infrastructureFailure?: boolean;
+    blockedSource?: 'learner_code' | 'private_harness' | 'infrastructure';
+    missingDependency?: string;
+    note?: string;
+    stderr?: string;
   } | null;
   resultTabContent?: React.ReactNode;
   resultTabBadge?: { label: string; tone: 'pass' | 'partial' | 'fail' } | null;
@@ -1057,8 +1067,8 @@ export const CodeIdeEditor: React.FC<CodeIdeEditorProps> = ({
     liveRunResults.length > 0 ? liveRunResults : submittedTestResults;
   const usingSubmittedResults =
     liveRunResults.length === 0 &&
-    activeTestResults.length > 0 &&
-    Boolean(submittedTestSummary);
+    Boolean(submittedTestSummary) &&
+    (activeTestResults.length > 0 || !terminalOutput);
   const showWorkbenchConsole = Boolean(
     onRunCode ||
       activeTestResults.length > 0 ||
@@ -1638,27 +1648,66 @@ export const CodeIdeEditor: React.FC<CodeIdeEditorProps> = ({
                         ? `Public Checks (${visibleChecks.length})`
                         : `Rubric Criteria (${testCriteria.length})`}
                   </span>
-                  {activeTestResults.length > 0 && (
-                    <span
-                      className={`px-1.5 py-0.5 rounded-full text-[10px] font-mono ${
-                        (liveRunResults.length > 0
-                          ? terminalOutput?.passed
-                          : submittedTestSummary?.passed)
-                          ? 'bg-emerald-500/20 text-emerald-300'
-                          : 'bg-red-500/20 text-red-300'
-                      }`}
-                    >
-                      {liveRunResults.length > 0
-                        ? `${
-                            terminalOutput?.passedTests ??
+                  {(() => {
+                    if (activeTestResults.length > 0) {
+                      const totalT =
+                        liveRunResults.length > 0
+                          ? terminalOutput?.totalTests ?? liveRunResults.length
+                          : submittedTestSummary?.totalTests ?? activeTestResults.length;
+                      const passedT =
+                        liveRunResults.length > 0
+                          ? terminalOutput?.passedTests ??
                             liveRunResults.filter((t) => t.passed).length
-                          }/${terminalOutput?.totalTests ?? liveRunResults.length}`
-                        : `${
-                            submittedTestSummary?.passedTests ??
-                            activeTestResults.filter((t) => t.passed).length
-                          }/${submittedTestSummary?.totalTests ?? activeTestResults.length}`}
-                    </span>
-                  )}
+                          : submittedTestSummary?.passedTests ??
+                            activeTestResults.filter((t) => t.passed).length;
+                      if (totalT > 0) {
+                        const ok =
+                          liveRunResults.length > 0
+                            ? terminalOutput?.passed
+                            : submittedTestSummary?.passed;
+                        return (
+                          <span
+                            data-testid="ide-test-cases-status-pill"
+                            className={`px-1.5 py-0.5 rounded-full text-[10px] font-mono ${
+                              ok
+                                ? 'bg-emerald-500/20 text-emerald-300'
+                                : 'bg-red-500/20 text-red-300'
+                            }`}
+                          >
+                            {`${passedT}/${totalT}`}
+                          </span>
+                        );
+                      }
+                    }
+                    const activeStatus =
+                      terminalOutput?.status ??
+                      (usingSubmittedResults ? submittedTestSummary?.status : undefined);
+                    if (!activeStatus || activeStatus === 'passed') return null;
+                    const pill =
+                      activeStatus === 'executed_no_tests'
+                        ? { text: 'No Public Checks', cls: 'bg-cyan-500/20 text-cyan-200' }
+                        : activeStatus === 'unavailable_runtime' ||
+                            activeStatus === 'unsupported_challenge' ||
+                            terminalOutput?.infrastructureFailure ||
+                            (usingSubmittedResults && submittedTestSummary?.infrastructureFailure)
+                          ? { text: 'Unavailable', cls: 'bg-amber-500/20 text-amber-200' }
+                          : activeStatus === 'security_blocked'
+                            ? { text: 'Blocked', cls: 'bg-red-500/20 text-red-200' }
+                            : activeStatus === 'compilation_error' ||
+                                activeStatus === 'compile_error'
+                              ? { text: 'Syntax Error', cls: 'bg-red-500/20 text-red-200' }
+                              : activeStatus === 'timeout'
+                                ? { text: 'Timeout', cls: 'bg-amber-500/20 text-amber-200' }
+                                : { text: 'Error', cls: 'bg-red-500/20 text-red-200' };
+                    return (
+                      <span
+                        data-testid="ide-test-cases-status-pill"
+                        className={`px-1.5 py-0.5 rounded-full text-[10px] font-mono ${pill.cls}`}
+                      >
+                        {pill.text}
+                      </span>
+                    );
+                  })()}
                 </button>
               )}
               {resultTabContent && (
@@ -1767,38 +1816,67 @@ export const CodeIdeEditor: React.FC<CodeIdeEditorProps> = ({
                     data-testid="ide-run-status-banner"
                     className="flex flex-wrap items-center justify-between gap-2 px-1 py-0.5 text-[11px] font-medium"
                   >
-                    <span
-                      className={
+                    {(() => {
+                      const isInfra = Boolean(
+                        terminalOutput.infrastructureFailure ||
+                          terminalOutput.status === 'unavailable_runtime' ||
+                          terminalOutput.status === 'unsupported_challenge' ||
+                          (terminalOutput.status === 'security_blocked' &&
+                            terminalOutput.blockedSource === 'private_harness')
+                      );
+                      const isBlocked = terminalOutput.status === 'security_blocked' && !isInfra;
+                      const isOk =
                         terminalOutput.passed &&
                         terminalOutput.executed !== false &&
-                        terminalOutput.status !== 'executed_no_tests'
-                          ? 'text-emerald-300 inline-flex flex-wrap items-center gap-2'
-                          : terminalOutput.status === 'executed_no_tests'
-                            ? 'text-cyan-300 inline-flex flex-wrap items-center gap-2'
-                            : 'text-red-300 inline-flex flex-wrap items-center gap-2'
-                      }
-                    >
-                      <span>
-                        {terminalOutput.passed &&
-                        terminalOutput.executed !== false &&
-                        terminalOutput.status !== 'executed_no_tests'
-                          ? `✓ All ${terminalOutput.totalTests ?? 0} tests passed · ${terminalOutput.durationMs}ms — Click Submit to complete.`
-                          : terminalOutput.status === 'executed_no_tests'
-                            ? `Ran cleanly (${terminalOutput.durationMs}ms) — no runnable public checks; inspect Console or click Submit.`
-                            : terminalOutput.totalTests && terminalOutput.totalTests > 0
-                              ? `✕ ${terminalOutput.passedTests ?? 0}/${terminalOutput.totalTests} tests passed — Compare Expected vs Your Output below.`
-                              : `✕ Run did not pass (${terminalOutput.status}) — inspect Console below.`}
-                      </span>
-                      <span
-                        data-testid="ide-execution-provenance-badge"
-                        className="px-1.5 py-0.5 rounded bg-white/5 border border-white/10 text-[10px] font-mono text-slate-300"
-                      >
-                        {terminalOutput.mode === 'server_authoritative' &&
-                        liveRunResults.length > 0
-                          ? 'Formative Run · Private Server Suite'
-                          : 'Formative Run · Public Checks'}
-                      </span>
-                    </span>
+                        terminalOutput.status !== 'executed_no_tests' &&
+                        !isInfra;
+                      const isNoTests = terminalOutput.status === 'executed_no_tests';
+                      const toneCls = isOk
+                        ? 'text-emerald-300'
+                        : isNoTests
+                          ? 'text-cyan-300'
+                          : isInfra
+                            ? 'text-amber-300'
+                            : 'text-red-300';
+                      const headline = isOk
+                        ? `✓ All ${terminalOutput.totalTests ?? 0} tests passed · ${terminalOutput.durationMs}ms — Click Submit to complete.`
+                        : isNoTests
+                          ? `Ran cleanly (${terminalOutput.durationMs}ms) — no runnable public checks; inspect Console or click Submit.`
+                          : isInfra
+                            ? `⚠ Not Executed (${terminalOutput.status === 'unavailable_runtime' ? 'Runtime / Dependency Unavailable' : terminalOutput.status}) — No test score or mastery penalty applied.`
+                            : isBlocked
+                              ? '✕ Blocked by Sandbox Security Policy — Restricted primitive detected before execution.'
+                              : terminalOutput.status === 'compilation_error'
+                                ? '✕ Compilation / Syntax Error — Code failed to parse before tests could run.'
+                                : terminalOutput.status === 'timeout'
+                                  ? `✕ Execution Timed Out (${terminalOutput.durationMs}ms) before tests completed.`
+                                  : terminalOutput.totalTests && terminalOutput.totalTests > 0
+                                    ? `✕ ${terminalOutput.passedTests ?? 0}/${terminalOutput.totalTests} tests passed — Compare Expected vs Your Output below.`
+                                    : terminalOutput.status === 'runtime_error'
+                                      ? '✕ Runtime Exception — Unhandled error raised before tests completed.'
+                                      : `✕ Run did not pass (${terminalOutput.status}) — inspect details below.`;
+                      const badgeText = isInfra
+                        ? 'Not Executed · Infrastructure Error'
+                        : isBlocked
+                          ? 'Not Executed · Security Blocked'
+                          : isNoTests
+                            ? 'Formative Run · Not Evaluated (No Public Checks)'
+                            : terminalOutput.mode === 'server_authoritative' &&
+                                liveRunResults.length > 0
+                              ? 'Formative Run · Server Verification'
+                              : 'Formative Run · Public Checks';
+                      return (
+                        <span className={`${toneCls} inline-flex flex-wrap items-center gap-2`}>
+                          <span>{headline}</span>
+                          <span
+                            data-testid="ide-execution-provenance-badge"
+                            className="px-1.5 py-0.5 rounded bg-white/5 border border-white/10 text-[10px] font-mono text-slate-300"
+                          >
+                            {badgeText}
+                          </span>
+                        </span>
+                      );
+                    })()}
                     <button
                       type="button"
                       onClick={() => setShowOutputStrip((prev) => !prev)}
@@ -1812,27 +1890,53 @@ export const CodeIdeEditor: React.FC<CodeIdeEditorProps> = ({
                     data-testid="ide-submitted-status-banner"
                     className="flex flex-wrap items-center justify-between gap-2 px-1 py-0.5 text-[11px] font-medium"
                   >
-                    <span
-                      className={`${
-                        submittedTestSummary.passed ? 'text-emerald-300' : 'text-red-300'
-                      } inline-flex flex-wrap items-center gap-2`}
-                    >
-                      <span>
-                        {submittedTestSummary.passed
-                          ? `✓ Passed ${submittedTestSummary.passedTests}/${submittedTestSummary.totalTests} sandbox tests${
-                              submittedTestSummary.durationMs !== undefined
-                                ? ` · ${submittedTestSummary.durationMs}ms`
-                                : ''
-                            } (${Math.round(submittedTestSummary.scorePercent ?? 100)}%)`
-                          : `✕ ${submittedTestSummary.passedTests}/${submittedTestSummary.totalTests} sandbox tests passed`}
-                      </span>
-                      <span
-                        data-testid="ide-execution-provenance-badge"
-                        className="px-1.5 py-0.5 rounded bg-indigo-500/10 border border-indigo-400/25 text-[10px] font-mono text-indigo-200"
-                      >
-                        Authoritative Grading · Private Server Suite
-                      </span>
-                    </span>
+                    {(() => {
+                      const subInfra = Boolean(
+                        submittedTestSummary.infrastructureFailure ||
+                          submittedTestSummary.status === 'unavailable_runtime' ||
+                          submittedTestSummary.status === 'unsupported_challenge' ||
+                          (submittedTestSummary.status === 'security_blocked' &&
+                            submittedTestSummary.blockedSource === 'private_harness')
+                      );
+                      const subBlocked =
+                        submittedTestSummary.status === 'security_blocked' && !subInfra;
+                      const subZeroTests =
+                        submittedTestSummary.totalTests === 0 && !submittedTestSummary.passed;
+                      const toneCls = submittedTestSummary.passed
+                        ? 'text-emerald-300'
+                        : subInfra
+                          ? 'text-amber-300'
+                          : 'text-red-300';
+                      const headline = submittedTestSummary.passed
+                        ? `✓ Passed ${submittedTestSummary.passedTests}/${submittedTestSummary.totalTests} sandbox tests${
+                            submittedTestSummary.durationMs !== undefined
+                              ? ` · ${submittedTestSummary.durationMs}ms`
+                              : ''
+                          } (${Math.round(submittedTestSummary.scorePercent ?? 100)}%)`
+                        : subInfra
+                          ? `⚠ Not Executed (${submittedTestSummary.missingDependency ? `Missing dependency: ${submittedTestSummary.missingDependency}` : submittedTestSummary.status ?? 'Infrastructure Error'}) — No mastery penalty applied.`
+                          : subBlocked
+                            ? '✕ Submission Blocked by Sandbox Security Policy — Not executed.'
+                            : subZeroTests
+                              ? `✕ Execution did not complete (${submittedTestSummary.status ?? 'error'}) — 0 tests ran.`
+                              : `✕ ${submittedTestSummary.passedTests}/${submittedTestSummary.totalTests} sandbox tests passed`;
+                      const badgeText = subInfra
+                        ? 'Not Executed · Infrastructure Error'
+                        : subBlocked
+                          ? 'Not Executed · Security Blocked'
+                          : 'Authoritative Grading · Private Server Suite';
+                      return (
+                        <span className={`${toneCls} inline-flex flex-wrap items-center gap-2`}>
+                          <span>{headline}</span>
+                          <span
+                            data-testid="ide-execution-provenance-badge"
+                            className="px-1.5 py-0.5 rounded bg-indigo-500/10 border border-indigo-400/25 text-[10px] font-mono text-indigo-200"
+                          >
+                            {badgeText}
+                          </span>
+                        </span>
+                      );
+                    })()}
                     {resultTabContent && (
                       <button
                         type="button"
@@ -1844,6 +1948,104 @@ export const CodeIdeEditor: React.FC<CodeIdeEditorProps> = ({
                     )}
                   </div>
                 ) : null}
+
+                {!runningCode &&
+                  terminalOutput &&
+                  (terminalOutput.infrastructureFailure ||
+                    terminalOutput.status === 'unavailable_runtime' ||
+                    terminalOutput.status === 'unsupported_challenge' ||
+                    terminalOutput.status === 'security_blocked') && (
+                    <div
+                      data-testid={
+                        terminalOutput.status === 'security_blocked' &&
+                        !terminalOutput.infrastructureFailure
+                          ? 'ide-security-blocked-box'
+                          : 'ide-infrastructure-error-box'
+                      }
+                      className={`px-3 py-2 rounded-lg border space-y-1 font-mono ${
+                        terminalOutput.status === 'security_blocked' &&
+                        !terminalOutput.infrastructureFailure
+                          ? 'border-red-500/40 bg-red-500/10'
+                          : 'border-amber-500/40 bg-amber-500/10'
+                      }`}
+                    >
+                      <div
+                        className={`text-[10px] uppercase tracking-wider font-semibold ${
+                          terminalOutput.status === 'security_blocked' &&
+                          !terminalOutput.infrastructureFailure
+                            ? 'text-red-300'
+                            : 'text-amber-300'
+                        }`}
+                      >
+                        {terminalOutput.status === 'security_blocked' &&
+                        !terminalOutput.infrastructureFailure
+                          ? 'Security Policy Violation (Submission Not Executed)'
+                          : 'Infrastructure / Runtime Error (Not a Solution Failure)'}
+                      </div>
+                      <pre
+                        className={`text-[11px] whitespace-pre-wrap overflow-x-auto ${
+                          terminalOutput.status === 'security_blocked' &&
+                          !terminalOutput.infrastructureFailure
+                            ? 'text-red-200'
+                            : 'text-amber-200'
+                        }`}
+                      >
+                        {terminalOutput.unsupportedReason ||
+                          terminalOutput.unavailableReason ||
+                          terminalOutput.limitationNote ||
+                          terminalOutput.stderr ||
+                          `Execution status: ${terminalOutput.status}`}
+                      </pre>
+                    </div>
+                  )}
+
+                {!runningCode &&
+                  !terminalOutput &&
+                  usingSubmittedResults &&
+                  submittedTestSummary &&
+                  (submittedTestSummary.infrastructureFailure ||
+                    submittedTestSummary.executed === false ||
+                    submittedTestSummary.status === 'security_blocked' ||
+                    submittedTestSummary.status === 'unavailable_runtime' ||
+                    submittedTestSummary.status === 'unsupported_challenge' ||
+                    (submittedTestSummary.totalTests === 0 && !submittedTestSummary.passed)) && (
+                    <div
+                      data-testid="ide-submitted-nonexec-box"
+                      className={`px-3 py-2 rounded-lg border space-y-1 font-mono ${
+                        submittedTestSummary.infrastructureFailure ||
+                        submittedTestSummary.status === 'unavailable_runtime' ||
+                        submittedTestSummary.status === 'unsupported_challenge'
+                          ? 'border-amber-500/40 bg-amber-500/10'
+                          : 'border-red-500/40 bg-red-500/10'
+                      }`}
+                    >
+                      <div
+                        className={`text-[10px] uppercase tracking-wider font-semibold ${
+                          submittedTestSummary.infrastructureFailure ||
+                          submittedTestSummary.status === 'unavailable_runtime' ||
+                          submittedTestSummary.status === 'unsupported_challenge'
+                            ? 'text-amber-200'
+                            : 'text-red-300'
+                        }`}
+                      >
+                        {submittedTestSummary.infrastructureFailure ||
+                        submittedTestSummary.status === 'unavailable_runtime' ||
+                        submittedTestSummary.status === 'unsupported_challenge'
+                          ? 'Infrastructure / Dependency Error — Mastery Unchanged'
+                          : submittedTestSummary.status === 'security_blocked'
+                            ? 'Blocked by Sandbox Security Policy'
+                            : submittedTestSummary.status === 'compile_error' ||
+                                submittedTestSummary.status === 'compilation_error'
+                              ? 'Compilation / Syntax Error'
+                              : `Execution Failed (${submittedTestSummary.status ?? 'error'})`}
+                      </div>
+                      <pre className="text-[11px] text-slate-200 whitespace-pre-wrap overflow-x-auto">
+                        {submittedTestSummary.stderr ||
+                          submittedTestSummary.note ||
+                          'Inspect the Test Results tab for details.'}
+                      </pre>
+                    </div>
+                  )}
 
                 {!runningCode &&
                   terminalOutput &&

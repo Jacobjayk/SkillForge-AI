@@ -242,6 +242,7 @@ import {
   detectContainerCapabilities,
   executeLabInSandbox,
   executePracticeCodeInSandbox,
+  resolveSandboxExecutionPolicy,
 } from '../labs/sandboxRunner';
 import {
   createAuthMiddleware,
@@ -4799,10 +4800,12 @@ apiRouter.get(
   '/labs/runtimes',
   asyncHandler(async (_req, res) => {
     const caps = detectRuntimeCapabilities();
+    const containerCaps = detectContainerCapabilities();
     res.json({
       runtimes: detectAvailableRuntimes(),
       runtimeCapabilities: caps,
-      sandboxCapabilities: detectContainerCapabilities(),
+      sandboxCapabilities: containerCaps,
+      sandboxPolicy: resolveSandboxExecutionPolicy({ containerCaps }),
     });
   })
 );
@@ -5361,6 +5364,7 @@ apiRouter.post(
         ? executionId.trim()
         : `qrun-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
 
+    const sanitizedFixtures = sanitizeQuickRunFixtures(fixtures);
     const trimmedSessionId =
       typeof practiceSessionId === 'string' ? practiceSessionId.trim() : '';
     const sessionExercise = trimmedSessionId
@@ -5373,7 +5377,9 @@ apiRouter.post(
         ? sessionExercise.sandboxTestCode?.trim()
         : undefined;
 
-    if (sessionExercise && sessionHarnessCode) {
+    // Protect private assessments: when runnable public fixtures are provided for formative Run,
+    // evaluate ONLY those public checks rather than executing the private server harness.
+    if (sanitizedFixtures.length === 0 && sessionExercise && sessionHarnessCode) {
       const resolvedEntryFile = resolveChallengeEntryFileName({
         language,
         entryFileName: sessionExercise.entryFileName ?? entryFileName,
@@ -5390,8 +5396,9 @@ apiRouter.post(
         learnerCode: code,
         harnessCode: sessionHarnessCode,
         entryFileName: resolvedEntryFile,
+        requiredPackages: sessionExercise.runtimeRequirements?.packages,
         timeoutMs: 4000,
-        allowDevSubprocessInTest: process.env.NODE_ENV === 'test',
+        ...(process.env.NODE_ENV === 'test' ? { allowDevSubprocessInTest: true } : {}),
       });
 
       const sanitizeField = (val?: string): string | undefined => {
@@ -5400,9 +5407,14 @@ apiRouter.post(
         const sanitized = sanitizeSandboxTextForLearner(
           trimmed,
           sessionHarnessCode,
-          code
+          code,
+          sessionExercise.referenceSolution
         ).trim();
-        if (!sanitized || sanitized.includes('[private test harness redacted]')) {
+        if (
+          !sanitized ||
+          sanitized.includes('[private test harness redacted]') ||
+          sanitized.includes('[reference solution redacted]')
+        ) {
           return undefined;
         }
         return sanitized;
@@ -5410,17 +5422,25 @@ apiRouter.post(
 
       const sanitizedLabResult: typeof result = {
         ...result,
+        stdout: sanitizeSandboxTextForLearner(
+          result.stdout,
+          sessionHarnessCode,
+          code,
+          sessionExercise.referenceSolution
+        ),
         stderr: sanitizeSandboxTextForLearner(
           result.stderr,
           sessionHarnessCode,
-          code
+          code,
+          sessionExercise.referenceSolution
         ),
         ...(result.blockedReason
           ? {
               blockedReason: sanitizeSandboxTextForLearner(
                 result.blockedReason,
                 sessionHarnessCode,
-                code
+                code,
+                sessionExercise.referenceSolution
               ),
             }
           : {}),
@@ -5429,7 +5449,12 @@ apiRouter.post(
           const safeExpected = sanitizeField(t.expected);
           const safeActual = sanitizeField(t.actual);
           const safeMessage = t.message
-            ? sanitizeSandboxTextForLearner(t.message, sessionHarnessCode, code)
+            ? sanitizeSandboxTextForLearner(
+                t.message,
+                sessionHarnessCode,
+                code,
+                sessionExercise.referenceSolution
+              )
             : undefined;
           return {
             name: t.name,
@@ -5450,7 +5475,9 @@ apiRouter.post(
         result: sanitizedLabResult,
         runtimeName:
           language === 'python'
-            ? 'Server Python Sandbox'
+            ? result.sandboxIsolation?.mode === 'dev_subprocess'
+              ? 'Server Python Sandbox (Dev Local)'
+              : 'Server Python Sandbox'
             : language === 'typescript'
               ? 'Server TypeScript Sandbox'
               : 'Server Node.js Sandbox',
@@ -5459,17 +5486,20 @@ apiRouter.post(
 
       const runtimeUnavailableReason =
         !unified.executed || unified.status === 'unavailable_runtime'
-          ? result.sandboxIsolation?.containerUnavailableReason
+          ? result.blockedReason || result.sandboxIsolation?.containerUnavailableReason
+          : undefined;
+      const devNote =
+        result.sandboxIsolation?.mode === 'dev_subprocess'
+          ? result.sandboxIsolation.developmentWarning
           : undefined;
 
       res.json({
         ...unified,
+        ...(devNote && !unified.limitationNote ? { limitationNote: devNote } : {}),
         ...(runtimeUnavailableReason ? { unavailableReason: runtimeUnavailableReason } : {}),
       });
       return;
     }
-
-    const sanitizedFixtures = sanitizeQuickRunFixtures(fixtures);
     const resolvedEntryFile =
       sanitizeEntryFileName(entryFileName, language) ??
       (language === 'python'
@@ -5492,11 +5522,14 @@ apiRouter.post(
       learnerCode: code,
       harnessCode: smokeHarness,
       entryFileName: resolvedEntryFile,
+      requiredPackages: sessionExercise?.runtimeRequirements?.packages,
       timeoutMs: 4000,
+      ...(process.env.NODE_ENV === 'test' ? { allowDevSubprocessInTest: true } : {}),
     });
 
     const sanitizedStatelessResult: typeof result = {
       ...result,
+      stdout: sanitizeSandboxTextForLearner(result.stdout, smokeHarness, code),
       stderr: sanitizeSandboxTextForLearner(result.stderr, smokeHarness, code),
       ...(result.blockedReason
         ? {
@@ -5520,11 +5553,13 @@ apiRouter.post(
     const cap = detectRuntimeCapabilities()[language];
     const unified = toCodeExecutionResultFromLabResult({
       executionId: reqExecId,
-      mode: 'server_authoritative',
+      mode: sanitizedFixtures.length > 0 ? 'browser_formative' : 'server_authoritative',
       result: sanitizedStatelessResult,
       runtimeName:
         language === 'python'
-          ? 'Server Python Sandbox'
+          ? result.sandboxIsolation?.mode === 'dev_subprocess'
+            ? 'Server Python Sandbox (Dev Local)'
+            : 'Server Python Sandbox'
           : language === 'typescript'
             ? 'Server TypeScript Sandbox'
             : 'Server Node.js Sandbox',
@@ -5533,7 +5568,11 @@ apiRouter.post(
 
     const runtimeUnavailableReason =
       !unified.executed || unified.status === 'unavailable_runtime'
-        ? result.sandboxIsolation?.containerUnavailableReason
+        ? result.blockedReason || result.sandboxIsolation?.containerUnavailableReason
+        : undefined;
+    const devNote =
+      result.sandboxIsolation?.mode === 'dev_subprocess'
+        ? result.sandboxIsolation.developmentWarning
         : undefined;
 
     if (sanitizedFixtures.length === 0 && result.status === 'passed') {
@@ -5548,6 +5587,7 @@ apiRouter.post(
         totalTests: 0,
         limitationNote:
           unified.limitationNote ||
+          devNote ||
           'Executed cleanly in the server sandbox with zero runnable public test fixtures. Review stdout above and click Submit for authoritative grading.',
       });
       return;
@@ -5555,6 +5595,7 @@ apiRouter.post(
 
     res.json({
       ...unified,
+      ...(devNote && !unified.limitationNote ? { limitationNote: devNote } : {}),
       ...(runtimeUnavailableReason ? { unavailableReason: runtimeUnavailableReason } : {}),
     });
   })

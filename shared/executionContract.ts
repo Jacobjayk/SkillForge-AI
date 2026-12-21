@@ -8,6 +8,7 @@ export type ExecutionStatus =
   | 'runtime_error'
   | 'timeout'
   | 'cancelled'
+  | 'security_blocked'
   | 'unavailable_runtime'
   | 'unsupported_challenge';
 
@@ -83,6 +84,9 @@ export interface CodeExecutionResult {
   durationMs: number;
   limitationNote?: string;
   unsupportedReason?: string;
+  blockedSource?: 'learner_code' | 'private_harness' | 'infrastructure';
+  missingDependency?: string;
+  infrastructureFailure?: boolean;
 }
 
 export interface ExecutionProgressEvent {
@@ -111,7 +115,11 @@ export function createNonExecutedResult(params: {
   executionId: string;
   status: Extract<
     ExecutionStatus,
-    'unavailable_runtime' | 'unsupported_challenge' | 'cancelled' | 'compilation_error'
+    | 'unavailable_runtime'
+    | 'unsupported_challenge'
+    | 'security_blocked'
+    | 'cancelled'
+    | 'compilation_error'
   >;
   mode: ExecutionMode;
   runtimeId: ExecutionRuntimeId;
@@ -163,16 +171,27 @@ export function toCodeExecutionResultFromLabResult(params: {
         ? 'timeout'
         : result.status === 'unavailable_runtime'
           ? 'unavailable_runtime'
-          : result.status === 'security_blocked'
+          : result.status === 'unsupported_challenge'
             ? 'unsupported_challenge'
-            : result.status === 'compile_error'
-              ? 'compilation_error'
-              : result.status === 'runtime_error'
-                ? 'runtime_error'
-                : 'failed';
+            : result.status === 'security_blocked'
+              ? 'security_blocked'
+              : result.status === 'compile_error'
+                ? 'compilation_error'
+                : result.status === 'runtime_error'
+                  ? 'runtime_error'
+                  : 'failed';
 
   const genuinelyExecuted =
-    result.status !== 'unavailable_runtime' && result.status !== 'security_blocked';
+    result.status !== 'unavailable_runtime' &&
+    result.status !== 'unsupported_challenge' &&
+    result.status !== 'security_blocked';
+
+  const infrastructureFailure = Boolean(
+    result.infrastructureFailure ||
+      mappedStatus === 'unavailable_runtime' ||
+      mappedStatus === 'unsupported_challenge' ||
+      (mappedStatus === 'security_blocked' && result.blockedSource === 'private_harness')
+  );
 
   const testResults: ExecutionTestCaseResult[] = (result.testResults ?? []).map((t, i) => ({
     id: `srv-tc-${i + 1}`,
@@ -234,5 +253,8 @@ export function toCodeExecutionResultFromLabResult(params: {
         ? { limitationNote: result.sandboxIsolation.containerUnavailableReason }
         : {}),
     ...(result.blockedReason ? { unsupportedReason: result.blockedReason } : {}),
+    ...(result.blockedSource ? { blockedSource: result.blockedSource } : {}),
+    ...(result.missingDependency ? { missingDependency: result.missingDependency } : {}),
+    ...(infrastructureFailure ? { infrastructureFailure: true } : {}),
   };
 }

@@ -723,7 +723,8 @@ export type LabExecutionStatus =
   | 'security_blocked'
   | 'compile_error'
   | 'runtime_error'
-  | 'unavailable_runtime';
+  | 'unavailable_runtime'
+  | 'unsupported_challenge';
 
 export interface LabRuntimeCapability {
   language: LabLanguage;
@@ -749,10 +750,16 @@ export interface LabExecutionResult {
   durationMs: number;
   timedOut: boolean;
   blockedReason?: string;
+  blockedSource?: 'learner_code' | 'private_harness' | 'infrastructure';
+  missingDependency?: string;
+  infrastructureFailure?: boolean;
   sandboxIsolation: {
     mode?: 'dev_subprocess' | 'container_sandbox';
+    containerRuntime?: 'docker' | 'podman' | 'nsjail' | 'bwrap' | null;
     productionMultiTenantSafe?: boolean;
     containerUnavailableReason?: string;
+    developmentWarning?: string;
+    auditHookApplied?: boolean;
     separateProcess: boolean;
     strippedEnv: boolean;
     ephemeralWorkspaceCleaned: boolean;
@@ -761,6 +768,17 @@ export interface LabExecutionResult {
     maxOutputBytes: number;
   };
   executedAt: string;
+}
+
+export interface SandboxExecutionPolicyInfo {
+  configuredMode: 'container_required' | 'dev_subprocess';
+  selectedBackend: 'container_sandbox' | 'dev_subprocess' | 'unavailable';
+  containerRuntime: 'docker' | 'podman' | 'nsjail' | 'bwrap' | null;
+  productionMultiTenantSafe: boolean;
+  isProduction: boolean;
+  devFallbackExplicitlyEnabled: boolean;
+  unavailableReason?: string;
+  developmentWarning?: string;
 }
 
 export interface LabSubmission {
@@ -1833,6 +1851,9 @@ export interface PracticeSandboxSummary {
   durationMs: number;
   isolationMode?: 'dev_subprocess' | 'container_sandbox';
   note: string;
+  blockedSource?: 'learner_code' | 'private_harness' | 'infrastructure';
+  missingDependency?: string;
+  infrastructureFailure?: boolean;
 }
 
 export interface PracticeEvaluationResult {

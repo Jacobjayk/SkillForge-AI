@@ -863,7 +863,10 @@ def hello():
     assert.equal(helloPassRes.body.status, 'passed');
     assert.equal(helloPassRes.body.passed, true);
     assert.equal(helloPassRes.body.unavailableReason, undefined);
-    assert.equal(helloPassRes.body.limitationNote, undefined);
+    assert.equal(String(helloPassRes.body.limitationNote ?? '').includes('No container daemon'), false);
+    if (helloPassRes.body.limitationNote !== undefined) {
+      assert.match(helloPassRes.body.limitationNote, /not production-safe/i);
+    }
     assert.equal(helloPassRes.body.stderr.trim(), '');
     assert.equal(helloPassRes.body.passedTests, 2);
     assert.equal(helloPassRes.body.totalTests, 2);
@@ -1161,7 +1164,10 @@ test('FastAPI Initialize instance challenge: Run evaluates main.py public checks
       assert.equal(runPass.body.executed, true);
       assert.equal(runPass.body.passedTests, 2);
       assert.equal(runPass.body.totalTests, 2);
-      assert.equal(runPass.body.limitationNote, undefined);
+      assert.equal(String(runPass.body.limitationNote ?? '').includes('No container daemon'), false);
+      if (runPass.body.limitationNote !== undefined) {
+        assert.match(runPass.body.limitationNote, /not production-safe/i);
+      }
       assert.equal(runPass.body.testResults[0]?.actual, 'Text-Image Generator');
       assert.equal(runPass.body.testResults[1]?.actual, 'FastAPI');
 
@@ -1211,7 +1217,7 @@ test('FastAPI Initialize instance challenge: Run evaluates main.py public checks
     assert.equal(submitMissingApp.passed, false);
     assert.equal(submitMissingApp.outcome, 'incorrect');
     assert.match(
-      submitMissingApp.criterionResults[0]?.feedback ?? '',
+      `${submitMissingApp.criterionResults[0]?.feedback ?? ''} ${submitMissingApp.reasoningGaps.join(' ')} ${submitMissingApp.sandboxSummary?.stderr ?? ''}`,
       /(?:contains the variable 'app'|has no attribute 'app')/i
     );
 
@@ -1480,7 +1486,7 @@ test('POST /labs/quick-run with practiceSessionId executes private session harne
       assert.equal(secRes.status, 200);
       assert.equal(secRes.body.passed, false);
       assert.equal(secRes.body.executed, false);
-      assert.equal(secRes.body.status, 'unsupported_challenge');
+      assert.equal(secRes.body.status, 'security_blocked');
       assert.match(
         `${secRes.body.unsupportedReason ?? ''} ${secRes.body.stderr}`,
         /\[solution\.py\].*Dynamic code execution primitives are blocked in sandbox/i

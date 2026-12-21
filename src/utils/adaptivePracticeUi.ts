@@ -627,6 +627,7 @@ export function shouldDiscardExecutionResult(params: {
   if (
     params.mode === 'browser_formative' &&
     params.runtimeId !== 'unavailable' &&
+    params.runtimeId !== 'server_sandbox' &&
     !params.isBrowserScopeCurrent
   ) {
     return true;

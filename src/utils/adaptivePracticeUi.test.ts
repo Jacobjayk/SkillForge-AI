@@ -487,6 +487,19 @@ test('shouldDiscardExecutionResult preserves current server_authoritative runs w
     true
   );
 
+  // Server sandbox formative quick-run does not rely on browser worker scope tracking
+  assert.equal(
+    shouldDiscardExecutionResult({
+      stale: false,
+      mode: 'browser_formative',
+      runtimeId: 'server_sandbox',
+      activeExecutionId: 'exec-srv-pub-1',
+      executionId: 'exec-srv-pub-1',
+      isBrowserScopeCurrent: false,
+    }),
+    false
+  );
+
   // Explicit stale flag discards any result
   assert.equal(
     shouldDiscardExecutionResult({

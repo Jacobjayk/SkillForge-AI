@@ -1003,12 +1003,21 @@ export function mapPracticeAttemptToEvidenceSpec(params: {
   if (
     evaluation.verificationMethod === 'sandbox_execution' &&
     (evaluation.sandboxSummary?.status === 'security_blocked' ||
-      evaluation.sandboxSummary?.executed === false)
+      evaluation.sandboxSummary?.status === 'unavailable_runtime' ||
+      evaluation.sandboxSummary?.status === 'unsupported_challenge' ||
+      evaluation.sandboxSummary?.infrastructureFailure === true ||
+      evaluation.sandboxSummary?.executed === false ||
+      (evaluation.sandboxSummary?.totalTests === 0 &&
+        evaluation.sandboxSummary?.status === 'failed'))
   ) {
     return {
       shouldRecord: false,
       reason:
-        'Sandbox blocked or did not execute the submitted code; no competency evidence was recorded.',
+        evaluation.sandboxSummary?.infrastructureFailure ||
+        evaluation.sandboxSummary?.status === 'unavailable_runtime' ||
+        evaluation.sandboxSummary?.status === 'unsupported_challenge'
+          ? 'Execution infrastructure or dependency unavailable; no competency evidence was recorded.'
+          : 'Sandbox blocked or did not execute the submitted code; no competency evidence was recorded.',
       competencyId: targetCompetencyId,
       sourceType: 'practical_lab',
       verificationType: 'sandbox_execution',
@@ -1017,7 +1026,7 @@ export function mapPracticeAttemptToEvidenceSpec(params: {
       dimension: 'practical_implementation',
       score: evaluation.scorePercent,
       passed: false,
-      summary: `[${exercise.targetCompetencyCode}] Sandbox execution blocked before running for "${exercise.title}" (no competency evidence recorded).`,
+      summary: `[${exercise.targetCompetencyCode}] Sandbox execution did not complete (${evaluation.sandboxSummary?.status ?? 'unavailable'}) for "${exercise.title}" (no competency evidence recorded).`,
     };
   }
 
@@ -1282,6 +1291,16 @@ export function sanitizeExerciseForLearner(
 export function sanitizePracticeSessionForClient(
   session: PracticeSession
 ): PracticeSessionPublic {
+  const currentExerciseId = session.currentExercise?.id;
+  const hasExecutedSubmissionForCurrent =
+    session.currentExerciseSubmitted &&
+    Boolean(currentExerciseId) &&
+    session.attempts.some(
+      (a) =>
+        a.exerciseId === currentExerciseId &&
+        a.evaluation.sandboxSummary?.executed !== false &&
+        a.evaluation.outcome !== 'ambiguous'
+    );
   return {
     id: session.id,
     userId: session.userId,
@@ -1303,7 +1322,7 @@ export function sanitizePracticeSessionForClient(
     currentExercise: sanitizeExerciseForLearner(session.currentExercise, {
       currentHintIndex: session.currentHintIndex,
       workedSolutionRevealed: session.workedSolutionRevealedForCurrent,
-      submitted: session.currentExerciseSubmitted,
+      submitted: hasExecutedSubmissionForCurrent,
     }),
     attempts: session.attempts,
     version: session.version,

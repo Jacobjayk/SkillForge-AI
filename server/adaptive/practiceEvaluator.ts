@@ -537,28 +537,38 @@ export function evaluateSequenceSubmission(params: {
 export function sanitizeSandboxTextForLearner(
   rawText: string,
   harnessCode?: string,
-  learnerCode?: string
+  learnerCode?: string,
+  referenceSolution?: string
 ): string {
   if (!rawText) return '';
-  let out = rawText.replace(
-    /File\s+"[^"]*__harness__[^"]*"[^\n]*(?:\n[ \t]+[^\n]+)*/g,
-    'Private test harness frame (source redacted)'
-  );
-  const trimmedHarness = harnessCode?.trim();
-  if (!trimmedHarness) return out;
-  if (out.includes(trimmedHarness)) {
-    out = out.split(trimmedHarness).join('[private test harness redacted]');
-  }
+  let out = rawText
+    .replace(
+      /File\s+"[^"]*__harness__[^"]*"[^\n]*(?:\n[ \t]+[^\n]+)*/g,
+      'Private test harness frame (source redacted)'
+    )
+    .replace(
+      /(?:[A-Za-z]:)?[^\s"'<>]*?skillforge-(?:prac|lab)-[A-Za-z0-9_-]+[\\/]?/g,
+      '<workspace>/'
+    );
   const learner = learnerCode ?? '';
-  const harnessLines = trimmedHarness
-    .split(/\r?\n/)
-    .map((l) => l.trim())
-    .filter((l) => l.length >= 6);
-  for (const line of harnessLines) {
-    if (!learner.includes(line) && out.includes(line)) {
-      out = out.split(line).join('[private test harness redacted]');
+  const redactSecret = (secretText: string | undefined, marker: string, minLineLen: number) => {
+    const trimmedSecret = secretText?.trim();
+    if (!trimmedSecret) return;
+    if (out.includes(trimmedSecret) && !learner.includes(trimmedSecret)) {
+      out = out.split(trimmedSecret).join(marker);
     }
-  }
+    const secretLines = trimmedSecret
+      .split(/\r?\n/)
+      .map((l) => l.trim())
+      .filter((l) => l.length >= minLineLen);
+    for (const line of secretLines) {
+      if (!learner.includes(line) && out.includes(line)) {
+        out = out.split(line).join(marker);
+      }
+    }
+  };
+  redactSecret(harnessCode, '[private test harness redacted]', 6);
+  redactSecret(referenceSolution, '[reference solution redacted]', 10);
   return out;
 }
 
@@ -571,20 +581,52 @@ function buildSandboxEvaluationResult(params: {
   const { exercise, execResult, learnerCode, nowIso } = params;
   const total = execResult.totalTests;
   const passedCount = execResult.passedTests;
+  const isPrivateHarnessSecurityBlock =
+    execResult.status === 'security_blocked' &&
+    (execResult.blockedSource === 'private_harness' ||
+      Boolean(execResult.blockedReason?.startsWith('[harness.txt]')));
+  const isInfrastructureFailure = Boolean(
+    execResult.infrastructureFailure ||
+      execResult.status === 'unavailable_runtime' ||
+      execResult.status === 'unsupported_challenge' ||
+      isPrivateHarnessSecurityBlock
+  );
+  const isLearnerSecurityBlock =
+    execResult.status === 'security_blocked' && !isInfrastructureFailure;
+  const isExecutedZeroTestFailure =
+    total === 0 &&
+    !isInfrastructureFailure &&
+    !isLearnerSecurityBlock &&
+    (execResult.status === 'compile_error' ||
+      execResult.status === 'runtime_error' ||
+      execResult.status === 'timeout');
+
   const scorePercent =
-    total > 0 ? Math.round((passedCount / total) * 100) : 0;
+    total > 0 && !isInfrastructureFailure && !isLearnerSecurityBlock
+      ? Math.round((passedCount / total) * 100)
+      : 0;
 
-  const outcome: PracticeEvaluationResult['outcome'] =
-    execResult.passed && scorePercent === 100
-      ? 'correct'
-      : scorePercent >= 50
-        ? 'partially_correct'
-        : 'incorrect';
+  const outcome: PracticeEvaluationResult['outcome'] = isInfrastructureFailure
+    ? 'ambiguous'
+    : isLearnerSecurityBlock || isExecutedZeroTestFailure
+      ? 'incorrect'
+      : execResult.passed && scorePercent === 100
+        ? 'correct'
+        : scorePercent >= 50
+          ? 'partially_correct'
+          : 'incorrect';
 
+  const safeStdout = sanitizeSandboxTextForLearner(
+    execResult.stdout,
+    exercise.sandboxTestCode,
+    learnerCode,
+    exercise.referenceSolution
+  );
   const safeStderr = sanitizeSandboxTextForLearner(
     execResult.stderr,
     exercise.sandboxTestCode,
-    learnerCode
+    learnerCode,
+    exercise.referenceSolution
   );
 
   const sanitizeOptionalIo = (value?: string): string | undefined => {
@@ -593,16 +635,23 @@ function buildSandboxEvaluationResult(params: {
     const sanitized = sanitizeSandboxTextForLearner(
       trimmed,
       exercise.sandboxTestCode,
-      learnerCode
+      learnerCode,
+      exercise.referenceSolution
     ).trim();
-    if (!sanitized || sanitized.includes('[private test harness redacted]')) {
+    if (
+      !sanitized ||
+      sanitized.includes('[private test harness redacted]') ||
+      sanitized.includes('[reference solution redacted]')
+    ) {
       return undefined;
     }
     return sanitized;
   };
 
+  // Never turn rubric criteria into fake failed test cases when 0 tests ran due to
+  // infrastructure failure, security block, syntax/compile error, runtime crash, or timeout.
   const criterionResults: PracticeCriterionEvaluation[] =
-    execResult.testResults.length > 0
+    execResult.testResults.length > 0 && !isInfrastructureFailure && !isLearnerSecurityBlock
       ? execResult.testResults.map((t, idx) => {
           const safeInput = sanitizeOptionalIo(t.input);
           const safeExpected = sanitizeOptionalIo(t.expected);
@@ -624,16 +673,7 @@ function buildSandboxEvaluationResult(params: {
             ...(safeActual ? { actual: safeActual } : {}),
           };
         })
-      : exercise.rubricCriteria.map((c) => ({
-          criterionId: c.id,
-          description: c.description,
-          met: 'missed',
-          scorePercent: 0,
-          feedback:
-            safeStderr ||
-            execResult.blockedReason ||
-            `Sandbox execution finished with status ${execResult.status}.`,
-        }));
+      : [];
 
   const reasoningGaps = execResult.testResults
     .filter((t) => !t.passed)
@@ -650,50 +690,102 @@ function buildSandboxEvaluationResult(params: {
     reasoningGaps.push(
       safeStderr.trim() ||
         execResult.blockedReason ||
-        `Execution failed (${execResult.status}).`
+        `Execution finished with status ${execResult.status}.`
     );
   }
+
+  const infraMessage = execResult.missingDependency
+    ? `Execution environment is missing required dependency "${execResult.missingDependency}". This is a runtime availability issue, not a problem with your solution; no mastery credit was awarded or deducted.`
+    : isPrivateHarnessSecurityBlock
+      ? 'Private server test harness triggered a sandbox infrastructure rule and did not execute. No mastery credit was awarded or deducted.'
+      : execResult.status === 'unavailable_runtime' || execResult.status === 'unsupported_challenge'
+        ? `${execResult.blockedReason || safeStderr || `Required execution environment for ${execResult.language} is unavailable.`} No mastery credit was awarded or deducted.`
+        : 'Execution infrastructure failed before tests could run. No mastery credit was awarded or deducted.';
+
+  const feedbackSummary = isInfrastructureFailure
+    ? infraMessage
+    : isLearnerSecurityBlock
+      ? `Sandbox blocked execution for security policy reasons: ${execResult.blockedReason ?? 'restricted primitive detected'}.`
+      : execResult.passed
+        ? `Sandbox tests passed (${passedCount}/${total} in ${execResult.durationMs}ms).`
+        : execResult.status === 'compile_error'
+          ? 'Syntax or compilation error prevented tests from running. Inspect the stderr traceback below.'
+          : execResult.status === 'timeout'
+            ? `Execution exceeded the ${execResult.sandboxIsolation.timeoutMs}ms time limit before tests completed.`
+            : execResult.status === 'runtime_error' && total === 0
+              ? 'Your code raised an unhandled runtime exception before tests could run. Inspect the traceback below.'
+              : `Sandbox execution completed (${execResult.status}): ${passedCount}/${total} tests passed.`;
+
+  const executed =
+    !isInfrastructureFailure &&
+    execResult.status !== 'security_blocked' &&
+    execResult.status !== 'unavailable_runtime' &&
+    execResult.status !== 'unsupported_challenge';
+
+  const note = isPrivateHarnessSecurityBlock
+    ? 'Private test harness was blocked by sandbox policy before execution (infrastructure error).'
+    : execResult.status === 'security_blocked'
+      ? 'Learner code was blocked by sandbox security policy before execution.'
+      : execResult.status === 'unavailable_runtime'
+        ? execResult.missingDependency
+          ? `Required Python dependency "${execResult.missingDependency}" is not installed on the execution runtime.`
+          : 'Sandbox runtime was unavailable; code was not executed.'
+        : execResult.status === 'unsupported_challenge'
+          ? execResult.blockedReason || 'Challenge is unsupported in this execution runtime.'
+          : execResult.sandboxIsolation.mode === 'dev_subprocess'
+            ? execResult.sandboxIsolation.developmentWarning ||
+              'Executed in local development host subprocess fallback (not production-safe; lacks container/OS isolation).'
+            : `Executed in ${execResult.sandboxIsolation.containerRuntime ?? 'container'} sandbox.`;
 
   return {
     outcome,
     scorePercent,
-    passed: execResult.passed,
+    passed: executed && execResult.passed && total > 0 && passedCount === total,
     verificationMethod: 'sandbox_execution',
-    feedbackSummary: execResult.passed
-      ? `Sandbox tests passed (${passedCount}/${total} in ${execResult.durationMs}ms).`
-      : execResult.status === 'security_blocked'
-        ? `Sandbox blocked execution for security policy reasons: ${execResult.blockedReason ?? 'restricted primitive detected'}.`
-        : `Sandbox execution completed (${execResult.status}): ${passedCount}/${total} tests passed.`,
+    feedbackSummary,
     criterionResults,
     reasoningGaps,
     detectedMisconceptions: [],
-    suggestedNextSteps: execResult.passed
-      ? ['Inspect the reference solution for alternative idioms or edge-case handling.']
-      : [
-          'Inspect the failing test assertions and stderr output above, then refine your logic.',
-        ],
+    suggestedNextSteps: isInfrastructureFailure
+      ? [
+          'Verify runtime or package availability in the server execution environment, then resubmit once available.',
+        ]
+      : execResult.passed
+        ? ['Inspect the reference solution for alternative idioms or edge-case handling.']
+        : isLearnerSecurityBlock
+          ? [
+              'Remove restricted system, network, or dynamic execution primitives (eval, exec, __import__, subprocess) and resubmit.',
+            ]
+          : [
+              'Inspect the failing test assertions and stderr output above, then refine your logic.',
+            ],
     explanation: exercise.explanation,
-    referenceSolution: exercise.referenceSolution,
+    referenceSolution: executed ? exercise.referenceSolution : '',
+    ...(isInfrastructureFailure ? { uncertaintyNote: infraMessage } : {}),
     sandboxSummary: {
-      executed:
-        execResult.status !== 'security_blocked' &&
-        execResult.status !== 'unavailable_runtime',
+      executed,
       language: execResult.language,
       status: execResult.status,
       passedTests: passedCount,
       totalTests: total,
-      stdout: execResult.stdout,
+      stdout: safeStdout,
       stderr: safeStderr,
       durationMs: execResult.durationMs,
       isolationMode: execResult.sandboxIsolation.mode,
-      note:
-        execResult.status === 'security_blocked'
-          ? 'Code was blocked by sandbox security policy before execution.'
-          : execResult.status === 'unavailable_runtime'
-            ? 'Sandbox runtime was unavailable; code was not executed.'
-            : execResult.sandboxIsolation.mode === 'dev_subprocess'
-              ? 'Executed in isolated local subprocess sandbox (not multi-tenant container).'
-              : 'Executed in container sandbox.',
+      note,
+      ...(execResult.blockedSource
+        ? { blockedSource: execResult.blockedSource }
+        : isPrivateHarnessSecurityBlock
+          ? { blockedSource: 'private_harness' as const }
+          : isLearnerSecurityBlock
+            ? { blockedSource: 'learner_code' as const }
+            : isInfrastructureFailure
+              ? { blockedSource: 'infrastructure' as const }
+              : {}),
+      ...(execResult.missingDependency
+        ? { missingDependency: execResult.missingDependency }
+        : {}),
+      ...(isInfrastructureFailure ? { infrastructureFailure: true } : {}),
     },
     evaluatedAt: nowIso,
   };
@@ -803,16 +895,14 @@ export async function evaluatePracticeSubmission(params: {
         learnerCode,
         harnessCode,
         entryFileName,
-        allowDevSubprocessInTest: process.env.NODE_ENV === 'test',
+        requiredPackages: exercise.runtimeRequirements?.packages,
+        ...(process.env.NODE_ENV === 'test' ? { allowDevSubprocessInTest: true } : {}),
       });
 
-      // If runtime is available and executed cleanly (or learner code itself errored), return real sandbox results.
-      // Only if the server's private __harness__ itself failed to compile or triggered a [harness.txt]
-      // security rule with 0 tests run do we fall back to AI advisory static review so a malformed
-      // private test harness never scores a valid solution 0%.
       const isPrivateHarnessSecurityBlock =
         execResult.status === 'security_blocked' &&
-        Boolean(execResult.blockedReason?.startsWith('[harness.txt]'));
+        (execResult.blockedSource === 'private_harness' ||
+          Boolean(execResult.blockedReason?.startsWith('[harness.txt]')));
       const isBrokenPrivateHarness =
         isPrivateHarnessSecurityBlock ||
         (execResult.testResults.length === 0 &&
@@ -820,7 +910,16 @@ export async function evaluatePracticeSubmission(params: {
           !entryFileRe.test(execResult.stderr) &&
           /\b(?:SyntaxError|IndentationError|TabError)\b/.test(execResult.stderr));
 
-      if (execResult.status !== 'unavailable_runtime' && !isBrokenPrivateHarness) {
+      const mustReturnExplicitInfrastructureResult =
+        Boolean(execResult.missingDependency) ||
+        execResult.status === 'unsupported_challenge' ||
+        (isPrivateHarnessSecurityBlock && !params.client) ||
+        (execResult.status === 'unavailable_runtime' && !params.client);
+
+      if (
+        mustReturnExplicitInfrastructureResult ||
+        (execResult.status !== 'unavailable_runtime' && !isBrokenPrivateHarness)
+      ) {
         return buildSandboxEvaluationResult({
           exercise,
           execResult,
@@ -836,35 +935,47 @@ export async function evaluatePracticeSubmission(params: {
           : execResult.stderr;
 
       // Runtime unavailable (or broken private harness) -> fall back honestly to AI advisory unexecuted review
-      const advisory = await evaluateWrittenPracticeResponse({
-        exercise,
-        submission: { codeResponse: learnerCode },
-        subject: params.subject,
-        isUnexecutedCodeAdvisory: true,
-        sandboxUnavailabilityReason: fallbackReason,
-        client: params.client,
-        nowIso,
-      });
-      advisory.sandboxSummary = {
-        executed: false,
-        language,
-        status: isPrivateHarnessSecurityBlock
-          ? 'security_blocked'
-          : isBrokenPrivateHarness
-            ? 'compile_error'
-            : 'unavailable_runtime',
-        passedTests: 0,
-        totalTests: 0,
-        stdout: '',
-        stderr: isBrokenPrivateHarness ? '' : execResult.stderr,
-        durationMs: 0,
-        note: isPrivateHarnessSecurityBlock
-          ? `Private test harness failed sandbox security validation for ${language}; evaluated via AI static code review only (NOT executed).`
-          : isBrokenPrivateHarness
-            ? `Private test harness had a syntax error for ${language}; evaluated via AI static code review only (NOT executed).`
-            : `Runtime for ${language} is unavailable on this server; evaluated via AI static code review only (NOT executed).`,
-      };
-      return advisory;
+      try {
+        const advisory = await evaluateWrittenPracticeResponse({
+          exercise,
+          submission: { codeResponse: learnerCode },
+          subject: params.subject,
+          isUnexecutedCodeAdvisory: true,
+          sandboxUnavailabilityReason: fallbackReason,
+          client: params.client,
+          nowIso,
+        });
+        advisory.sandboxSummary = {
+          executed: false,
+          language,
+          status: isPrivateHarnessSecurityBlock
+            ? 'security_blocked'
+            : isBrokenPrivateHarness
+              ? 'compile_error'
+              : 'unavailable_runtime',
+          passedTests: 0,
+          totalTests: 0,
+          stdout: '',
+          stderr: isBrokenPrivateHarness ? '' : execResult.stderr,
+          durationMs: 0,
+          ...(isPrivateHarnessSecurityBlock
+            ? { blockedSource: 'private_harness' as const, infrastructureFailure: true }
+            : { infrastructureFailure: true }),
+          note: isPrivateHarnessSecurityBlock
+            ? `Private test harness failed sandbox security validation for ${language}; evaluated via AI static code review only (NOT executed).`
+            : isBrokenPrivateHarness
+              ? `Private test harness had a syntax error for ${language}; evaluated via AI static code review only (NOT executed).`
+              : `Runtime for ${language} is unavailable on this server; evaluated via AI static code review only (NOT executed).`,
+        };
+        return advisory;
+      } catch {
+        return buildSandboxEvaluationResult({
+          exercise,
+          execResult,
+          learnerCode,
+          nowIso,
+        });
+      }
     }
 
     // No executable harness -> honest AI advisory unexecuted review

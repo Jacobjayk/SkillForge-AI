@@ -563,7 +563,7 @@ export async function verifyExecutableCodeChallenge(params: {
 
   const runner = params.sandboxRunner ?? executePracticeCodeInSandbox;
   const allowSubproc =
-    params.allowDevSubprocessInTest ?? process.env.NODE_ENV === 'test';
+    params.allowDevSubprocessInTest ?? (process.env.NODE_ENV === 'test' ? true : undefined);
 
   // 1. Reference solution MUST pass >= 1 tests with 100% pass rate
   const refExec = await runner({

@@ -1198,7 +1198,21 @@ test('Single-concurrency (maxConcurrentRequests=1): disables speculative lookahe
     });
 
     await queue.syncLookaheadForPath(repo, 'user-primary', lp.id);
-    await bgStarted;
+    // Keep the event loop referenced while the queue's unref'd wake timer fires.
+    let bgStartTimer: ReturnType<typeof setTimeout> | undefined;
+    try {
+      await Promise.race([
+        bgStarted,
+        new Promise<never>((_res, rej) => {
+          bgStartTimer = setTimeout(
+            () => rej(new Error('Timed out waiting for background job to start')),
+            5_000
+          );
+        }),
+      ]);
+    } finally {
+      if (bgStartTimer) clearTimeout(bgStartTimer);
+    }
     assert.equal(getActiveBackgroundRequests('user-primary'), 1);
 
     // Lower concurrency limit to 1 while background job is STILL mid-flight, then request interactive slot immediately

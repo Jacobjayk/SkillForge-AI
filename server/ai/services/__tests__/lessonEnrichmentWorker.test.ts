@@ -906,7 +906,21 @@ test('graceful shutdown releases slow active job back to pending without losing 
     });
 
     worker.start();
-    await started;
+    // Keep the event loop referenced while the worker's unref'd poll timer fires.
+    let startTimer: ReturnType<typeof setTimeout> | undefined;
+    try {
+      await Promise.race([
+        started,
+        new Promise<never>((_res, rej) => {
+          startTimer = setTimeout(
+            () => rej(new Error('Timed out waiting for worker job to start')),
+            5_000
+          );
+        }),
+      ]);
+    } finally {
+      if (startTimer) clearTimeout(startTimer);
+    }
     await worker.stop({ graceful: true });
 
     const job = store.jobs.get('job-sd')!;

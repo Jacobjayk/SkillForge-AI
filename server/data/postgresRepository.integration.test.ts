@@ -13,6 +13,8 @@ import {
   lessonEnrichmentJobs,
   pgVector768,
   referenceDocumentChunks,
+  userAiProviders,
+  userAiRouting,
 } from '../../src/db/schema.ts';
 import {
   buildLexicalFallbackQuerySpec,
@@ -321,3 +323,81 @@ test('schema.ts and 0010_ai_quota_separation_and_funding_source.sql align on fun
   assert.ok('adminPlatformDailyRequestLimit' in aiUsageQuotas);
   assert.ok('adminPlatformByokDailyRequestCeiling' in aiUsageQuotas);
 });
+
+test('schema.ts and 0011_ai_provider_storage.sql align on encrypted BYOK provider storage and routing tables', () => {
+  const sqlPath = path.resolve(
+    process.cwd(),
+    'drizzle',
+    '0011_ai_provider_storage.sql'
+  );
+  const sql = fs.readFileSync(sqlPath, 'utf-8');
+
+  assert.ok(sql.includes('CREATE TABLE IF NOT EXISTS user_ai_providers'));
+  assert.ok(sql.includes('encrypted_api_key JSONB'));
+  assert.ok(sql.includes('encryption_alg TEXT'));
+  assert.ok(sql.includes('encryption_key_version TEXT'));
+  assert.ok(sql.includes('uq_user_ai_providers_one_active'));
+  assert.ok(sql.includes('CREATE TABLE IF NOT EXISTS user_ai_routing'));
+  assert.ok(sql.includes('fallback_consent_acknowledged BOOLEAN NOT NULL DEFAULT FALSE'));
+  assert.ok('encryptedApiKey' in userAiProviders);
+  assert.ok('encryptionKeyVersion' in userAiProviders);
+  assert.ok('fallbackConsentAcknowledged' in userAiRouting);
+});
+
+test(
+  'live PostgreSQL AI provider repository CRUD, encryption round-trip, tenant isolation, active uniqueness, routing, and leaderboard query',
+  {
+    skip: pgAvailable
+      ? false
+      : 'Skipped: PostgreSQL database credentials (DATABASE_URL or SQL_HOST/SQL_DB_NAME/SQL_ADMIN_USER) are not configured in this environment.',
+  },
+  async () => {
+    const { PostgresAIProviderRepository } = await import('../ai/providerRepository');
+    const {
+      createUserAIProviderConfigAsync,
+      deleteUserAIProviderConfigAsync,
+      listUserAIProviderConfigsAsync,
+      resolveSavedProviderConfigByIdAsync,
+      updateUserAIModelRoutingAsync,
+    } = await import('../ai/providerStore');
+    const prevSecret = process.env.AI_CREDENTIALS_SECRET;
+    process.env.AI_CREDENTIALS_SECRET = 'pg-live-integration-test-secret-001';
+    try {
+      const uidA = `pg-prov-a-${Date.now()}`;
+      const uidB = `pg-prov-b-${Date.now()}`;
+      const repoA = new PostgresLearningRepository(uidA);
+      const repoB = new PostgresLearningRepository(uidB);
+      await repoA.getSnapshot();
+      await repoB.getSnapshot();
+
+      const provRepo = new PostgresAIProviderRepository();
+      const created = await createUserAIProviderConfigAsync({
+        userId: uidA,
+        provider: 'openai',
+        label: 'PG Alice OpenAI',
+        model: 'gpt-4o-mini',
+        apiKey: 'sk-pg-live-secret-5555',
+        repository: provRepo,
+      });
+      const resolved = await resolveSavedProviderConfigByIdAsync(uidA, created.id, {
+        repository: provRepo,
+      });
+      assert.equal(resolved?.apiKey, 'sk-pg-live-secret-5555');
+      assert.equal((await listUserAIProviderConfigsAsync(uidB, { repository: provRepo })).length, 0);
+
+      await updateUserAIModelRoutingAsync({
+        userId: uidA,
+        defaultTarget: { configId: created.id },
+        repository: provRepo,
+      });
+
+      const peers = await repoA.listLeaderboardPeerStats(50);
+      assert.ok(peers.some((p) => p.userId === uidA));
+
+      assert.equal(await deleteUserAIProviderConfigAsync(uidA, created.id, { repository: provRepo }), true);
+    } finally {
+      if (prevSecret === undefined) delete process.env.AI_CREDENTIALS_SECRET;
+      else process.env.AI_CREDENTIALS_SECRET = prevSecret;
+    }
+  }
+);

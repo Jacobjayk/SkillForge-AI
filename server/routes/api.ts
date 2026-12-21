@@ -1,6 +1,10 @@
 import { Router, type NextFunction, type Request, type Response } from 'express';
 import { z } from 'zod';
-import { buildGamificationSummary } from '../gamification/gamificationService';
+import {
+  buildGamificationSummary,
+  buildGamificationSummaryFromPeers,
+} from '../gamification/gamificationService';
+import { isPostgresConfigured } from '../../src/db/index.ts';
 import type {
   AdaptiveAssessmentActionResponse,
   AdaptiveAssessmentSession,
@@ -116,18 +120,19 @@ import {
 } from '../adaptive/teachingOrchestrator';
 import { GeminiServiceError } from '../ai/client';
 import {
-  buildUserAIModelRoutingOverview,
-  createUserAIProviderConfig,
-  deleteUserAIProviderConfig,
-  listUserAIProviderConfigs,
-  recordUserAIProviderTestResult,
-  resetUserAIModelTaskOverride,
-  resolveFallbackConfigsForTask,
-  resolveProviderConfigForTask,
-  resolveSavedProviderConfigById,
-  updateUserAIModelRouting,
-  updateUserAIProviderConfig,
+  buildUserAIModelRoutingOverviewAsync,
+  createUserAIProviderConfigAsync,
+  deleteUserAIProviderConfigAsync,
+  listUserAIProviderConfigsAsync,
+  recordUserAIProviderTestResultAsync,
+  resetUserAIModelTaskOverrideAsync,
+  resolveFallbackConfigsForTaskAsync,
+  resolveProviderConfigForTaskAsync,
+  resolveSavedProviderConfigByIdAsync,
+  updateUserAIModelRoutingAsync,
+  updateUserAIProviderConfigAsync,
 } from '../ai/providerStore';
+import type { AIProviderRepository } from '../ai/providerRepository';
 import { FallbackChainAdapter } from '../ai/fallbackChain';
 import {
   createProviderAdapter,
@@ -157,7 +162,7 @@ import {
 } from '../eval/benchmark/expertReviewStore';
 import {
   computeHumanVsAiReliability,
-  resolvePilotProviderTargets,
+  resolvePilotProviderTargetsAsync,
 } from '../eval/benchmark/pilotAndReliability';
 import {
   executeBenchmarkRun,
@@ -402,6 +407,7 @@ export interface ApiRouterOptions extends AuthMiddlewareOptions {
   retentionAiClient?: PracticeGeminiClientLike;
   lessonEnrichAiClient?: { models: { generateContent: (params: Record<string, unknown>) => Promise<{ text?: string }> } };
   aiProviderFetch?: typeof fetch;
+  providerRepository?: AIProviderRepository;
   enrichmentQueueOptions?: LessonEnrichmentQueueOptions;
   onEnrichmentQueueCreated?: (queue: LessonEnrichmentQueueManager) => void;
 }
@@ -798,13 +804,18 @@ const TestAIProviderSchema = z.object({
 export function createApiRouter(options?: ApiRouterOptions): Router {
   const apiRouter = Router();
   const inFlightLessonEnrichments = new Map<string, Promise<Lesson>>();
+  const providerRepoOpts = options?.providerRepository
+    ? { repository: options.providerRepository }
+    : undefined;
   const enrichmentQueue =
     options?.lessonEnrichAiClient ||
     options?.aiProviderFetch ||
+    options?.providerRepository ||
     options?.enrichmentQueueOptions
       ? new LessonEnrichmentQueueManager({
           lessonEnrichAiClient: options?.lessonEnrichAiClient,
           aiProviderFetch: options?.aiProviderFetch,
+          providerRepository: options?.providerRepository,
           ...(options?.enrichmentQueueOptions ?? {}),
         })
       : getSharedLessonEnrichmentQueueManager();
@@ -907,88 +918,96 @@ export function createApiRouter(options?: ApiRouterOptions): Router {
       },
     });
 
-    try {
-      const resolved = resolveProviderConfigForTask(req.learner?.uid, taskRoute);
-      if (resolved) {
-        const primaryFundingSource: 'platform' | 'byok' =
-          resolved.fundingSource ?? (resolved.configId ? 'byok' : 'platform');
-        const usageHooks = makeUsageHooks(primaryFundingSource);
-        const primaryAdapter = createProviderAdapter(resolved, {
-          fetchImpl: options?.aiProviderFetch,
-        });
-        const { fallbackChain, fallbackConfigs } = resolveFallbackConfigsForTask({
-          userId: req.learner?.uid,
-          primary: resolved,
-          task: taskRoute,
-        });
+    void (async () => {
+      try {
+        const resolved = await resolveProviderConfigForTaskAsync(
+          req.learner?.uid,
+          taskRoute,
+          providerRepoOpts
+        );
+        if (resolved) {
+          const primaryFundingSource: 'platform' | 'byok' =
+            resolved.fundingSource ?? (resolved.configId ? 'byok' : 'platform');
+          const usageHooks = makeUsageHooks(primaryFundingSource);
+          const primaryAdapter = createProviderAdapter(resolved, {
+            fetchImpl: options?.aiProviderFetch,
+          });
+          const { fallbackChain, fallbackConfigs } =
+            await resolveFallbackConfigsForTaskAsync({
+              userId: req.learner?.uid,
+              primary: resolved,
+              task: taskRoute,
+              repository: options?.providerRepository,
+            });
 
-        res.setHeader('X-AI-Provider', resolved.provider);
-        res.setHeader('X-AI-Model', resolved.model);
-        res.setHeader('X-AI-Requested-Provider', resolved.provider);
-        res.setHeader('X-AI-Requested-Model', resolved.model);
-        res.setHeader('X-AI-Fallback-Used', 'false');
+          res.setHeader('X-AI-Provider', resolved.provider);
+          res.setHeader('X-AI-Model', resolved.model);
+          res.setHeader('X-AI-Requested-Provider', resolved.provider);
+          res.setHeader('X-AI-Requested-Model', resolved.model);
+          res.setHeader('X-AI-Fallback-Used', 'false');
 
-        const activeAdapter =
-          fallbackChain.enabled && fallbackConfigs.length > 0
-            ? new FallbackChainAdapter({
-                userId: uid,
-                members: [
-                  {
-                    configKey: resolved.configId ?? `${resolved.provider}:${resolved.model}`,
-                    adapter: primaryAdapter,
-                    fundingSource: primaryFundingSource,
-                  },
-                  ...fallbackConfigs.map((fb) => ({
-                    configKey: fb.configId ?? `${fb.provider}:${fb.model}`,
-                    adapter: createProviderAdapter(fb, {
-                      fetchImpl: options?.aiProviderFetch,
-                    }),
-                    fundingSource:
-                      fb.fundingSource ?? (fb.configId ? 'byok' : 'platform'),
-                  })),
-                ],
-                maxAttempts: fallbackChain.maxAttempts,
-                totalDeadlineMs: fallbackChain.totalDeadlineMs,
-                cooldownMs: fallbackChain.cooldownMs,
-                onExecutionSettled: (report) => {
-                  if (!res.headersSent) {
-                    res.setHeader('X-AI-Provider', report.actualProvider);
-                    res.setHeader('X-AI-Model', report.actualModel);
-                    res.setHeader(
-                      'X-AI-Fallback-Used',
-                      report.fallbackUsed ? 'true' : 'false'
-                    );
-                    res.setHeader('X-AI-Attempts', String(report.attempts));
-                    if (report.fallbackReason) {
+          const activeAdapter =
+            fallbackChain.enabled && fallbackConfigs.length > 0
+              ? new FallbackChainAdapter({
+                  userId: uid,
+                  members: [
+                    {
+                      configKey: resolved.configId ?? `${resolved.provider}:${resolved.model}`,
+                      adapter: primaryAdapter,
+                      fundingSource: primaryFundingSource,
+                    },
+                    ...fallbackConfigs.map((fb) => ({
+                      configKey: fb.configId ?? `${fb.provider}:${fb.model}`,
+                      adapter: createProviderAdapter(fb, {
+                        fetchImpl: options?.aiProviderFetch,
+                      }),
+                      fundingSource:
+                        fb.fundingSource ?? (fb.configId ? 'byok' : 'platform'),
+                    })),
+                  ],
+                  maxAttempts: fallbackChain.maxAttempts,
+                  totalDeadlineMs: fallbackChain.totalDeadlineMs,
+                  cooldownMs: fallbackChain.cooldownMs,
+                  onExecutionSettled: (report) => {
+                    if (!res.headersSent) {
+                      res.setHeader('X-AI-Provider', report.actualProvider);
+                      res.setHeader('X-AI-Model', report.actualModel);
                       res.setHeader(
-                        'X-AI-Fallback-Reason',
-                        report.fallbackReason.slice(0, 120)
+                        'X-AI-Fallback-Used',
+                        report.fallbackUsed ? 'true' : 'false'
                       );
+                      res.setHeader('X-AI-Attempts', String(report.attempts));
+                      if (report.fallbackReason) {
+                        res.setHeader(
+                          'X-AI-Fallback-Reason',
+                          report.fallbackReason.slice(0, 120)
+                        );
+                      }
                     }
-                  }
-                },
-              })
-            : primaryAdapter;
+                  },
+                })
+              : primaryAdapter;
 
-        runWithActiveAIProvider(activeAdapter, () => next(), uid, usageHooks);
+          runWithActiveAIProvider(activeAdapter, () => next(), uid, usageHooks);
+          return;
+        }
+      } catch (err) {
+        const aiErr =
+          err instanceof AIProviderError
+            ? err
+            : new AIProviderError({
+                statusCode: 500,
+                code: 'PROVIDER_NOT_CONFIGURED',
+                message:
+                  err instanceof Error
+                    ? `Active AI provider configuration failed: ${err.message}`
+                    : 'Active AI provider configuration failed.',
+              });
+        runWithActiveAIError(aiErr, () => next(), uid, makeUsageHooks('platform'));
         return;
       }
-    } catch (err) {
-      const aiErr =
-        err instanceof AIProviderError
-          ? err
-          : new AIProviderError({
-              statusCode: 500,
-              code: 'PROVIDER_NOT_CONFIGURED',
-              message:
-                err instanceof Error
-                  ? `Active AI provider configuration failed: ${err.message}`
-                  : 'Active AI provider configuration failed.',
-            });
-      runWithActiveAIError(aiErr, () => next(), uid, makeUsageHooks('platform'));
-      return;
-    }
-    runWithActiveUsageHooks(makeUsageHooks('platform'), () => next(), uid);
+      runWithActiveUsageHooks(makeUsageHooks('platform'), () => next(), uid);
+    })().catch(next);
   });
 
   // Trigger non-blocking per-learner queue recovery once per process
@@ -1005,7 +1024,7 @@ export function createApiRouter(options?: ApiRouterOptions): Router {
     '/ai/providers',
     asyncHandler(async (req, res) => {
       const uid = req.learner?.uid ?? 'user-primary';
-      const configs = listUserAIProviderConfigs(uid);
+      const configs = await listUserAIProviderConfigsAsync(uid, providerRepoOpts);
       const active = configs.find((c) => c.isActive) ?? null;
       const fallbackServerGeminiConfigured = Boolean(
         process.env.GEMINI_API_KEY &&
@@ -1034,7 +1053,7 @@ export function createApiRouter(options?: ApiRouterOptions): Router {
         return;
       }
       const uid = req.learner?.uid ?? 'user-primary';
-      const created = createUserAIProviderConfig({
+      const created = await createUserAIProviderConfigAsync({
         userId: uid,
         provider: parsed.data.provider,
         label: parsed.data.label,
@@ -1042,6 +1061,7 @@ export function createApiRouter(options?: ApiRouterOptions): Router {
         apiKey: parsed.data.apiKey,
         baseUrl: parsed.data.baseUrl,
         isActive: parsed.data.isActive,
+        repository: options?.providerRepository,
       });
       res.status(201).json({ config: created });
     })
@@ -1061,10 +1081,11 @@ export function createApiRouter(options?: ApiRouterOptions): Router {
         return;
       }
       const uid = req.learner?.uid ?? 'user-primary';
-      const updated = updateUserAIProviderConfig({
+      const updated = await updateUserAIProviderConfigAsync({
         userId: uid,
         configId: String(req.params.configId),
         ...parsed.data,
+        repository: options?.providerRepository,
       });
       if (!updated) {
         res.status(404).json({ error: 'AI provider configuration not found.' });
@@ -1078,10 +1099,11 @@ export function createApiRouter(options?: ApiRouterOptions): Router {
     '/ai/providers/:configId/activate',
     asyncHandler(async (req, res) => {
       const uid = req.learner?.uid ?? 'user-primary';
-      const updated = updateUserAIProviderConfig({
+      const updated = await updateUserAIProviderConfigAsync({
         userId: uid,
         configId: String(req.params.configId),
         isActive: true,
+        repository: options?.providerRepository,
       });
       if (!updated) {
         res.status(404).json({ error: 'AI provider configuration not found.' });
@@ -1095,9 +1117,10 @@ export function createApiRouter(options?: ApiRouterOptions): Router {
     '/ai/providers/:configId',
     asyncHandler(async (req, res) => {
       const uid = req.learner?.uid ?? 'user-primary';
-      const deleted = deleteUserAIProviderConfig(
+      const deleted = await deleteUserAIProviderConfigAsync(
         uid,
-        String(req.params.configId)
+        String(req.params.configId),
+        providerRepoOpts
       );
       if (!deleted) {
         res.status(404).json({ error: 'AI provider configuration not found.' });
@@ -1136,7 +1159,11 @@ export function createApiRouter(options?: ApiRouterOptions): Router {
       assertConnectionTestRateLimit(uid, effectiveConnTestsPerMin);
 
       let resolved = parsed.data.configId
-        ? resolveSavedProviderConfigById(uid, parsed.data.configId)
+        ? await resolveSavedProviderConfigByIdAsync(
+            uid,
+            parsed.data.configId,
+            providerRepoOpts
+          )
         : null;
 
       if (parsed.data.configId && !resolved) {
@@ -1167,11 +1194,12 @@ export function createApiRouter(options?: ApiRouterOptions): Router {
       const result = await adapter.testConnection();
 
       if (parsed.data.configId) {
-        recordUserAIProviderTestResult({
+        await recordUserAIProviderTestResultAsync({
           userId: uid,
           configId: parsed.data.configId,
           ok: result.ok,
           message: result.message,
+          repository: options?.providerRepository,
         });
       }
 
@@ -1235,7 +1263,11 @@ export function createApiRouter(options?: ApiRouterOptions): Router {
       assertConnectionTestRateLimit(uid, effectiveConnTestsPerMin);
 
       const saved = parsed.data.configId
-        ? resolveSavedProviderConfigById(uid, parsed.data.configId)
+        ? await resolveSavedProviderConfigByIdAsync(
+            uid,
+            parsed.data.configId,
+            providerRepoOpts
+          )
         : null;
 
       if (parsed.data.configId && !saved) {
@@ -1471,7 +1503,11 @@ export function createApiRouter(options?: ApiRouterOptions): Router {
       const uid = req.learner?.uid ?? 'user-primary';
       const repo = getRepositoryForRequest(req);
       const recentRecords = await repo.listAIUsageRecords({ limit: 200 });
-      const overview = buildUserAIModelRoutingOverview(uid, recentRecords);
+      const overview = await buildUserAIModelRoutingOverviewAsync(
+        uid,
+        recentRecords,
+        providerRepoOpts
+      );
       res.json(overview);
     })
   );
@@ -1491,17 +1527,22 @@ export function createApiRouter(options?: ApiRouterOptions): Router {
       }
 
       const uid = req.learner?.uid ?? 'user-primary';
-      updateUserAIModelRouting({
+      await updateUserAIModelRoutingAsync({
         userId: uid,
         defaultTarget: parsed.data.defaultTarget,
         taskOverrides: parsed.data.taskOverrides as Parameters<
-          typeof updateUserAIModelRouting
+          typeof updateUserAIModelRoutingAsync
         >[0]['taskOverrides'],
         fallbackChain: parsed.data.fallbackChain,
+        repository: options?.providerRepository,
       });
       const repo = getRepositoryForRequest(req);
       const recentRecords = await repo.listAIUsageRecords({ limit: 200 });
-      const overview = buildUserAIModelRoutingOverview(uid, recentRecords);
+      const overview = await buildUserAIModelRoutingOverviewAsync(
+        uid,
+        recentRecords,
+        providerRepoOpts
+      );
       res.json(overview);
     })
   );
@@ -1515,10 +1556,14 @@ export function createApiRouter(options?: ApiRouterOptions): Router {
         return;
       }
       const uid = req.learner?.uid ?? 'user-primary';
-      resetUserAIModelTaskOverride(uid, task);
+      await resetUserAIModelTaskOverrideAsync(uid, task, providerRepoOpts);
       const repo = getRepositoryForRequest(req);
       const recentRecords = await repo.listAIUsageRecords({ limit: 200 });
-      const overview = buildUserAIModelRoutingOverview(uid, recentRecords);
+      const overview = await buildUserAIModelRoutingOverviewAsync(
+        uid,
+        recentRecords,
+        providerRepoOpts
+      );
       res.json(overview);
     })
   );
@@ -1550,8 +1595,12 @@ export function createApiRouter(options?: ApiRouterOptions): Router {
 
       const task = parsed.data.task;
       let resolved = parsed.data.configId
-        ? resolveSavedProviderConfigById(uid, parsed.data.configId)
-        : resolveProviderConfigForTask(uid, null);
+        ? await resolveSavedProviderConfigByIdAsync(
+            uid,
+            parsed.data.configId,
+            providerRepoOpts
+          )
+        : await resolveProviderConfigForTaskAsync(uid, null, providerRepoOpts);
 
       if (!resolved) {
         res.status(404).json({
@@ -1746,7 +1795,11 @@ export function createApiRouter(options?: ApiRouterOptions): Router {
 
       const resolvedTargets: { provider: import('../../shared/types').AIProviderType; model: string }[] = [];
       for (const t of parsed.data.targets) {
-        const found = resolveSavedProviderConfigById(uid, t.configId);
+        const found = await resolveSavedProviderConfigByIdAsync(
+          uid,
+          t.configId,
+          providerRepoOpts
+        );
         if (!found) {
           res.status(404).json({
             error: `Saved AI provider configuration "${t.configId}" not found.`,
@@ -1765,7 +1818,11 @@ export function createApiRouter(options?: ApiRouterOptions): Router {
       ];
       const resolvedJudges: { provider: import('../../shared/types').AIProviderType; model: string }[] = [];
       for (const j of judgeListInput) {
-        const found = resolveSavedProviderConfigById(uid, j.configId);
+        const found = await resolveSavedProviderConfigByIdAsync(
+          uid,
+          j.configId,
+          providerRepoOpts
+        );
         if (found) {
           resolvedJudges.push({
             provider: found.provider,
@@ -1883,7 +1940,11 @@ export function createApiRouter(options?: ApiRouterOptions): Router {
 
       const targetInputs: BenchmarkTargetInput[] = [];
       for (const t of parsed.data.targets) {
-        const resolved = resolveSavedProviderConfigById(uid, t.configId);
+        const resolved = await resolveSavedProviderConfigByIdAsync(
+          uid,
+          t.configId,
+          providerRepoOpts
+        );
         if (!resolved) {
           res.status(404).json({
             error: `Saved AI provider configuration "${t.configId}" not found for current evaluator.`,
@@ -1908,7 +1969,11 @@ export function createApiRouter(options?: ApiRouterOptions): Router {
       ];
       const judgeResolvedList = [];
       for (const j of judgeInputs) {
-        const foundJudge = resolveSavedProviderConfigById(uid, j.configId);
+        const foundJudge = await resolveSavedProviderConfigByIdAsync(
+          uid,
+          j.configId,
+          providerRepoOpts
+        );
         if (!foundJudge) {
           res.status(404).json({
             error: `Judge provider configuration "${j.configId}" not found.`,
@@ -2229,7 +2294,10 @@ export function createApiRouter(options?: ApiRouterOptions): Router {
         return;
       }
 
-      const { targets, providerStatuses } = resolvePilotProviderTargets(uid);
+      const { targets, providerStatuses } =
+        await resolvePilotProviderTargetsAsync(uid, {
+          repository: options?.providerRepository,
+        });
       const existingRuns = listBenchmarkRunsForUser(uid);
       const auditTrail = listBenchmarkAuditTrailForUser(uid);
 
@@ -2255,9 +2323,10 @@ export function createApiRouter(options?: ApiRouterOptions): Router {
 
       const judgeResolvedList = [];
       if (parsed.data.judgeTarget) {
-        const foundJudge = resolveSavedProviderConfigById(
+        const foundJudge = await resolveSavedProviderConfigByIdAsync(
           uid,
-          parsed.data.judgeTarget.configId
+          parsed.data.judgeTarget.configId,
+          providerRepoOpts
         );
         if (foundJudge) {
           judgeResolvedList.push({
@@ -2362,6 +2431,16 @@ apiRouter.get(
   asyncHandler(async (req, res) => {
     const repo = getRepositoryForRequest(req);
     const snapshot = await repo.getSnapshot();
+    if (typeof repo.listLeaderboardPeerStats === 'function') {
+      const peerStats = await repo.listLeaderboardPeerStats(100);
+      const summary = buildGamificationSummaryFromPeers({
+        currentSnapshot: snapshot,
+        peerStats,
+        scope: isPostgresConfigured() ? 'postgres' : 'self_only',
+      });
+      res.json(summary);
+      return;
+    }
     const dataDir = process.env.SKILLFORGE_DATA_DIR || process.cwd();
     const summary = buildGamificationSummary({
       currentSnapshot: snapshot,

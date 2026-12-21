@@ -2953,6 +2953,16 @@ export class FirestoreLearningRepository implements LearningRepository {
     });
   }
 
+  async listLeaderboardPeerStats(): Promise<
+    import('../gamification/gamificationService').LearnerGamificationStats[]
+  > {
+    const { computeLearnerGamification } = await import(
+      '../gamification/gamificationService'
+    );
+    const snap = await this.getSnapshot();
+    return [computeLearnerGamification(snap)];
+  }
+
   async resetToSeed(): Promise<WorkspaceSnapshot> {
     const seed = createInitialWorkspaceState({
       id: this.userId,

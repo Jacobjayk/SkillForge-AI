@@ -457,6 +457,9 @@ export interface LearningRepository {
     learningPathId: string,
     reason?: string
   ): Promise<number>;
+  listLeaderboardPeerStats?(
+    limit?: number
+  ): Promise<import('../gamification/gamificationService').LearnerGamificationStats[]>;
   resetToSeed(): Promise<WorkspaceSnapshot>;
 }
 

@@ -41,9 +41,10 @@ import {
   resolvePlatformAIUsageLimits,
 } from '../usageGuardrails';
 import {
-  resolveFallbackConfigsForTask,
-  resolveProviderConfigForTask,
+  resolveFallbackConfigsForTaskAsync,
+  resolveProviderConfigForTaskAsync,
 } from '../providerStore';
+import type { AIProviderRepository } from '../providerRepository';
 import { createProviderAdapter } from '../providers/registry';
 import type { AIProviderAdapter } from '../providers/types';
 import { FallbackChainAdapter } from '../fallbackChain';
@@ -63,6 +64,7 @@ export interface LessonEnrichmentQueueOptions {
   maxAttempts?: number;
   lessonEnrichAiClient?: GeminiClientLike;
   aiProviderFetch?: typeof fetch;
+  providerRepository?: AIProviderRepository;
   now?: () => number;
   disableAutoWorker?: boolean;
 }
@@ -163,6 +165,7 @@ export class LessonEnrichmentQueueManager {
 
   private readonly lessonEnrichAiClient?: GeminiClientLike;
   private readonly aiProviderFetch?: typeof fetch;
+  private readonly providerRepository?: AIProviderRepository;
   private readonly now: () => number;
   private readonly disableAutoWorker: boolean;
 
@@ -219,6 +222,7 @@ export class LessonEnrichmentQueueManager {
     this.maxAttempts = Math.max(1, Math.floor(options.maxAttempts ?? DEFAULT_MAX_JOB_ATTEMPTS));
     this.lessonEnrichAiClient = options.lessonEnrichAiClient;
     this.aiProviderFetch = options.aiProviderFetch;
+    this.providerRepository = options.providerRepository;
     this.now = options.now ?? (() => Date.now());
     this.disableAutoWorker = Boolean(options.disableAutoWorker);
   }
@@ -988,7 +992,11 @@ export class LessonEnrichmentQueueManager {
     let preResolvedFundingSource: 'platform' | 'byok' = 'platform';
     if (!this.lessonEnrichAiClient) {
       try {
-        const preResolved = resolveProviderConfigForTask(userId, 'lesson');
+        const preResolved = await resolveProviderConfigForTaskAsync(
+          userId,
+          'lesson',
+          { repository: this.providerRepository }
+        );
         if (preResolved) {
           preResolvedFundingSource =
             preResolved.fundingSource ??
@@ -1250,16 +1258,20 @@ export class LessonEnrichmentQueueManager {
       let activeAdapter: AIProviderAdapter | null = null;
       let configError: AIProviderError | null = null;
       try {
-        const resolved = resolveProviderConfigForTask(userId, 'lesson');
+        const resolved = await resolveProviderConfigForTaskAsync(userId, 'lesson', {
+          repository: this.providerRepository,
+        });
         if (resolved) {
           const primaryAdapter = createProviderAdapter(resolved, {
             fetchImpl: this.aiProviderFetch,
           });
-          const { fallbackChain, fallbackConfigs } = resolveFallbackConfigsForTask({
-            userId,
-            primary: resolved,
-            task: 'lesson',
-          });
+          const { fallbackChain, fallbackConfigs } =
+            await resolveFallbackConfigsForTaskAsync({
+              userId,
+              primary: resolved,
+              task: 'lesson',
+              repository: this.providerRepository,
+            });
           activeAdapter =
             fallbackChain.enabled && fallbackConfigs.length > 0
               ? new FallbackChainAdapter({

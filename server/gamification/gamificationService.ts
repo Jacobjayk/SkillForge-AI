@@ -6,6 +6,7 @@ import type {
   LeaderboardEntry,
   WorkspaceSnapshot,
 } from '../../shared/types';
+import { isProductionEnvironment } from '../middleware/auth';
 
 const XP_PER_LEVEL = 250;
 
@@ -249,27 +250,21 @@ function collectLocalWorkspaceFiles(dataDir: string): string[] {
 }
 
 /**
- * Builds the Achievements & Leaderboard payload strictly from real persisted
- * workspaces (never fabricating fake leaderboard users).
+ * Builds the Achievements & Leaderboard payload from pre-loaded peer stats
+ * (e.g. PostgreSQL query results). Performs zero local filesystem access.
  */
-export function buildGamificationSummary(params: {
+export function buildGamificationSummaryFromPeers(params: {
   currentSnapshot: WorkspaceSnapshot;
-  dataDir: string;
+  peerStats: readonly LearnerGamificationStats[];
+  scope: GamificationSummaryResponse['leaderboardScope'];
 }): GamificationSummaryResponse {
   const currentStats = computeLearnerGamification(params.currentSnapshot);
   const byUserId = new Map<string, LearnerGamificationStats>();
   byUserId.set(currentStats.userId, currentStats);
 
-  for (const filePath of collectLocalWorkspaceFiles(params.dataDir)) {
-    try {
-      const raw = JSON.parse(fs.readFileSync(filePath, 'utf8')) as Partial<WorkspaceSnapshot>;
-      if (!raw || typeof raw !== 'object' || !raw.user?.id) continue;
-      if (byUserId.has(raw.user.id)) continue;
-      const stats = computeLearnerGamification(raw as WorkspaceSnapshot);
-      byUserId.set(stats.userId, stats);
-    } catch {
-      // skip corrupted or unrelated JSON files
-    }
+  for (const peer of params.peerStats) {
+    if (!peer.userId || byUserId.has(peer.userId)) continue;
+    byUserId.set(peer.userId, peer);
   }
 
   const sorted = Array.from(byUserId.values()).sort((a, b) => {
@@ -306,7 +301,48 @@ export function buildGamificationSummary(params: {
     totalAchievements: currentStats.achievements.length,
     achievements: currentStats.achievements,
     leaderboard,
-    leaderboardScope: 'local_workspaces',
+    leaderboardScope: params.scope,
     currentUserRank,
   };
+}
+
+/**
+ * Builds the Achievements & Leaderboard payload strictly from real persisted
+ * workspaces (never fabricating fake leaderboard users).
+ * In production, local JSON workspace scanning is strictly disabled — pass
+ * PostgreSQL peer stats via `buildGamificationSummaryFromPeers` instead.
+ */
+export function buildGamificationSummary(params: {
+  currentSnapshot: WorkspaceSnapshot;
+  dataDir: string;
+}): GamificationSummaryResponse {
+  if (isProductionEnvironment()) {
+    return buildGamificationSummaryFromPeers({
+      currentSnapshot: params.currentSnapshot,
+      peerStats: [],
+      scope: 'self_only',
+    });
+  }
+
+  const currentStats = computeLearnerGamification(params.currentSnapshot);
+  const peerStats: LearnerGamificationStats[] = [];
+  const seen = new Set<string>([currentStats.userId]);
+
+  for (const filePath of collectLocalWorkspaceFiles(params.dataDir)) {
+    try {
+      const raw = JSON.parse(fs.readFileSync(filePath, 'utf8')) as Partial<WorkspaceSnapshot>;
+      if (!raw || typeof raw !== 'object' || !raw.user?.id) continue;
+      if (seen.has(raw.user.id)) continue;
+      seen.add(raw.user.id);
+      peerStats.push(computeLearnerGamification(raw as WorkspaceSnapshot));
+    } catch {
+      // skip corrupted or unrelated JSON files
+    }
+  }
+
+  return buildGamificationSummaryFromPeers({
+    currentSnapshot: params.currentSnapshot,
+    peerStats,
+    scope: 'local_workspaces',
+  });
 }

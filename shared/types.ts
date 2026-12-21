@@ -888,7 +888,7 @@ export interface GamificationSummaryResponse {
   totalAchievements: number;
   achievements: AchievementBadge[];
   leaderboard: LeaderboardEntry[];
-  leaderboardScope: 'local_workspaces';
+  leaderboardScope: 'local_workspaces' | 'postgres' | 'self_only';
   currentUserRank: number;
 }
 

@@ -14,6 +14,9 @@ import {
 } from 'drizzle-orm/pg-core';
 import type {
   ActiveMisconceptionSummary,
+  AIFallbackChainConfig,
+  AIModelRouteTarget,
+  AITaskRouteKey,
   AssessmentBlueprint,
   AssessmentEvaluationReport,
   AssessmentItemEvaluation,
@@ -1015,3 +1018,63 @@ export const lessonEnrichmentJobs = pgTable(
     ),
   ]
 );
+
+export const userAiProviders = pgTable(
+  'user_ai_providers',
+  {
+    id: text('id').primaryKey(),
+    userId: text('user_id')
+      .notNull()
+      .references(() => users.id, { onDelete: 'cascade' }),
+    label: text('label').notNull(),
+    provider: text('provider').notNull(),
+    model: text('model').notNull(),
+    baseUrl: text('base_url'),
+    settings: jsonb('settings')
+      .$type<Record<string, unknown>>()
+      .notNull()
+      .default({}),
+    isActive: boolean('is_active').notNull().default(false),
+    encryptedApiKey: jsonb('encrypted_api_key').$type<{
+      alg: 'aes-256-gcm';
+      keyVersion?: string;
+      iv: string;
+      tag: string;
+      ciphertext: string;
+    } | null>(),
+    encryptionAlg: text('encryption_alg'),
+    encryptionKeyVersion: text('encryption_key_version'),
+    keyFingerprint: text('key_fingerprint').notNull().default(''),
+    lastTestedAt: text('last_tested_at'),
+    lastTestStatus: text('last_test_status'),
+    lastTestMessage: text('last_test_message'),
+    createdAt: text('created_at').notNull(),
+    updatedAt: text('updated_at').notNull(),
+  },
+  (table) => [
+    index('idx_user_ai_providers_user_created').on(
+      table.userId,
+      table.createdAt
+    ),
+    index('idx_user_ai_providers_user_active').on(table.userId, table.isActive),
+  ]
+);
+
+export const userAiRouting = pgTable('user_ai_routing', {
+  userId: text('user_id')
+    .primaryKey()
+    .references(() => users.id, { onDelete: 'cascade' }),
+  defaultTarget: jsonb('default_target').$type<AIModelRouteTarget | null>(),
+  taskOverrides: jsonb('task_overrides')
+    .$type<Partial<Record<AITaskRouteKey, AIModelRouteTarget>>>()
+    .notNull()
+    .default({}),
+  fallbackChain: jsonb('fallback_chain')
+    .$type<AIFallbackChainConfig>()
+    .notNull(),
+  fallbackConsentAcknowledged: boolean('fallback_consent_acknowledged')
+    .notNull()
+    .default(false),
+  createdAt: text('created_at').notNull(),
+  updatedAt: text('updated_at').notNull(),
+});

@@ -8,8 +8,11 @@ import type {
 } from '../../../shared/types';
 import {
   listUserAIProviderConfigs,
+  listUserAIProviderConfigsAsync,
   resolveSavedProviderConfigById,
+  resolveSavedProviderConfigByIdAsync,
 } from '../../ai/providerStore';
+import type { AIProviderRepository } from '../../ai/providerRepository';
 import { getModelForRole } from '../../ai/modelConfig';
 import type { BenchmarkTargetInput } from './runner';
 import { classifySampleAdequacy } from './statistics';
@@ -81,6 +84,92 @@ export function resolvePilotProviderTargets(
             model,
             apiKey: serverKey,
             label: 'Server Gemini (Env)',
+          },
+        });
+        providerStatuses.push({
+          provider: 'gemini',
+          status: 'evaluated',
+          configId: 'server-gemini-env',
+          model,
+        });
+        continue;
+      }
+    }
+
+    providerStatuses.push({
+      provider,
+      status: 'not_configured',
+      configId: null,
+      model: null,
+      reason: `No ${provider} credentials configured for this evaluator; skipped without fabricating results.`,
+    });
+  }
+
+  return { targets, providerStatuses };
+}
+
+export async function resolvePilotProviderTargetsAsync(
+  userId: string,
+  opts?: { repository?: AIProviderRepository; env?: NodeJS.ProcessEnv }
+): Promise<{
+  targets: BenchmarkTargetInput[];
+  providerStatuses: AIBenchmarkPilotProviderStatus[];
+}> {
+  const env = opts?.env ?? process.env;
+  const savedConfigs = await listUserAIProviderConfigsAsync(userId, {
+    repository: opts?.repository,
+    env,
+  });
+  const targets: BenchmarkTargetInput[] = [];
+  const providerStatuses: AIBenchmarkPilotProviderStatus[] = [];
+
+  for (const provider of PILOT_PROVIDERS) {
+    const match =
+      savedConfigs.find((c) => c.provider === provider && c.isActive) ??
+      savedConfigs.find((c) => c.provider === provider);
+
+    if (match) {
+      const resolved = await resolveSavedProviderConfigByIdAsync(userId, match.id, {
+        repository: opts?.repository,
+        env,
+      });
+      if (resolved) {
+        targets.push({
+          spec: {
+            configId: match.id,
+            label: match.label,
+            provider: resolved.provider,
+            model: resolved.model,
+          },
+          resolved,
+        });
+        providerStatuses.push({
+          provider,
+          status: 'evaluated',
+          configId: match.id,
+          model: resolved.model,
+        });
+        continue;
+      }
+    }
+
+    if (provider === 'gemini') {
+      const serverKey = env.GEMINI_API_KEY?.trim();
+      if (serverKey && serverKey !== 'MY_GEMINI_API_KEY') {
+        const model = getModelForRole('diagnostic');
+        targets.push({
+          spec: {
+            configId: 'server-gemini-env',
+            label: 'Server Gemini (Env)',
+            provider: 'gemini',
+            model,
+          },
+          resolved: {
+            provider: 'gemini',
+            model,
+            apiKey: serverKey,
+            label: 'Server Gemini (Env)',
+            fundingSource: 'platform',
           },
         });
         providerStatuses.push({

@@ -131,6 +131,10 @@ import {
 import { buildAdaptiveLearningOrchestrationPlan } from '../adaptive/learningOrchestrator';
 import { findExerciseById } from '../labs/exercises';
 import {
+  computeLearnerGamification,
+  type LearnerGamificationStats,
+} from '../gamification/gamificationService';
+import {
   buildRecommendations,
   evaluateCompetencyTransition,
 } from '../../src/utils/progression';
@@ -5487,6 +5491,166 @@ export class PostgresLearningRepository implements LearningRepository {
       byokDailyRequestCeiling: resolved.byokDailyRequestCeiling,
       updatedAt: nowIso,
     };
+  }
+
+  async listLeaderboardPeerStats(
+    limit = 100
+  ): Promise<LearnerGamificationStats[]> {
+    await this.ensureSeededForUser();
+    const db = this.dbClient();
+    const safeLimit = Math.max(1, Math.min(200, Math.floor(limit)));
+    const userRows = await db
+      .select()
+      .from(schema.users)
+      .limit(safeLimit);
+    if (userRows.length === 0) return [];
+
+    const userIds = userRows.map((u) => u.id);
+    const [
+      profileRows,
+      pathRows,
+      compRows,
+      progRows,
+      assessRows,
+      attemptRows,
+      labRows,
+      practiceRows,
+      nodeRows,
+    ] = await Promise.all([
+      db
+        .select()
+        .from(schema.learnerProfiles)
+        .where(inArray(schema.learnerProfiles.userId, userIds)),
+      db
+        .select({
+          userId: schema.learningPaths.userId,
+          status: schema.learningPaths.status,
+        })
+        .from(schema.learningPaths)
+        .where(inArray(schema.learningPaths.userId, userIds)),
+      db
+        .select({
+          userId: schema.competencies.userId,
+          status: schema.competencies.status,
+        })
+        .from(schema.competencies)
+        .where(inArray(schema.competencies.userId, userIds)),
+      db
+        .select({
+          userId: schema.progressRecords.userId,
+          completed: schema.progressRecords.completed,
+        })
+        .from(schema.progressRecords)
+        .where(inArray(schema.progressRecords.userId, userIds)),
+      db
+        .select({
+          userId: schema.assessmentResults.userId,
+          passed: schema.assessmentResults.passed,
+        })
+        .from(schema.assessmentResults)
+        .where(inArray(schema.assessmentResults.userId, userIds)),
+      db
+        .select({
+          userId: schema.reviewAttempts.userId,
+          passed: schema.reviewAttempts.passed,
+        })
+        .from(schema.reviewAttempts)
+        .where(inArray(schema.reviewAttempts.userId, userIds)),
+      db
+        .select({
+          userId: schema.labSubmissions.userId,
+          executionResult: schema.labSubmissions.executionResult,
+        })
+        .from(schema.labSubmissions)
+        .where(inArray(schema.labSubmissions.userId, userIds)),
+      db
+        .select({
+          userId: schema.practiceSessions.userId,
+          attempts: schema.practiceSessions.attempts,
+        })
+        .from(schema.practiceSessions)
+        .where(inArray(schema.practiceSessions.userId, userIds)),
+      db
+        .select({
+          userId: schema.learnerKnowledgeNodes.userId,
+          proficiency: schema.learnerKnowledgeNodes.proficiency,
+        })
+        .from(schema.learnerKnowledgeNodes)
+        .where(inArray(schema.learnerKnowledgeNodes.userId, userIds)),
+    ]);
+
+    const profileByUser = new Map(profileRows.map((p) => [p.userId, p]));
+    return userRows.map((u) => {
+      const prof = profileByUser.get(u.id);
+      const userCreatedIso =
+        u.createdAt instanceof Date ? u.createdAt.toISOString() : String(u.createdAt);
+      const userUpdatedIso =
+        u.updatedAt instanceof Date ? u.updatedAt.toISOString() : userCreatedIso;
+      const profCreatedIso =
+        prof?.createdAt instanceof Date
+          ? prof.createdAt.toISOString()
+          : prof?.createdAt
+            ? String(prof.createdAt)
+            : userCreatedIso;
+      const profUpdatedIso =
+        prof?.updatedAt instanceof Date
+          ? prof.updatedAt.toISOString()
+          : prof?.updatedAt
+            ? String(prof.updatedAt)
+            : userUpdatedIso;
+      return computeLearnerGamification({
+        user: {
+          id: u.id,
+          email: u.email,
+          displayName: u.displayName,
+          createdAt: userCreatedIso,
+          updatedAt: userUpdatedIso,
+        },
+        profile: {
+          id: prof?.id ?? `prof-${u.id}`,
+          userId: u.id,
+          experienceLevel: (prof?.experienceLevel ?? 'beginner') as LearnerProfile['experienceLevel'],
+          primaryRole: prof?.primaryRole ?? 'Learner',
+          weeklyHoursAvailable: prof?.weeklyHoursAvailable ?? 6,
+          preferredApproach: (prof?.preferredApproach ?? 'hands_on_first') as LearnerProfile['preferredApproach'],
+          currentStreakDays: prof?.currentStreakDays ?? 0,
+          lastActiveDate: prof?.lastActiveDate ?? userCreatedIso.slice(0, 10),
+          createdAt: profCreatedIso,
+          updatedAt: profUpdatedIso,
+        },
+        learningPaths: pathRows
+          .filter((r) => r.userId === u.id)
+          .map((r) => ({ status: r.status } as LearningPath)),
+        competencies: compRows
+          .filter((r) => r.userId === u.id)
+          .map((r) => ({ status: r.status } as Competency)),
+        progressRecords: progRows
+          .filter((r) => r.userId === u.id)
+          .map((r) => ({ completed: r.completed } as LearnerProgressRecord)),
+        assessmentResults: assessRows
+          .filter((r) => r.userId === u.id)
+          .map((r) => ({ passed: r.passed } as AssessmentResult)),
+        reviewAttempts: attemptRows
+          .filter((r) => r.userId === u.id)
+          .map((r) => ({ passed: r.passed } as ReviewAttempt)),
+        labSubmissions: labRows
+          .filter((r) => r.userId === u.id)
+          .map((r) => ({ executionResult: r.executionResult } as LabSubmission)),
+        practiceSessions: practiceRows
+          .filter((r) => r.userId === u.id)
+          .map(
+            (r) =>
+              ({
+                attempts: r.attempts ?? [],
+              }) as unknown as NonNullable<
+                WorkspaceSnapshot['practiceSessions']
+              >[number]
+          ),
+        knowledgeNodes: nodeRows
+          .filter((r) => r.userId === u.id)
+          .map((r) => ({ proficiency: r.proficiency } as PersistedKnowledgeNode)),
+      });
+    });
   }
 
   async resetToSeed(): Promise<WorkspaceSnapshot> {

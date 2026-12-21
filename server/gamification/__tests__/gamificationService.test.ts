@@ -5,6 +5,7 @@ import os from 'node:os';
 import path from 'node:path';
 import {
   buildGamificationSummary,
+  buildGamificationSummaryFromPeers,
   computeLearnerGamification,
 } from '../gamificationService';
 import { createEmptyState, createSeedState } from '../../data/seedData';
@@ -71,6 +72,50 @@ test('buildGamificationSummary ranks real local workspaces without fabricating f
     assert.equal(summary.leaderboard[1].isCurrentUser, true);
     assert.equal(summary.currentUserRank, 2);
   } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('buildGamificationSummaryFromPeers supports PostgreSQL scope without filesystem reads, and production mode disables local JSON scanning', () => {
+  const alice = toSnapshot(createSeedState());
+  alice.user = { ...alice.user, id: 'u-pg-alice', displayName: 'Alice PG' };
+
+  const bob = toSnapshot(createEmptyState());
+  bob.user = { ...bob.user, id: 'u-pg-bob', displayName: 'Bob PG' };
+
+  const summary = buildGamificationSummaryFromPeers({
+    currentSnapshot: bob,
+    peerStats: [computeLearnerGamification(alice)],
+    scope: 'postgres',
+  });
+
+  assert.equal(summary.leaderboardScope, 'postgres');
+  assert.equal(summary.leaderboard.length, 2);
+  assert.equal(summary.leaderboard[0].userId, 'u-pg-alice');
+  assert.equal(summary.leaderboard[1].userId, 'u-pg-bob');
+  assert.equal(summary.currentUserRank, 2);
+
+  // In production, buildGamificationSummary must NEVER read local db.json/users/*.json
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'sf-gam-prod-'));
+  const prevEnv = process.env.NODE_ENV;
+  try {
+    fs.mkdirSync(path.join(tmpDir, 'users'), { recursive: true });
+    fs.writeFileSync(
+      path.join(tmpDir, 'users', 'u-pg-alice.json'),
+      JSON.stringify(alice),
+      'utf8'
+    );
+    process.env.NODE_ENV = 'production';
+    const prodSummary = buildGamificationSummary({
+      currentSnapshot: bob,
+      dataDir: tmpDir,
+    });
+    assert.equal(prodSummary.leaderboardScope, 'self_only');
+    assert.equal(prodSummary.leaderboard.length, 1);
+    assert.equal(prodSummary.leaderboard[0].userId, 'u-pg-bob');
+  } finally {
+    if (prevEnv === undefined) delete process.env.NODE_ENV;
+    else process.env.NODE_ENV = prevEnv;
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }
 });

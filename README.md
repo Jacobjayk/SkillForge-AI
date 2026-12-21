@@ -43,8 +43,9 @@ SkillForge AI combines a deterministic competency & mastery engine with a multi-
 - **Backend**: Node.js, Express 4, TypeScript (`tsx`), Zod 4
 - **Persistence** (unified `LearningRepository` interface):
   - **Local File JSON** (zero-setup dev/test mode with isolated temp directories)
-  - **PostgreSQL + Drizzle ORM + pgvector** (`src/db/schema.ts`, `drizzle/0001–0008`)
+  - **PostgreSQL + Drizzle ORM + pgvector** (`src/db/schema.ts`, `drizzle/0001–0012`)
   - **Cloud Firestore + Firebase Auth** (`firestore.rules`, `server/data/firestoreRepository.ts`)
+  - **Production Deployment & Docker Compose**: see [`docs/DEPLOYMENT.md`](docs/DEPLOYMENT.md)
 
 ---
 

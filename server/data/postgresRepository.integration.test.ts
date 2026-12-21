@@ -536,3 +536,22 @@ test(
     assert.equal(await quotaStore.getActiveCount(uid), 0);
   }
 );
+
+test(
+  'live PostgreSQL migration runner applies cleanly and passes worker schema compatibility check',
+  {
+    skip: pgAvailable
+      ? false
+      : 'Skipped: PostgreSQL database credentials (DATABASE_URL or SQL_HOST/SQL_DB_NAME/SQL_ADMIN_USER) are not configured in this environment.',
+  },
+  async () => {
+    const { runDatabaseMigrations } = await import('./migrationRunner');
+    const { PostgresEnrichmentJobStore } = await import('../ai/enrichmentJobStore');
+    const result = await runDatabaseMigrations({ verifyIdempotent: true });
+    assert.ok(result.totalFiles >= 12);
+    assert.equal(result.reappliedVerified.length, result.totalFiles);
+
+    const compat = await new PostgresEnrichmentJobStore().verifySchemaCompatibility();
+    assert.equal(compat.ok, true, JSON.stringify(compat));
+  }
+);

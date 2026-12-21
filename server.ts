@@ -4,9 +4,9 @@ dns.setDefaultResultOrder('ipv4first');
 import 'dotenv/config';
 import express from 'express';
 import path from 'path';
-import { createServer as createViteServer } from 'vite';
 import { getSharedLessonEnrichmentQueueManager } from './server/ai/services/lessonEnrichmentQueue';
 import { resolveRepositoryForLearner } from './server/data/repositoryFactory';
+import { closePgPool } from './src/db/index.ts';
 import { isProductionEnvironment } from './server/middleware/auth';
 import { apiRouter } from './server/routes/api';
 
@@ -51,6 +51,7 @@ async function startServer() {
   app.use('/api', apiRouter);
 
   if (!IS_PROD) {
+    const { createServer: createViteServer } = await import('vite');
     const vite = await createViteServer({
       server: { middlewareMode: true },
       appType: 'spa',
@@ -64,7 +65,7 @@ async function startServer() {
     });
   }
 
-  app.listen(PORT, '0.0.0.0', () => {
+  const httpServer = app.listen(PORT, '0.0.0.0', () => {
     console.log(`SkillForge AI server listening on http://localhost:${PORT}`);
     // Recover persisted background lesson enrichment jobs on startup only when
     // running the embedded local worker (production uses standalone worker.ts).
@@ -86,6 +87,32 @@ async function startServer() {
       }
     }
   });
+
+  let shuttingDown = false;
+  const shutdown = (signal: string) => {
+    if (shuttingDown) return;
+    shuttingDown = true;
+    console.log(`[API] Received ${signal}, shutting down gracefully...`);
+    const forceTimer = setTimeout(() => {
+      console.warn('[API] Forced exit after graceful shutdown timeout.');
+      process.exit(1);
+    }, Number(process.env.API_SHUTDOWN_TIMEOUT_MS || 20_000));
+    forceTimer.unref?.();
+
+    httpServer.close((err) => {
+      void (async () => {
+        if (err) {
+          console.error('[API] Error closing HTTP server:', err.message);
+        }
+        await closePgPool().catch(() => undefined);
+        clearTimeout(forceTimer);
+        process.exit(err ? 1 : 0);
+      })();
+    });
+  };
+
+  process.on('SIGTERM', () => shutdown('SIGTERM'));
+  process.on('SIGINT', () => shutdown('SIGINT'));
 }
 
 startServer().catch((err) => {

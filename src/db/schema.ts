@@ -953,3 +953,53 @@ export const aiUsageQuotas = pgTable('ai_usage_quotas', {
   connectionTestsPerMinute: integer('connection_tests_per_minute').notNull().default(10),
   updatedAt: text('updated_at').notNull(),
 });
+
+export const lessonEnrichmentJobs = pgTable(
+  'lesson_enrichment_jobs',
+  {
+    id: text('id').primaryKey(),
+    userId: text('user_id')
+      .notNull()
+      .references(() => users.id, { onDelete: 'cascade' }),
+    learningPathId: text('learning_path_id')
+      .notNull()
+      .references(() => learningPaths.id, { onDelete: 'cascade' }),
+    moduleId: text('module_id').notNull(),
+    lessonId: text('lesson_id').notNull(),
+    lessonTitle: text('lesson_title').notNull(),
+    curriculumVersion: text('curriculum_version').notNull(),
+    status: text('status').notNull(),
+    priority: integer('priority').notNull().default(100),
+    attemptCount: integer('attempt_count').notNull().default(0),
+    maxAttempts: integer('max_attempts').notNull().default(3),
+    nextRetryAt: text('next_retry_at'),
+    lastError: text('last_error'),
+    lastErrorCode: text('last_error_code'),
+    lastErrorCategory: text('last_error_category'),
+    retryable: boolean('retryable').notNull().default(true),
+    startedAt: text('started_at'),
+    completedAt: text('completed_at'),
+    cancelledAt: text('cancelled_at'),
+    createdAt: text('created_at').notNull(),
+    updatedAt: text('updated_at').notNull(),
+  },
+  (table) => [
+    uniqueIndex('uq_lesson_enrichment_jobs_user_path_lesson').on(
+      table.userId,
+      table.learningPathId,
+      table.lessonId
+    ),
+    index('idx_lesson_enrichment_jobs_user_path_status').on(
+      table.userId,
+      table.learningPathId,
+      table.status
+    ),
+    index('idx_lesson_enrichment_jobs_learning_path').on(table.learningPathId),
+    index('idx_lesson_enrichment_jobs_status_priority').on(
+      table.status,
+      table.priority,
+      table.createdAt,
+      table.id
+    ),
+  ]
+);

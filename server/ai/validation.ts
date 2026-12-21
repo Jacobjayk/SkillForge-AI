@@ -57,7 +57,7 @@ export function normalizeCamelCaseKeys(value: unknown): unknown {
   return out;
 }
 
-function unwrapSingleItemArrayEnvelope(value: unknown): unknown | null {
+export function recoverSingleObjectArrayEnvelope(value: unknown): unknown | null {
   if (
     Array.isArray(value) &&
     value.length === 1 &&
@@ -78,7 +78,7 @@ function unwrapSingleKeyEnvelope(value: unknown): unknown | null {
   if (inner && typeof inner === 'object' && !Array.isArray(inner)) {
     return inner;
   }
-  return unwrapSingleItemArrayEnvelope(inner);
+  return recoverSingleObjectArrayEnvelope(inner);
 }
 
 /**
@@ -119,21 +119,53 @@ export async function executeWithZodValidation<T>(params: {
 
     const normalized = normalizeCamelCaseKeys(rawJson);
     let parsed = params.schema.safeParse(normalized);
+    let innerArrayFailureReason: string | null = null;
     if (!parsed.success) {
-      const unwrapped =
-        unwrapSingleKeyEnvelope(rawJson) ??
-        unwrapSingleItemArrayEnvelope(rawJson);
-      if (unwrapped) {
-        const retryUnwrapped = params.schema.safeParse(
-          normalizeCamelCaseKeys(unwrapped)
-        );
-        if (retryUnwrapped.success) {
-          parsed = retryUnwrapped;
+      if (Array.isArray(rawJson)) {
+        const singleObj = recoverSingleObjectArrayEnvelope(rawJson);
+        if (singleObj) {
+          const normalizedInner = normalizeCamelCaseKeys(singleObj);
+          const retrySingle = params.schema.safeParse(normalizedInner);
+          if (retrySingle.success) {
+            parsed = retrySingle;
+          } else {
+            const innerKeyed = unwrapSingleKeyEnvelope(singleObj);
+            if (innerKeyed) {
+              const retryInnerKeyed = params.schema.safeParse(
+                normalizeCamelCaseKeys(innerKeyed)
+              );
+              if (retryInnerKeyed.success) {
+                parsed = retryInnerKeyed;
+              } else {
+                innerArrayFailureReason = formatZodValidationErrors(
+                  retryInnerKeyed.error
+                );
+              }
+            }
+            if (!parsed.success && !innerArrayFailureReason) {
+              innerArrayFailureReason = formatZodValidationErrors(
+                retrySingle.error
+              );
+            }
+          }
+        }
+      } else {
+        const unwrapped = unwrapSingleKeyEnvelope(rawJson);
+        if (unwrapped) {
+          const retryUnwrapped = params.schema.safeParse(
+            normalizeCamelCaseKeys(unwrapped)
+          );
+          if (retryUnwrapped.success) {
+            parsed = retryUnwrapped;
+          }
         }
       }
     }
     if (!parsed.success) {
-      lastReason = formatZodValidationErrors(parsed.error);
+      const baseReason = formatZodValidationErrors(parsed.error);
+      lastReason = innerArrayFailureReason
+        ? `${baseReason} (inside single-element array: ${innerArrayFailureReason})`
+        : baseReason;
       const shapeHint = Array.isArray(rawJson)
         ? 'Previous JSON was a top-level array [...]. Return ONE single JSON OBJECT starting with { and ending with } using the exact camelCase property names from the schema.'
         : 'Return a flat JSON object using the exact camelCase property names from the schema and fix every listed field.';

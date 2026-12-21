@@ -22,6 +22,7 @@ import type {
   Bookmark,
   Competency,
   CompetencyEvidence,
+  EnrichmentErrorCategory,
   EvidenceDimension,
   EvidenceMaturityLevel,
   EvidenceScopeHint,
@@ -47,6 +48,8 @@ import type {
   LearnerProgressRecord,
   LearningGoal,
   LearningPath,
+  LessonEnrichmentJob,
+  LessonEnrichmentJobStatus,
   MisconceptionLifecycleStage,
   MisconceptionLifecycleStatus,
   PersistedKnowledgeNode,
@@ -5260,6 +5263,200 @@ export class PostgresLearningRepository implements LearningRepository {
     await db.delete(schema.users).where(eq(schema.users.id, this.userId));
     await this.ensureSeededForUser();
     return this.getSnapshot();
+  }
+
+  private mapPgEnrichmentJobRow(
+    r: typeof schema.lessonEnrichmentJobs.$inferSelect
+  ): LessonEnrichmentJob {
+    return {
+      id: r.id,
+      userId: r.userId,
+      learningPathId: r.learningPathId,
+      moduleId: r.moduleId,
+      lessonId: r.lessonId,
+      lessonTitle: r.lessonTitle,
+      curriculumVersion: r.curriculumVersion,
+      status: r.status as LessonEnrichmentJobStatus,
+      priority: r.priority,
+      attemptCount: r.attemptCount,
+      maxAttempts: r.maxAttempts,
+      nextRetryAt: r.nextRetryAt ?? null,
+      lastError: r.lastError ?? null,
+      lastErrorCode: r.lastErrorCode ?? null,
+      lastErrorCategory: (r.lastErrorCategory as EnrichmentErrorCategory | null) ?? null,
+      retryable: Boolean(r.retryable),
+      startedAt: r.startedAt ?? null,
+      completedAt: r.completedAt ?? null,
+      cancelledAt: r.cancelledAt ?? null,
+      createdAt: r.createdAt,
+      updatedAt: r.updatedAt,
+    };
+  }
+
+  async listLessonEnrichmentJobs(filter?: {
+    learningPathId?: string;
+    lessonId?: string;
+    statuses?: LessonEnrichmentJobStatus[];
+  }): Promise<LessonEnrichmentJob[]> {
+    await this.ensureSeededForUser();
+    const db = this.dbClient();
+    const conds = [eq(schema.lessonEnrichmentJobs.userId, this.userId)];
+    if (filter?.learningPathId) {
+      conds.push(eq(schema.lessonEnrichmentJobs.learningPathId, filter.learningPathId));
+    }
+    if (filter?.lessonId) {
+      conds.push(eq(schema.lessonEnrichmentJobs.lessonId, filter.lessonId));
+    }
+    if (filter?.statuses && filter.statuses.length > 0) {
+      conds.push(inArray(schema.lessonEnrichmentJobs.status, filter.statuses));
+    }
+    const rows = await db
+      .select()
+      .from(schema.lessonEnrichmentJobs)
+      .where(and(...conds))
+      .orderBy(
+        desc(schema.lessonEnrichmentJobs.priority),
+        schema.lessonEnrichmentJobs.createdAt,
+        schema.lessonEnrichmentJobs.id
+      );
+    return rows.map((r) => this.mapPgEnrichmentJobRow(r));
+  }
+
+  async upsertLessonEnrichmentJob(
+    job: LessonEnrichmentJob
+  ): Promise<LessonEnrichmentJob> {
+    await this.ensureSeededForUser();
+    const db = this.dbClient();
+    const saved: LessonEnrichmentJob = { ...job, userId: this.userId };
+    const rows = await db
+      .insert(schema.lessonEnrichmentJobs)
+      .values({
+        id: saved.id,
+        userId: saved.userId,
+        learningPathId: saved.learningPathId,
+        moduleId: saved.moduleId,
+        lessonId: saved.lessonId,
+        lessonTitle: saved.lessonTitle,
+        curriculumVersion: saved.curriculumVersion,
+        status: saved.status,
+        priority: saved.priority,
+        attemptCount: saved.attemptCount,
+        maxAttempts: saved.maxAttempts,
+        nextRetryAt: saved.nextRetryAt,
+        lastError: saved.lastError,
+        lastErrorCode: saved.lastErrorCode,
+        lastErrorCategory: saved.lastErrorCategory,
+        retryable: saved.retryable,
+        startedAt: saved.startedAt,
+        completedAt: saved.completedAt,
+        cancelledAt: saved.cancelledAt,
+        createdAt: saved.createdAt,
+        updatedAt: saved.updatedAt,
+      })
+      .onConflictDoUpdate({
+        target: [
+          schema.lessonEnrichmentJobs.userId,
+          schema.lessonEnrichmentJobs.learningPathId,
+          schema.lessonEnrichmentJobs.lessonId,
+        ],
+        set: {
+          moduleId: saved.moduleId,
+          lessonTitle: saved.lessonTitle,
+          curriculumVersion: saved.curriculumVersion,
+          status: saved.status,
+          priority: saved.priority,
+          attemptCount: saved.attemptCount,
+          maxAttempts: saved.maxAttempts,
+          nextRetryAt: saved.nextRetryAt,
+          lastError: saved.lastError,
+          lastErrorCode: saved.lastErrorCode,
+          lastErrorCategory: saved.lastErrorCategory,
+          retryable: saved.retryable,
+          startedAt: saved.startedAt,
+          completedAt: saved.completedAt,
+          cancelledAt: saved.cancelledAt,
+          updatedAt: saved.updatedAt,
+        },
+      })
+      .returning();
+    return rows[0] ? this.mapPgEnrichmentJobRow(rows[0]) : saved;
+  }
+
+  async updateLessonEnrichmentJob(
+    jobId: string,
+    updater: (existing: LessonEnrichmentJob) => LessonEnrichmentJob
+  ): Promise<LessonEnrichmentJob | null> {
+    await this.ensureSeededForUser();
+    const db = this.dbClient();
+    return db.transaction(async (tx) => {
+      const rows = await tx
+        .select()
+        .from(schema.lessonEnrichmentJobs)
+        .where(
+          and(
+            eq(schema.lessonEnrichmentJobs.userId, this.userId),
+            eq(schema.lessonEnrichmentJobs.id, jobId)
+          )
+        )
+        .limit(1)
+        .for('update');
+      if (!rows[0]) return null;
+      const next = updater(this.mapPgEnrichmentJobRow(rows[0]));
+      await tx
+        .update(schema.lessonEnrichmentJobs)
+        .set({
+          moduleId: next.moduleId,
+          lessonTitle: next.lessonTitle,
+          curriculumVersion: next.curriculumVersion,
+          status: next.status,
+          priority: next.priority,
+          attemptCount: next.attemptCount,
+          maxAttempts: next.maxAttempts,
+          nextRetryAt: next.nextRetryAt,
+          lastError: next.lastError,
+          lastErrorCode: next.lastErrorCode,
+          lastErrorCategory: next.lastErrorCategory,
+          retryable: next.retryable,
+          startedAt: next.startedAt,
+          completedAt: next.completedAt,
+          cancelledAt: next.cancelledAt,
+          updatedAt: next.updatedAt,
+        })
+        .where(
+          and(
+            eq(schema.lessonEnrichmentJobs.userId, this.userId),
+            eq(schema.lessonEnrichmentJobs.id, jobId)
+          )
+        );
+      return next;
+    });
+  }
+
+  async cancelLessonEnrichmentJobsForPath(
+    learningPathId: string,
+    reason = 'Curriculum changed or removed.'
+  ): Promise<number> {
+    await this.ensureSeededForUser();
+    const db = this.dbClient();
+    const now = new Date().toISOString();
+    const updatedRows = await db
+      .update(schema.lessonEnrichmentJobs)
+      .set({
+        status: 'cancelled',
+        nextRetryAt: null,
+        lastError: reason,
+        cancelledAt: now,
+        updatedAt: now,
+      })
+      .where(
+        and(
+          eq(schema.lessonEnrichmentJobs.userId, this.userId),
+          eq(schema.lessonEnrichmentJobs.learningPathId, learningPathId),
+          inArray(schema.lessonEnrichmentJobs.status, ['pending', 'processing'])
+        )
+      )
+      .returning({ id: schema.lessonEnrichmentJobs.id });
+    return updatedRows.length;
   }
 }
 

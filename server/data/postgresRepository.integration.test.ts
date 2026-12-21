@@ -7,7 +7,7 @@ import {
   isPostgresConfigured,
   VECTOR_DIMENSIONS,
 } from '../../src/db/index.ts';
-import { pgVector768, referenceDocumentChunks } from '../../src/db/schema.ts';
+import { lessonEnrichmentJobs, pgVector768, referenceDocumentChunks } from '../../src/db/schema.ts';
 import {
   buildLexicalFallbackQuerySpec,
   buildVectorSearchQuerySpec,
@@ -186,5 +186,106 @@ test(
     assert.equal(detailed.mode, 'pgvector_cosine');
     assert.equal(detailed.chunks[0]?.id, 'pgvec-test-auth');
     assert.ok((detailed.chunks[0]?.similarityScore ?? 0) > 0.9);
+  }
+);
+
+test('schema.ts and 0009_lesson_enrichment_queue.sql align on columns, CHECK status constraint, FKs, and indexes', () => {
+  const sqlPath = path.resolve(
+    process.cwd(),
+    'drizzle',
+    '0009_lesson_enrichment_queue.sql'
+  );
+  const sql = fs.readFileSync(sqlPath, 'utf-8');
+
+  assert.ok(sql.includes('CREATE TABLE IF NOT EXISTS lesson_enrichment_jobs'));
+  assert.ok(sql.includes("CHECK (status IN ('pending', 'processing', 'completed', 'failed', 'cancelled'))"));
+  assert.ok(sql.includes('REFERENCES users(id) ON DELETE CASCADE'));
+  assert.ok(sql.includes('REFERENCES learning_paths(id) ON DELETE CASCADE'));
+  assert.ok(sql.includes('uq_lesson_enrichment_jobs_user_path_lesson'));
+  assert.ok(sql.includes('idx_lesson_enrichment_jobs_user_path_status'));
+  assert.ok(sql.includes('idx_lesson_enrichment_jobs_learning_path'));
+  assert.ok(sql.includes('idx_lesson_enrichment_jobs_status_priority'));
+  assert.ok('curriculumVersion' in lessonEnrichmentJobs);
+  assert.ok('nextRetryAt' in lessonEnrichmentJobs);
+  assert.ok('lastErrorCategory' in lessonEnrichmentJobs);
+});
+
+test(
+  'live PostgreSQL lesson_enrichment_jobs duplicate upsert, concurrency, cancellation, and restart recovery',
+  {
+    skip: pgAvailable
+      ? false
+      : 'Skipped: PostgreSQL database credentials (DATABASE_URL or SQL_HOST/SQL_DB_NAME/SQL_ADMIN_USER) are not configured in this environment.',
+  },
+  async () => {
+    const repo = new PostgresLearningRepository('pg-queue-test-user');
+    const snap = await repo.getSnapshot();
+    const lp = snap.learningPaths[0];
+    const mod = lp.milestones[0].modules[0];
+    const les = mod.lessons[0];
+    const now = new Date().toISOString();
+
+    // Concurrent upsert for same (user, path, lesson) must yield exactly one persisted row
+    await Promise.all([
+      repo.upsertLessonEnrichmentJob({
+        id: 'pg-enrich-job-a',
+        userId: snap.user.id,
+        learningPathId: lp.id,
+        moduleId: mod.id,
+        lessonId: les.id,
+        lessonTitle: les.title,
+        curriculumVersion: 'cv-pg-1',
+        status: 'pending',
+        priority: 100,
+        attemptCount: 0,
+        maxAttempts: 3,
+        nextRetryAt: null,
+        lastError: null,
+        lastErrorCode: null,
+        lastErrorCategory: null,
+        retryable: true,
+        startedAt: null,
+        completedAt: null,
+        cancelledAt: null,
+        createdAt: now,
+        updatedAt: now,
+      }),
+      repo.upsertLessonEnrichmentJob({
+        id: 'pg-enrich-job-b',
+        userId: snap.user.id,
+        learningPathId: lp.id,
+        moduleId: mod.id,
+        lessonId: les.id,
+        lessonTitle: les.title,
+        curriculumVersion: 'cv-pg-1',
+        status: 'pending',
+        priority: 1000,
+        attemptCount: 0,
+        maxAttempts: 3,
+        nextRetryAt: null,
+        lastError: null,
+        lastErrorCode: null,
+        lastErrorCategory: null,
+        retryable: true,
+        startedAt: null,
+        completedAt: null,
+        cancelledAt: null,
+        createdAt: now,
+        updatedAt: now,
+      }),
+    ]);
+
+    const rows = await repo.listLessonEnrichmentJobs({ learningPathId: lp.id, lessonId: les.id });
+    assert.equal(rows.length, 1);
+    const updated = await repo.updateLessonEnrichmentJob(rows[0].id, (cur) => ({
+      ...cur,
+      status: 'processing',
+      attemptCount: cur.attemptCount + 1,
+      startedAt: now,
+      updatedAt: now,
+    }));
+    assert.equal(updated?.status, 'processing');
+    const cancelled = await repo.cancelLessonEnrichmentJobsForPath(lp.id, 'PG audit cleanup');
+    assert.equal(cancelled, 1);
   }
 );

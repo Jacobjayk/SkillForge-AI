@@ -48,6 +48,7 @@ import type {
   CreateRetentionRevisionSessionRequest,
   DiagnosticTurnResponse,
   DraftRefineResponse,
+  EnrichmentErrorCategory,
   HumanReviewActionResponse,
   HumanReviewAuditEvent,
   HumanReviewDecision,
@@ -69,9 +70,11 @@ import type {
   LearnerProgressRecord,
   LearningPath,
   Lesson,
+  LessonEnrichmentJob,
   MentorMode,
   Milestone,
   NextPracticeExerciseRequest,
+  PathEnrichmentStatusResponse,
   PracticeAttemptRecord,
   PracticeEvaluationResult,
   PracticeSessionActionResponse,
@@ -117,11 +120,26 @@ export function setAuthTokenProvider(provider: () => Promise<string | null>) {
 export class ApiRequestError extends Error {
   readonly status: number;
   readonly code?: string;
-  constructor(message: string, status: number, code?: string) {
+  readonly errorCategory?: EnrichmentErrorCategory;
+  readonly retryable?: boolean;
+  readonly retryAfterMs?: number;
+  constructor(
+    message: string,
+    status: number,
+    code?: string,
+    extra?: {
+      errorCategory?: EnrichmentErrorCategory;
+      retryable?: boolean;
+      retryAfterMs?: number;
+    }
+  ) {
     super(message);
     this.name = 'ApiRequestError';
     this.status = status;
     this.code = code;
+    this.errorCategory = extra?.errorCategory;
+    this.retryable = extra?.retryable;
+    this.retryAfterMs = extra?.retryAfterMs;
   }
 }
 
@@ -143,7 +161,19 @@ async function request<T>(url: string, options?: RequestInit): Promise<T> {
         ? data.error
         : `Request failed with status ${res.status}`;
     const code = typeof data?.code === 'string' ? data.code : undefined;
-    throw new ApiRequestError(message, res.status, code);
+    const errorCategory =
+      typeof data?.errorCategory === 'string'
+        ? (data.errorCategory as EnrichmentErrorCategory)
+        : undefined;
+    const retryable =
+      typeof data?.retryable === 'boolean' ? data.retryable : undefined;
+    const retryAfterMs =
+      typeof data?.retryAfterMs === 'number' ? data.retryAfterMs : undefined;
+    throw new ApiRequestError(message, res.status, code, {
+      errorCategory,
+      retryable,
+      retryAfterMs,
+    });
   }
   return data as T;
 }
@@ -241,6 +271,44 @@ export const apiClient = {
       method: 'POST',
       body: JSON.stringify(payload),
     });
+  },
+
+  getPathEnrichmentStatus(pathId: string): Promise<PathEnrichmentStatusResponse> {
+    return request<PathEnrichmentStatusResponse>(
+      `/api/paths/${encodeURIComponent(pathId)}/enrichment-status`
+    );
+  },
+
+  prioritizeLessonEnrichment(
+    pathId: string,
+    payload: { moduleId: string; lessonId: string }
+  ): Promise<{
+    status: PathEnrichmentStatusResponse;
+    job: LessonEnrichmentJob | null;
+  }> {
+    return request(
+      `/api/paths/${encodeURIComponent(pathId)}/enrichment-queue/prioritize`,
+      {
+        method: 'POST',
+        body: JSON.stringify(payload),
+      }
+    );
+  },
+
+  retryLessonEnrichment(
+    pathId: string,
+    payload: { moduleId: string; lessonId: string }
+  ): Promise<{
+    status: PathEnrichmentStatusResponse;
+    job: LessonEnrichmentJob | null;
+  }> {
+    return request(
+      `/api/paths/${encodeURIComponent(pathId)}/enrichment-queue/retry`,
+      {
+        method: 'POST',
+        body: JSON.stringify(payload),
+      }
+    );
   },
 
   explainLesson(

@@ -7,6 +7,7 @@ import {
   assertSafeEndpointDns,
   normalizeHttpProviderError,
   redactSecretText,
+  resolveEffectiveTimeoutMs,
   validateCustomEndpointUrl,
   type DnsLookupAllFn,
 } from './errors';
@@ -153,7 +154,7 @@ export class AnthropicProviderAdapter implements AIProviderAdapter {
     }
 
     const controller = new AbortController();
-    const timeoutMs = request.timeoutMs ?? 90_000;
+    const timeoutMs = resolveEffectiveTimeoutMs(request.timeoutMs, 90_000);
     const timer = setTimeout(() => controller.abort(), timeoutMs);
 
     try {
@@ -194,6 +195,7 @@ export class AnthropicProviderAdapter implements AIProviderAdapter {
           bodyText: errText,
           model: targetModel,
           apiKey: this.apiKey,
+          retryAfterHeader: res.headers.get('retry-after'),
         });
       }
 

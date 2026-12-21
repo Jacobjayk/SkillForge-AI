@@ -105,18 +105,205 @@ export function inferTaskTypeFromRoutePath(routePath: string): AIUsageTaskType {
   return 'other';
 }
 
-// Per-user active concurrent request counters (in-process)
-const activeConcurrencyByUser = new Map<string, number>();
+export type AIRequestPriority = 'interactive' | 'background';
+
+interface UserConcurrencyState {
+  activeInteractive: number;
+  activeBackground: number;
+  pendingInteractive: number;
+  providerRateLimitUntilMs: number;
+  interactiveWaiters: Array<() => void>;
+  backgroundWaiters: Array<() => void>;
+  activeBackgroundPreemptors: Set<() => void>;
+  rateLimitTimer: ReturnType<typeof setTimeout> | null;
+}
+
+// Per-user active concurrent request counters & priority waiters (in-process)
+const concurrencyStateByUser = new Map<string, UserConcurrencyState>();
+
+function getOrCreateUserConcurrencyState(userId: string): UserConcurrencyState {
+  let state = concurrencyStateByUser.get(userId);
+  if (!state) {
+    state = {
+      activeInteractive: 0,
+      activeBackground: 0,
+      pendingInteractive: 0,
+      providerRateLimitUntilMs: 0,
+      interactiveWaiters: [],
+      backgroundWaiters: [],
+      activeBackgroundPreemptors: new Set(),
+      rateLimitTimer: null,
+    };
+    concurrencyStateByUser.set(userId, state);
+  }
+  return state;
+}
+
+function cleanupUserConcurrencyStateIfIdle(userId: string, nowMs = Date.now()): void {
+  const st = concurrencyStateByUser.get(userId);
+  if (!st) return;
+  if (
+    st.activeInteractive === 0 &&
+    st.activeBackground === 0 &&
+    st.pendingInteractive === 0 &&
+    st.interactiveWaiters.length === 0 &&
+    st.backgroundWaiters.length === 0 &&
+    st.activeBackgroundPreemptors.size === 0 &&
+    st.providerRateLimitUntilMs <= nowMs
+  ) {
+    if (st.rateLimitTimer) {
+      clearTimeout(st.rateLimitTimer);
+      st.rateLimitTimer = null;
+    }
+    concurrencyStateByUser.delete(userId);
+  }
+}
+
+export function preemptActiveBackgroundSlots(userId: string): number {
+  const st = concurrencyStateByUser.get(userId);
+  if (!st || st.activeBackgroundPreemptors.size === 0) return 0;
+  const callbacks = Array.from(st.activeBackgroundPreemptors);
+  let invoked = 0;
+  for (const cb of callbacks) {
+    invoked += 1;
+    try {
+      cb();
+    } catch {
+      // Preemption callbacks must never block interactive slot acquisition
+    }
+  }
+  return invoked;
+}
+
+function notifyUserConcurrencyWaiters(userId: string): void {
+  const st = concurrencyStateByUser.get(userId);
+  if (!st) return;
+  while (st.interactiveWaiters.length > 0) {
+    const resolve = st.interactiveWaiters.shift();
+    resolve?.();
+  }
+  if (
+    st.activeInteractive === 0 &&
+    st.pendingInteractive === 0 &&
+    st.backgroundWaiters.length > 0 &&
+    st.providerRateLimitUntilMs <= Date.now()
+  ) {
+    const waiters = st.backgroundWaiters.splice(0, st.backgroundWaiters.length);
+    for (const resolve of waiters) {
+      resolve();
+    }
+  }
+  cleanupUserConcurrencyStateIfIdle(userId);
+}
 
 export function getActiveConcurrentRequests(userId: string): number {
-  return activeConcurrencyByUser.get(userId) ?? 0;
+  const st = concurrencyStateByUser.get(userId);
+  if (!st) return 0;
+  return st.activeInteractive + st.activeBackground;
+}
+
+export function getActiveInteractiveRequests(userId: string): number {
+  return concurrencyStateByUser.get(userId)?.activeInteractive ?? 0;
+}
+
+export function getActiveBackgroundRequests(userId: string): number {
+  return concurrencyStateByUser.get(userId)?.activeBackground ?? 0;
+}
+
+export function isInteractiveAIActive(userId: string): boolean {
+  const st = concurrencyStateByUser.get(userId);
+  if (!st) return false;
+  return st.activeInteractive > 0 || st.pendingInteractive > 0;
+}
+
+export function getProviderRateLimitRemainingMs(
+  userId: string,
+  nowMs = Date.now()
+): number {
+  const until = concurrencyStateByUser.get(userId)?.providerRateLimitUntilMs ?? 0;
+  return until > nowMs ? until - nowMs : 0;
+}
+
+export function recordProviderRateLimitBackoff(
+  userId: string,
+  retryAfterMs: number,
+  nowMs = Date.now()
+): void {
+  const clamped = Math.max(0, Math.min(120_000, Math.round(retryAfterMs)));
+  if (clamped <= 0) return;
+  const st = getOrCreateUserConcurrencyState(userId);
+  const nextUntil = nowMs + clamped;
+  if (nextUntil > st.providerRateLimitUntilMs) {
+    st.providerRateLimitUntilMs = nextUntil;
+    if (st.rateLimitTimer) {
+      clearTimeout(st.rateLimitTimer);
+    }
+    st.rateLimitTimer = setTimeout(() => {
+      st.rateLimitTimer = null;
+      notifyUserConcurrencyWaiters(userId);
+    }, clamped);
+    st.rateLimitTimer.unref?.();
+  }
+}
+
+export function canAcquireBackgroundSlot(
+  userId: string,
+  maxConcurrent: number,
+  nowMs = Date.now()
+): boolean {
+  // Single-concurrency providers (maxConcurrent <= 1) MUST keep their sole slot
+  // reserved exclusively for interactive AI features (Tutor, grading, explanations).
+  if (maxConcurrent < 2) return false;
+  const st = concurrencyStateByUser.get(userId);
+  const activeInteractive = st?.activeInteractive ?? 0;
+  const activeBackground = st?.activeBackground ?? 0;
+  const pendingInteractive = st?.pendingInteractive ?? 0;
+  const total = activeInteractive + activeBackground;
+  if (st && st.providerRateLimitUntilMs > nowMs) return false;
+  if (activeBackground >= 1) return false;
+  if (activeInteractive > 0 || pendingInteractive > 0) return false;
+  // Always leave at least 1 slot immediately available for interactive AI requests
+  return total + 1 < maxConcurrent;
 }
 
 export function acquireUserAIConcurrencySlot(
   userId: string,
-  maxConcurrent: number
+  maxConcurrent: number,
+  priority: AIRequestPriority = 'interactive',
+  opts?: { onPreempt?: () => void }
 ): () => void {
-  const current = activeConcurrencyByUser.get(userId) ?? 0;
+  const st = getOrCreateUserConcurrencyState(userId);
+  const current = st.activeInteractive + st.activeBackground;
+
+  if (priority === 'background') {
+    if (!canAcquireBackgroundSlot(userId, maxConcurrent)) {
+      throw new AIProviderError({
+        statusCode: 429,
+        code: 'RATE_LIMITED',
+        retryable: true,
+        message:
+          maxConcurrent < 2
+            ? 'Background AI enrichment is disabled when maxConcurrentRequests is 1 to keep the slot reserved for interactive AI requests.'
+            : `Background AI enrichment yielded to active/pending interactive requests or provider concurrency reserve (limit ${maxConcurrent}).`,
+      });
+    }
+    st.activeBackground += 1;
+    const preemptCb = opts?.onPreempt;
+    if (preemptCb) {
+      st.activeBackgroundPreemptors.add(preemptCb);
+    }
+    let released = false;
+    return () => {
+      if (released) return;
+      released = true;
+      if (preemptCb) {
+        st.activeBackgroundPreemptors.delete(preemptCb);
+      }
+      st.activeBackground = Math.max(0, st.activeBackground - 1);
+      notifyUserConcurrencyWaiters(userId);
+    };
+  }
+
   if (current >= maxConcurrent) {
     throw new AIProviderError({
       statusCode: 429,
@@ -125,15 +312,121 @@ export function acquireUserAIConcurrencySlot(
       message: `Concurrent AI request limit reached (${maxConcurrent} active). Wait for an in-flight request to finish or raise your concurrency limit in Settings.`,
     });
   }
-  activeConcurrencyByUser.set(userId, current + 1);
+  st.activeInteractive += 1;
   let released = false;
   return () => {
     if (released) return;
     released = true;
-    const next = Math.max(0, (activeConcurrencyByUser.get(userId) ?? 1) - 1);
-    if (next === 0) activeConcurrencyByUser.delete(userId);
-    else activeConcurrencyByUser.set(userId, next);
+    st.activeInteractive = Math.max(0, st.activeInteractive - 1);
+    notifyUserConcurrencyWaiters(userId);
   };
+}
+
+export async function acquireUserAIConcurrencySlotAsync(
+  userId: string,
+  maxConcurrent: number,
+  priority: AIRequestPriority = 'interactive',
+  opts?: { maxWaitMs?: number; signal?: AbortSignal; onPreempt?: () => void }
+): Promise<() => void> {
+  if (priority === 'interactive') {
+    const st = getOrCreateUserConcurrencyState(userId);
+    const total = st.activeInteractive + st.activeBackground;
+    // Fast-path synchronous acquisition when capacity is free
+    if (total < maxConcurrent) {
+      return acquireUserAIConcurrencySlot(userId, maxConcurrent, 'interactive');
+    }
+    // If slots are occupied because a background job is holding a slot
+    // (e.g. maxConcurrent lowered to 1 mid-flight or all remaining slots used by
+    // concurrent interactive calls), signal preemption immediately so the
+    // background job aborts cleanly and releases its slot without stalling the learner.
+    if (st.activeBackground > 0 && st.activeInteractive < maxConcurrent) {
+      const deadline = Date.now() + Math.max(500, opts?.maxWaitMs ?? 15_000);
+      st.pendingInteractive += 1;
+      preemptActiveBackgroundSlots(userId);
+      try {
+        while (true) {
+          const cur = getOrCreateUserConcurrencyState(userId);
+          if (cur.activeInteractive + cur.activeBackground < maxConcurrent) {
+            return acquireUserAIConcurrencySlot(userId, maxConcurrent, 'interactive');
+          }
+          if (opts?.signal?.aborted) {
+            throw new Error('Aborted while waiting for AI concurrency slot.');
+          }
+          const remaining = deadline - Date.now();
+          if (remaining <= 0) {
+            return acquireUserAIConcurrencySlot(userId, maxConcurrent, 'interactive');
+          }
+          await waitForWaiterSlot(cur.interactiveWaiters, remaining, opts?.signal);
+        }
+      } finally {
+        const cur = concurrencyStateByUser.get(userId);
+        if (cur) {
+          cur.pendingInteractive = Math.max(0, cur.pendingInteractive - 1);
+          notifyUserConcurrencyWaiters(userId);
+        }
+      }
+    }
+    return acquireUserAIConcurrencySlot(userId, maxConcurrent, 'interactive');
+  }
+
+  // Background request: if maxConcurrent < 2, fail fast instead of blocking forever
+  if (maxConcurrent < 2) {
+    return acquireUserAIConcurrencySlot(userId, maxConcurrent, 'background', {
+      onPreempt: opts?.onPreempt,
+    });
+  }
+
+  // Background request: wait cleanly until interactive requests & rate-limit cooldown clear
+  const deadline = Date.now() + Math.max(1000, opts?.maxWaitMs ?? 120_000);
+  while (true) {
+    if (opts?.signal?.aborted) {
+      throw new AIProviderError({
+        statusCode: 499,
+        code: 'TIMEOUT',
+        retryable: false,
+        message: 'Background enrichment wait aborted.',
+      });
+    }
+    const nowMs = Date.now();
+    if (canAcquireBackgroundSlot(userId, maxConcurrent, nowMs)) {
+      return acquireUserAIConcurrencySlot(userId, maxConcurrent, 'background', {
+        onPreempt: opts?.onPreempt,
+      });
+    }
+    const remaining = deadline - nowMs;
+    if (remaining <= 0) {
+      return acquireUserAIConcurrencySlot(userId, maxConcurrent, 'background', {
+        onPreempt: opts?.onPreempt,
+      });
+    }
+    const st = getOrCreateUserConcurrencyState(userId);
+    const rateWait = getProviderRateLimitRemainingMs(userId, nowMs);
+    const waitMs = Math.min(remaining, Math.max(rateWait, 500));
+    await waitForWaiterSlot(st.backgroundWaiters, waitMs, opts?.signal);
+  }
+}
+
+function waitForWaiterSlot(
+  queue: Array<() => void>,
+  timeoutMs: number,
+  signal?: AbortSignal
+): Promise<void> {
+  return new Promise<void>((resolve) => {
+    let settled = false;
+    const finish = () => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      const idx = queue.indexOf(finish);
+      if (idx !== -1) queue.splice(idx, 1);
+      signal?.removeEventListener('abort', finish);
+      resolve();
+    };
+    const timer = setTimeout(finish, Math.max(10, timeoutMs));
+    timer.unref?.();
+    queue.push(finish);
+    signal?.addEventListener('abort', finish, { once: true });
+  });
 }
 
 // Sliding 60s window for connection test rate limiting per user
@@ -163,10 +456,21 @@ export function assertConnectionTestRateLimit(
 
 export function resetInMemoryUsageGuardrailsForTests(userId?: string): void {
   if (userId) {
-    activeConcurrencyByUser.delete(userId);
+    const st = concurrencyStateByUser.get(userId);
+    if (st?.rateLimitTimer) {
+      clearTimeout(st.rateLimitTimer);
+    }
+    st?.activeBackgroundPreemptors.clear();
+    concurrencyStateByUser.delete(userId);
     connectionTestTimestamps.delete(userId);
   } else {
-    activeConcurrencyByUser.clear();
+    for (const st of concurrencyStateByUser.values()) {
+      if (st.rateLimitTimer) {
+        clearTimeout(st.rateLimitTimer);
+      }
+      st.activeBackgroundPreemptors.clear();
+    }
+    concurrencyStateByUser.clear();
     connectionTestTimestamps.clear();
   }
 }

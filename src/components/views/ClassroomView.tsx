@@ -1,5 +1,6 @@
-import { useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import {
+  AlertTriangle,
   ArrowLeft,
   ArrowRight,
   BookOpen,
@@ -9,6 +10,7 @@ import {
   CheckCircle2,
   ChevronDown,
   Circle,
+  Clock,
   Code2,
   Columns2,
   ExternalLink,
@@ -19,14 +21,17 @@ import {
   Lock,
   PanelRightClose,
   PanelRightOpen,
+  RotateCcw,
   Sparkles,
   X,
 } from 'lucide-react';
 import type {
   AdaptiveExplanationResponse,
+  EnrichmentErrorCategory,
   ExplanationRequestMode,
   Lesson,
   OrchestratorRecommendation,
+  PathEnrichmentStatusResponse,
   PracticeAttemptRecord,
   PracticeMode,
   PracticeSessionPublic,
@@ -36,6 +41,12 @@ import type {
   WorkspaceSnapshot,
 } from '../../../shared/types';
 import { ApiRequestError, apiClient } from '../../services/apiClient';
+import {
+  formatEnrichmentAttemptDetail,
+  formatEnrichmentFailureBanner,
+  shouldAutoPrioritizeLesson,
+  shouldPollEnrichmentStatus,
+} from '../../utils/classroomEnrichment';
 import { buildAdaptiveExplanationRequest } from '../../utils/adaptiveExplanationUi';
 import {
   extractStarterCodeAndCleanPrompt,
@@ -135,6 +146,19 @@ export function ClassroomView({
   const [isDraggingSplit, setIsDraggingSplit] = useState(false);
   const [readProgress, setReadProgress] = useState(0);
   const [preparingLesson, setPreparingLesson] = useState(false);
+  const [enrichmentStatus, setEnrichmentStatus] =
+    useState<PathEnrichmentStatusResponse | null>(null);
+  const [enrichmentFailuresByLesson, setEnrichmentFailuresByLesson] = useState<
+    Record<
+      string,
+      {
+        message: string;
+        category?: EnrichmentErrorCategory | null;
+        code?: string | null;
+      }
+    >
+  >({});
+  const [retryingLessonId, setRetryingLessonId] = useState<string | null>(null);
   const [simplifyingLesson, setSimplifyingLesson] = useState(false);
   const [explanationMode, setExplanationMode] = useState<LessonExplanationMode>('original');
   const [togglingComplete, setTogglingComplete] = useState(false);
@@ -183,38 +207,139 @@ export function ClassroomView({
   const splitContainerRef = useRef<HTMLDivElement | null>(null);
   const lastIntentKeyRef = useRef<number | null>(null);
   const autoExpandedLessonIdsRef = useRef<Set<string>>(new Set());
+  const localFailedLessonIdsRef = useRef<Set<string>>(new Set());
+  const refreshedReadyIdsRef = useRef<Set<string>>(new Set());
   const practiceLoadSeqRef = useRef(0);
 
   useEffect(() => {
     setExplanationMode('original');
   }, [activeLesson?.id]);
 
-  // Automatically expand outline-only (JIT) lessons once on first Classroom visit
+  // Seed already-enriched lessons into refreshedReadyIdsRef so opening Classroom doesn't extra-refresh
   useEffect(() => {
+    if (!activePath?.id) {
+      setEnrichmentStatus(null);
+      return;
+    }
+    for (const ms of activePath.milestones) {
+      for (const m of ms.modules) {
+        for (const l of m.lessons) {
+          if (l.generatedByModel !== 'outline_pending_expansion') {
+            refreshedReadyIdsRef.current.add(l.id);
+          }
+        }
+      }
+    }
+  }, [activePath?.id, activePath?.updatedAt]);
+
+  // Fetch queue preparation status for the active path & poll only while background jobs remain active
+  useEffect(() => {
+    if (!activePath?.id) return;
+    const pathId = activePath.id;
+    let cancelled = false;
+
+    const refreshQueueStatus = async () => {
+      try {
+        const nextStatus = await apiClient.getPathEnrichmentStatus(pathId);
+        if (cancelled) return;
+        setEnrichmentStatus(nextStatus);
+
+        const activeLesId = activeLesson?.id;
+        const activeIsPending =
+          activeLesson?.generatedByModel === 'outline_pending_expansion';
+        let anyNewReady = false;
+        let activeJustReady = false;
+        for (const [lid, item] of Object.entries(nextStatus.lessons)) {
+          if (item.state === 'ready' && !refreshedReadyIdsRef.current.has(lid)) {
+            refreshedReadyIdsRef.current.add(lid);
+            anyNewReady = true;
+            if (lid === activeLesId && activeIsPending) {
+              activeJustReady = true;
+            }
+          }
+          if (item.state === 'failed') {
+            localFailedLessonIdsRef.current.add(lid);
+          }
+        }
+
+        if (anyNewReady) {
+          await onWorkspaceRefresh();
+          if (!cancelled && activeJustReady) {
+            setPracticeReloadTick((t) => t + 1);
+          }
+        }
+      } catch {
+        // Status polling must never break active Classroom reading/editing
+      }
+    };
+
+    void refreshQueueStatus();
+    const shouldPoll =
+      shouldPollEnrichmentStatus(enrichmentStatus) ||
+      activeLesson?.generatedByModel === 'outline_pending_expansion';
+    if (!shouldPoll) {
+      return () => {
+        cancelled = true;
+      };
+    }
+
+    const timer = window.setInterval(() => {
+      void refreshQueueStatus();
+    }, 2500);
+    return () => {
+      cancelled = true;
+      window.clearInterval(timer);
+    };
+  }, [
+    activePath?.id,
+    activeLesson?.id,
+    activeLesson?.generatedByModel,
+    enrichmentStatus?.counts.processing,
+    enrichmentStatus?.counts.queued,
+    onWorkspaceRefresh,
+  ]);
+
+  // Prioritize an opened outline-only lesson ONCE (never auto-retry on failure or re-render)
+  useEffect(() => {
+    const statusLoadedForPath = Boolean(
+      activePath?.id && enrichmentStatus?.learningPathId === activePath.id
+    );
+    const statusItem = activeLesson?.id
+      ? enrichmentStatus?.lessons[activeLesson.id]
+      : undefined;
+
     if (
       !activePath?.id ||
       !activeMod?.id ||
       !activeLesson?.id ||
-      activeLesson.generatedByModel !== 'outline_pending_expansion' ||
-      autoExpandedLessonIdsRef.current.has(activeLesson.id)
+      !shouldAutoPrioritizeLesson({
+        lesson: activeLesson,
+        statusLoadedForPath,
+        statusItem,
+        alreadyAttemptedIds: autoExpandedLessonIdsRef.current,
+        localFailedLessonIds: localFailedLessonIdsRef.current,
+      })
     ) {
       return;
     }
 
     let cancelled = false;
+    const targetPathId = activePath.id;
+    const targetModId = activeMod.id;
     const targetLessonId = activeLesson.id;
-    const enrichKey = `${activePath.id}:${activeMod.id}:${targetLessonId}`;
+    const enrichKey = `${targetPathId}:${targetModId}:${targetLessonId}:prioritize`;
+
+    // Record attempt BEFORE issuing the request so failures never loop on re-render/refresh
+    autoExpandedLessonIdsRef.current.add(targetLessonId);
     setPreparingLesson(true);
     setErrorMsg(null);
 
     let reqPromise = inFlightLessonEnrichments.get(enrichKey);
     if (!reqPromise) {
       reqPromise = apiClient
-        .enrichLesson({
-          pathId: activePath.id,
-          moduleId: activeMod.id,
+        .prioritizeLessonEnrichment(targetPathId, {
+          moduleId: targetModId,
           lessonId: targetLessonId,
-          mode: 'standard',
         })
         .finally(() => {
           inFlightLessonEnrichments.delete(enrichKey);
@@ -223,19 +348,39 @@ export function ClassroomView({
     }
 
     reqPromise
-      .then(async () => {
-        autoExpandedLessonIdsRef.current.add(targetLessonId);
-        await onWorkspaceRefresh();
-        if (!cancelled) {
-          setPracticeReloadTick((t) => t + 1);
+      .then((res) => {
+        if (cancelled) return;
+        const typed = res as { status: PathEnrichmentStatusResponse };
+        if (typed?.status) {
+          setEnrichmentStatus(typed.status);
+          const item = typed.status.lessons[targetLessonId];
+          if (item?.state === 'failed') {
+            localFailedLessonIdsRef.current.add(targetLessonId);
+            setEnrichmentFailuresByLesson((prev) => ({
+              ...prev,
+              [targetLessonId]: {
+                message:
+                  item.errorMessage || 'Could not prepare lesson content.',
+                category: item.errorCategory,
+                code: item.errorCode,
+              },
+            }));
+          }
         }
       })
       .catch((err) => {
-        if (!cancelled) {
-          setErrorMsg(
-            err instanceof Error ? err.message : 'Could not prepare lesson content.'
-          );
-        }
+        if (cancelled) return;
+        localFailedLessonIdsRef.current.add(targetLessonId);
+        const apiErr = err instanceof ApiRequestError ? err : null;
+        setEnrichmentFailuresByLesson((prev) => ({
+          ...prev,
+          [targetLessonId]: {
+            message:
+              err instanceof Error ? err.message : 'Could not prepare lesson content.',
+            category: apiErr?.errorCategory ?? null,
+            code: apiErr?.code ?? null,
+          },
+        }));
       })
       .finally(() => {
         if (!cancelled) {
@@ -249,10 +394,47 @@ export function ClassroomView({
   }, [
     activePath?.id,
     activeMod?.id,
-    activeLesson?.id,
-    activeLesson?.generatedByModel,
-    onWorkspaceRefresh,
+    activeLesson,
+    enrichmentStatus,
   ]);
+
+  const handleExplicitRetryEnrichment = useCallback(async () => {
+    if (!activePath?.id || !activeMod?.id || !activeLesson?.id) return;
+    const targetLessonId = activeLesson.id;
+    setRetryingLessonId(targetLessonId);
+    setErrorMsg(null);
+    localFailedLessonIdsRef.current.delete(targetLessonId);
+    setEnrichmentFailuresByLesson((prev) => {
+      const next = { ...prev };
+      delete next[targetLessonId];
+      return next;
+    });
+    try {
+      const res = await apiClient.retryLessonEnrichment(activePath.id, {
+        moduleId: activeMod.id,
+        lessonId: targetLessonId,
+      });
+      setEnrichmentStatus(res.status);
+      if (res.status.lessons[targetLessonId]?.state === 'ready') {
+        await onWorkspaceRefresh();
+        setPracticeReloadTick((t) => t + 1);
+      }
+    } catch (err) {
+      localFailedLessonIdsRef.current.add(targetLessonId);
+      const apiErr = err instanceof ApiRequestError ? err : null;
+      setEnrichmentFailuresByLesson((prev) => ({
+        ...prev,
+        [targetLessonId]: {
+          message:
+            err instanceof Error ? err.message : 'Retry request failed.',
+          category: apiErr?.errorCategory ?? null,
+          code: apiErr?.code ?? null,
+        },
+      }));
+    } finally {
+      setRetryingLessonId(null);
+    }
+  }, [activePath?.id, activeMod?.id, activeLesson?.id, onWorkspaceRefresh]);
 
   useEffect(() => {
     setErrorMsg(null);
@@ -647,13 +829,43 @@ export function ClassroomView({
   };
 
   const renderExplanationModeControl = () => {
+    const activeStatusItem = enrichmentStatus?.lessons[activeLesson.id];
+    const activeFailure =
+      activeStatusItem?.state === 'failed'
+        ? {
+            message: activeStatusItem.errorMessage,
+            category: activeStatusItem.errorCategory,
+            code: activeStatusItem.errorCode,
+          }
+        : enrichmentFailuresByLesson[activeLesson.id];
+
+    if (
+      activeLesson.generatedByModel === 'outline_pending_expansion' &&
+      activeFailure
+    ) {
+      return (
+        <span className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full border border-red-400/30 bg-red-500/10 text-[11px] font-medium text-red-200 whitespace-nowrap">
+          <AlertTriangle className="w-3 h-3" />
+          <span>Preparation failed</span>
+        </span>
+      );
+    }
+
     const isStubPending =
       preparingLesson || activeLesson.generatedByModel === 'outline_pending_expansion';
     if (isStubPending) {
+      const queueLabel =
+        activeStatusItem?.state === 'queued'
+          ? 'Waiting in queue...'
+          : 'Being prepared...';
       return (
         <span className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full border border-cyan-400/20 bg-cyan-500/8 text-[11px] font-medium text-cyan-200 whitespace-nowrap">
-          <Loader2 className="w-3 h-3 animate-spin" />
-          <span>Building lesson...</span>
+          {activeStatusItem?.state === 'queued' ? (
+            <Clock className="w-3 h-3 text-amber-300" />
+          ) : (
+            <Loader2 className="w-3 h-3 animate-spin" />
+          )}
+          <span>{queueLabel}</span>
         </span>
       );
     }
@@ -1504,6 +1716,71 @@ export function ClassroomView({
     </div>
   );
 
+  const renderActiveEnrichmentFailureCard = () => {
+    const activeStatusItem = enrichmentStatus?.lessons[activeLesson.id];
+    const activeFailure =
+      activeStatusItem?.state === 'failed'
+        ? {
+            message: activeStatusItem.errorMessage,
+            category: activeStatusItem.errorCategory,
+            code: activeStatusItem.errorCode,
+          }
+        : enrichmentFailuresByLesson[activeLesson.id];
+    if (
+      activeLesson.generatedByModel !== 'outline_pending_expansion' ||
+      !activeFailure
+    ) {
+      return null;
+    }
+    const failureInfo = formatEnrichmentFailureBanner({
+      errorMessage: activeFailure.message,
+      errorCategory: activeFailure.category,
+      errorCode: activeFailure.code,
+    });
+    const isRetrying = retryingLessonId === activeLesson.id;
+    return (
+      <div
+        data-testid="lesson-enrichment-failed"
+        role="alert"
+        className="p-4 rounded-xl border border-red-500/30 bg-red-500/8 space-y-3"
+      >
+        <div className="flex items-start justify-between gap-3">
+          <div className="space-y-1">
+            <div className="flex items-center gap-2">
+              <AlertTriangle className="w-4 h-4 text-red-400 shrink-0" />
+              <span className="text-sm font-semibold text-red-100">
+                {failureInfo.title}
+              </span>
+              <span className="px-2 py-0.5 rounded-full bg-red-500/20 border border-red-400/30 text-[10px] font-medium text-red-200">
+                {failureInfo.badge}
+              </span>
+            </div>
+            <p className="text-xs text-red-200/90 leading-relaxed">
+              {failureInfo.detail}
+            </p>
+          </div>
+          <button
+            type="button"
+            data-testid="retry-lesson-enrichment-btn"
+            onClick={() => void handleExplicitRetryEnrichment()}
+            disabled={isRetrying}
+            className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-red-500/20 hover:bg-red-500/30 border border-red-400/40 text-xs font-medium text-red-100 transition-colors shrink-0 disabled:opacity-50"
+          >
+            {isRetrying ? (
+              <Loader2 className="w-3.5 h-3.5 animate-spin" />
+            ) : (
+              <RotateCcw className="w-3.5 h-3.5" />
+            )}
+            <span>{isRetrying ? 'Retrying...' : 'Retry'}</span>
+          </button>
+        </div>
+        <p className="text-[11px] text-slate-400">
+          You can continue reading other lessons, practicing completed lessons, or asking AI Tutor without waiting.
+        </p>
+      </div>
+    );
+  };
+
   const renderDometrainInstructions = () => {
     const lessonExercise0 = activeLesson.exercises[0];
     const activeExercise = practiceSession?.currentExercise ?? null;
@@ -1568,17 +1845,44 @@ export function ClassroomView({
       ...(presentation.hasDiagram ? ['Flow Diagram'] : []),
     ];
 
-    if (
-      preparingLesson &&
-      activeLesson.generatedByModel === 'outline_pending_expansion'
-    ) {
+    const activeStatusItem = enrichmentStatus?.lessons[activeLesson.id];
+    const activeFailure =
+      activeStatusItem?.state === 'failed'
+        ? {
+            message: activeStatusItem.errorMessage,
+            category: activeStatusItem.errorCategory,
+            code: activeStatusItem.errorCode,
+          }
+        : enrichmentFailuresByLesson[activeLesson.id];
+
+    if (activeLesson.generatedByModel === 'outline_pending_expansion') {
+      const failureCard = renderActiveEnrichmentFailureCard();
+      if (failureCard) {
+        return failureCard;
+      }
+
+      const prepMessage =
+        activeStatusItem?.state === 'queued'
+          ? 'Waiting in queue — prioritized next once the current lesson finishes preparing...'
+          : 'Being prepared — generating lesson guide, progressive examples, and challenge...';
+      const retryDetail = formatEnrichmentAttemptDetail(activeStatusItem);
+
       return (
         <div className="space-y-5 animate-pulse" data-testid="lesson-preparing-skeleton">
-          <div className="p-3.5 rounded-lg border border-cyan-400/25 bg-cyan-500/8 flex items-center gap-2.5 text-xs text-cyan-100">
-            <Loader2 className="w-4 h-4 animate-spin text-cyan-400 shrink-0" />
-            <span>
-              Building lesson guide, progressive code examples, and challenge...
-            </span>
+          <div className="p-3.5 rounded-lg border border-cyan-400/25 bg-cyan-500/8 flex items-start gap-2.5 text-xs text-cyan-100">
+            {activeStatusItem?.state === 'queued' ? (
+              <Clock className="w-4 h-4 text-amber-300 shrink-0 mt-0.5" />
+            ) : (
+              <Loader2 className="w-4 h-4 animate-spin text-cyan-400 shrink-0 mt-0.5" />
+            )}
+            <div className="space-y-1 min-w-0">
+              <div>{prepMessage}</div>
+              {retryDetail && (
+                <div className="text-[11px] text-cyan-200/75 leading-snug">
+                  {retryDetail}
+                </div>
+              )}
+            </div>
           </div>
           <div className="space-y-3">
             <div className="h-6 w-2/3 rounded bg-white/8" />
@@ -1989,6 +2293,13 @@ export function ClassroomView({
                         const done = workspace.progressRecords.some(
                           (r) => r.lessonId === les.id && r.completed
                         );
+                        const prepItem = enrichmentStatus?.lessons[les.id];
+                        const prepState =
+                          les.generatedByModel !== 'outline_pending_expansion'
+                            ? 'ready'
+                            : enrichmentFailuresByLesson[les.id]
+                              ? 'failed'
+                              : prepItem?.state ?? 'not_queued';
                         return (
                           <button
                             key={les.id}
@@ -2020,7 +2331,34 @@ export function ClassroomView({
                             ) : (
                               <Circle className="w-3.5 h-3.5 text-slate-500 shrink-0" />
                             )}
-                            <span className="truncate">{les.title}</span>
+                            <span className="truncate flex-1">{les.title}</span>
+                            {!done && !modGate && prepState === 'processing' && (
+                              <span
+                                data-testid="outline-status-processing"
+                                title="Being prepared"
+                                className="inline-flex items-center gap-1 text-[10px] text-cyan-300 shrink-0"
+                              >
+                                <Loader2 className="w-3 h-3 animate-spin" />
+                              </span>
+                            )}
+                            {!done && !modGate && prepState === 'queued' && (
+                              <span
+                                data-testid="outline-status-queued"
+                                title="Waiting in queue"
+                                className="inline-flex items-center gap-1 text-[10px] text-slate-400 shrink-0"
+                              >
+                                <Clock className="w-3 h-3 text-amber-300/80" />
+                              </span>
+                            )}
+                            {!done && !modGate && prepState === 'failed' && (
+                              <span
+                                data-testid="outline-status-failed"
+                                title="Preparation failed — click to retry"
+                                className="inline-flex items-center gap-1 text-[10px] text-red-400 shrink-0"
+                              >
+                                <AlertTriangle className="w-3 h-3" />
+                              </span>
+                            )}
                           </button>
                         );
                       })}
@@ -2534,15 +2872,20 @@ export function ClassroomView({
                 </div>
               )}
 
-              {preparingLesson &&
-                activeLesson.generatedByModel === 'outline_pending_expansion' && (
+              {renderActiveEnrichmentFailureCard()}
+
+              {activeLesson.generatedByModel === 'outline_pending_expansion' &&
+                !enrichmentFailuresByLesson[activeLesson.id] &&
+                enrichmentStatus?.lessons[activeLesson.id]?.state !== 'failed' && (
                   <div
                     role="status"
                     className="p-3.5 rounded-lg border border-cyan-400/25 bg-cyan-500/8 flex items-center gap-2.5 text-xs text-cyan-100"
                   >
                     <Loader2 className="w-4 h-4 animate-spin text-cyan-400 shrink-0" />
                     <span>
-                      Building lesson guide, progressive code examples, and challenge...
+                      {enrichmentStatus?.lessons[activeLesson.id]?.state === 'queued'
+                        ? 'Waiting in queue — prioritized next once the current lesson finishes preparing...'
+                        : 'Being prepared — generating lesson guide, progressive examples, and challenge...'}
                     </span>
                   </div>
                 )}

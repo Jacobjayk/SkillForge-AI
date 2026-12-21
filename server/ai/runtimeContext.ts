@@ -5,8 +5,11 @@ import type { AIProviderAdapter } from './providers/types';
 
 export type UsageRecordInput = Omit<AIUsageRecord, 'id' | 'userId' | 'createdAt'>;
 
+export type AIUsagePriority = 'interactive' | 'background';
+
 export interface ActiveAIUsageHooks {
   taskType: AIUsageTaskType;
+  priority?: AIUsagePriority;
   acquireGuardrail: () => Promise<() => void>;
   recordUsage: (entry: UsageRecordInput) => Promise<void>;
 }

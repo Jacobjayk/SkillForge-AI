@@ -30,6 +30,8 @@ import type {
   LearnerProgressRecord,
   LearningGoal,
   LearningPath,
+  LessonEnrichmentJob,
+  LessonEnrichmentJobStatus,
   MisconceptionLifecycleStage,
   PersistedKnowledgeNode,
   PersistedMisconceptionRecord,
@@ -656,6 +658,9 @@ export class FirestoreLearningRepository implements LearningRepository {
       );
       db.retentionRevisionSessions = (db.retentionRevisionSessions ?? []).filter(
         (s) => s.learningPathId !== pathId
+      );
+      db.lessonEnrichmentJobs = (db.lessonEnrichmentJobs ?? []).filter(
+        (j) => j.learningPathId !== pathId
       );
 
       if (tx.delete) {
@@ -2745,6 +2750,107 @@ export class FirestoreLearningRepository implements LearningRepository {
       });
       state.aiUsageQuota = next;
       return next;
+    });
+  }
+
+  async listLessonEnrichmentJobs(filter?: {
+    learningPathId?: string;
+    lessonId?: string;
+    statuses?: LessonEnrichmentJobStatus[];
+  }): Promise<LessonEnrichmentJob[]> {
+    const state = await this.ensureState();
+    let jobs = [...(state.lessonEnrichmentJobs ?? [])].filter(
+      (j) => j.userId === this.userId
+    );
+    if (filter?.learningPathId) {
+      jobs = jobs.filter((j) => j.learningPathId === filter.learningPathId);
+    }
+    if (filter?.lessonId) {
+      jobs = jobs.filter((j) => j.lessonId === filter.lessonId);
+    }
+    if (filter?.statuses && filter.statuses.length > 0) {
+      const allowed = new Set(filter.statuses);
+      jobs = jobs.filter((j) => allowed.has(j.status));
+    }
+    return jobs.sort(
+      (a, b) =>
+        b.priority - a.priority ||
+        a.createdAt.localeCompare(b.createdAt) ||
+        a.id.localeCompare(b.id)
+    );
+  }
+
+  async upsertLessonEnrichmentJob(
+    job: LessonEnrichmentJob
+  ): Promise<LessonEnrichmentJob> {
+    return this.mutate((state) => {
+      state.lessonEnrichmentJobs ??= [];
+      const idx = state.lessonEnrichmentJobs.findIndex(
+        (j) =>
+          j.userId === this.userId &&
+          (j.id === job.id ||
+            (j.learningPathId === job.learningPathId &&
+              j.lessonId === job.lessonId))
+      );
+      if (idx === -1) {
+        const saved: LessonEnrichmentJob = { ...job, userId: this.userId };
+        state.lessonEnrichmentJobs.push(saved);
+        return saved;
+      }
+      const existing = state.lessonEnrichmentJobs[idx];
+      const saved: LessonEnrichmentJob = {
+        ...job,
+        id: existing.id,
+        userId: existing.userId,
+        createdAt: existing.createdAt,
+      };
+      state.lessonEnrichmentJobs[idx] = saved;
+      return saved;
+    });
+  }
+
+  async updateLessonEnrichmentJob(
+    jobId: string,
+    updater: (existing: LessonEnrichmentJob) => LessonEnrichmentJob
+  ): Promise<LessonEnrichmentJob | null> {
+    return this.mutate((state) => {
+      state.lessonEnrichmentJobs ??= [];
+      const idx = state.lessonEnrichmentJobs.findIndex(
+        (j) => j.id === jobId && j.userId === this.userId
+      );
+      if (idx === -1) return null;
+      const next = updater(state.lessonEnrichmentJobs[idx]);
+      state.lessonEnrichmentJobs[idx] = next;
+      return next;
+    });
+  }
+
+  async cancelLessonEnrichmentJobsForPath(
+    learningPathId: string,
+    reason = 'Curriculum changed or removed.'
+  ): Promise<number> {
+    return this.mutate((state) => {
+      state.lessonEnrichmentJobs ??= [];
+      const now = new Date().toISOString();
+      let count = 0;
+      state.lessonEnrichmentJobs = state.lessonEnrichmentJobs.map((job) => {
+        if (
+          job.learningPathId === learningPathId &&
+          (job.status === 'pending' || job.status === 'processing')
+        ) {
+          count += 1;
+          return {
+            ...job,
+            status: 'cancelled',
+            nextRetryAt: null,
+            lastError: reason,
+            cancelledAt: now,
+            updatedAt: now,
+          };
+        }
+        return job;
+      });
+      return count;
     });
   }
 

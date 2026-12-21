@@ -5,7 +5,11 @@ import type {
   AIProviderType,
   AIUsageStatus,
 } from '../../shared/types';
-import { AIProviderError, redactSecretText } from './providers/errors';
+import {
+  AIProviderError,
+  redactSecretText,
+  resolveEffectiveTimeoutMs,
+} from './providers/errors';
 import type { AIProviderAdapter, AIRequest, AIResponse } from './providers/types';
 import { getActiveAIUsageHooks } from './runtimeContext';
 
@@ -336,7 +340,10 @@ export class FallbackChainAdapter implements AIProviderAdapter {
         const res = await member.adapter.generate({
           ...request,
           model: member.adapter.model,
-          timeoutMs: Math.min(request.timeoutMs ?? remainingMs, remainingMs),
+          timeoutMs: Math.min(
+            resolveEffectiveTimeoutMs(request.timeoutMs, remainingMs),
+            remainingMs
+          ),
         });
 
         recordCircuitBreakerSuccess(this.userId, member.configKey);

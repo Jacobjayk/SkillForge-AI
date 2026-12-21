@@ -5,6 +5,9 @@ import 'dotenv/config';
 import express from 'express';
 import path from 'path';
 import { createServer as createViteServer } from 'vite';
+import { getSharedLessonEnrichmentQueueManager } from './server/ai/services/lessonEnrichmentQueue';
+import { resolveRepositoryForLearner } from './server/data/repositoryFactory';
+import { isProductionEnvironment } from './server/middleware/auth';
 import { apiRouter } from './server/routes/api';
 
 function resolvePort(): number {
@@ -63,6 +66,24 @@ async function startServer() {
 
   app.listen(PORT, '0.0.0.0', () => {
     console.log(`SkillForge AI server listening on http://localhost:${PORT}`);
+    // Recover persisted background lesson enrichment jobs on startup even if
+    // no browser client immediately opens Classroom.
+    if (!isProductionEnvironment(process.env)) {
+      try {
+        const defaultRepo = resolveRepositoryForLearner(undefined, process.env);
+        void defaultRepo
+          .getSnapshot()
+          .then((snap) =>
+            getSharedLessonEnrichmentQueueManager().ensureRecovered(
+              snap.user.id || 'user-primary',
+              defaultRepo
+            )
+          )
+          .catch(() => undefined);
+      } catch {
+        // Ignore if production persistence rejects unauthenticated default repo
+      }
+    }
   });
 }
 

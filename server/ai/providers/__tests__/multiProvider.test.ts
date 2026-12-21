@@ -17,8 +17,11 @@ import {
   AIProviderError,
   assertSafeEndpointDns,
   isPrivateOrDisallowedIp,
+  resolveEffectiveTimeoutMs,
   validateCustomEndpointUrl,
 } from '../errors';
+import { GeminiProviderAdapter } from '../geminiAdapter';
+import { FallbackChainAdapter } from '../../fallbackChain';
 import {
   createCompatClientFromAdapter,
   createProviderAdapter,
@@ -846,4 +849,212 @@ test('OpenAIAdapter shrinks max_tokens on HTTP 413 TPM ceiling errors and surfac
       err.code === 'RATE_LIMITED' &&
       err.retryable === true
   );
+});
+
+test('createCompatClientFromAdapter forwards config.timeoutMs to adapter.generate', async () => {
+  const seenTimeouts: Array<number | undefined> = [];
+  const fakeAdapter = {
+    provider: 'openai' as const,
+    model: 'mock-model',
+    getCapabilities: () => ({
+      structuredOutputs: true,
+      toolCalling: false,
+      streaming: false,
+      imageInputs: false,
+      webSearchGrounding: false,
+      reasoningControl: false,
+    }),
+    testConnection: async () => ({
+      ok: true,
+      provider: 'openai' as const,
+      model: 'mock-model',
+      latencyMs: 1,
+      message: 'ok',
+      capabilities: {
+        structuredOutputs: true,
+        toolCalling: false,
+        streaming: false,
+        imageInputs: false,
+        webSearchGrounding: false,
+        reasoningControl: false,
+      },
+    }),
+    generate: async (req: { timeoutMs?: number }) => {
+      seenTimeouts.push(req.timeoutMs);
+      return {
+        provider: 'openai' as const,
+        model: 'mock-model',
+        text: '{"ok":true}',
+      };
+    },
+  };
+
+  const client = createCompatClientFromAdapter(fakeAdapter);
+  await client.models.generateContent({
+    model: 'mock-model',
+    contents: 'Hello',
+    config: { timeoutMs: 55_000 },
+  });
+  await client.models.generateContent({
+    model: 'mock-model',
+    contents: 'Default timeout',
+    config: {},
+  });
+  await client.models.generateContent({
+    model: 'mock-model',
+    contents: 'Invalid timeout',
+    config: { timeoutMs: -10 },
+  });
+
+  assert.deepEqual(seenTimeouts, [55_000, undefined, undefined]);
+});
+
+test('All provider adapters and FallbackChainAdapter enforce valid timeoutMs and fall back safely on invalid values', async () => {
+  // Helper sanity check
+  assert.equal(resolveEffectiveTimeoutMs(undefined, 90_000), 90_000);
+  assert.equal(resolveEffectiveTimeoutMs(0, 90_000), 90_000);
+  assert.equal(resolveEffectiveTimeoutMs(-5, 90_000), 90_000);
+  assert.equal(resolveEffectiveTimeoutMs(Number.NaN, 90_000), 90_000);
+  assert.equal(resolveEffectiveTimeoutMs(12_345.9, 90_000), 12_345);
+
+  // OpenAI, OpenRouter, OpenAI-compatible, and Anthropic all time out accurately on positive timeoutMs
+  // and safely fall back to 90_000 on 0 / -5 / NaN.
+  const hangingFetch: typeof fetch = (_url, init) =>
+    new Promise((_resolve, reject) => {
+      init?.signal?.addEventListener('abort', () => {
+        const err = new Error('aborted');
+        err.name = 'AbortError';
+        reject(err);
+      });
+    });
+
+  for (const adapter of [
+    createProviderAdapter(
+      { provider: 'openai', model: 'gpt-4o-mini', apiKey: 'sk-test-t-oai-1234' },
+      { fetchImpl: hangingFetch }
+    ),
+    createProviderAdapter(
+      { provider: 'openrouter', model: 'openai/gpt-4o-mini', apiKey: 'sk-or-v1-t-1234' },
+      { fetchImpl: hangingFetch }
+    ),
+    createProviderAdapter(
+      { provider: 'openai_compatible', model: 'llama3.1:8b', baseUrl: 'http://127.0.0.1:11434/v1' },
+      { fetchImpl: hangingFetch }
+    ),
+    createProviderAdapter(
+      { provider: 'anthropic', model: 'claude-3-5-sonnet-latest', apiKey: 'sk-ant-t-1234' },
+      { fetchImpl: hangingFetch }
+    ),
+  ]) {
+    await assert.rejects(
+      () => adapter.generate({ prompt: 'hang', timeoutMs: 25 }),
+      (err: unknown) =>
+        err instanceof AIProviderError &&
+        err.code === 'TIMEOUT' &&
+        err.statusCode === 504 &&
+        err.retryable === true &&
+        err.message.includes('25ms')
+    );
+  }
+
+  // Gemini adapter passes abortSignal + httpOptions.timeout, enforces positive timeout even if client ignores abortSignal,
+  // and falls back to 90_000 for 0 / -5 / NaN.
+  const seenGeminiConfigs: Array<Record<string, unknown>> = [];
+  const geminiMockClient = {
+    models: {
+      generateContent: async (params: { config?: Record<string, unknown> }) => {
+        const cfg = params.config ?? {};
+        seenGeminiConfigs.push(cfg);
+        return { text: '{"ok":true}' };
+      },
+    },
+  };
+  const geminiFast = new GeminiProviderAdapter({
+    apiKey: 'AIzaTestFakeKeyForTimeout123456',
+    model: 'gemini-2.5-flash',
+    client: geminiMockClient as unknown as import('@google/genai').GoogleGenAI,
+  });
+  await geminiFast.generate({ prompt: 'ok', timeoutMs: 12_000 });
+  await geminiFast.generate({ prompt: 'zero', timeoutMs: 0 });
+  await geminiFast.generate({ prompt: 'neg', timeoutMs: -5 });
+  await geminiFast.generate({ prompt: 'nan', timeoutMs: Number.NaN });
+
+  assert.equal((seenGeminiConfigs[0].httpOptions as { timeout?: number })?.timeout, 12_000);
+  assert.ok(seenGeminiConfigs[0].abortSignal instanceof AbortSignal);
+  assert.equal((seenGeminiConfigs[1].httpOptions as { timeout?: number })?.timeout, 90_000);
+  assert.equal((seenGeminiConfigs[2].httpOptions as { timeout?: number })?.timeout, 90_000);
+  assert.equal((seenGeminiConfigs[3].httpOptions as { timeout?: number })?.timeout, 90_000);
+
+  const geminiHanging = new GeminiProviderAdapter({
+    apiKey: 'AIzaTestFakeKeyForTimeout123456',
+    model: 'gemini-2.5-flash',
+    client: {
+      models: {
+        generateContent: () => new Promise(() => {}),
+      },
+    } as unknown as import('@google/genai').GoogleGenAI,
+  });
+  await assert.rejects(
+    () => geminiHanging.generate({ prompt: 'hang', timeoutMs: 25 }),
+    (err: unknown) =>
+      err instanceof AIProviderError &&
+      err.code === 'TIMEOUT' &&
+      err.statusCode === 504 &&
+      err.retryable === true &&
+      err.message.includes('25ms')
+  );
+
+  // FallbackChainAdapter falls back to remainingMs on 0 / -5 and clamps valid timeoutMs to remainingMs.
+  const chainTimeouts: Array<number | undefined> = [];
+  const chain = new FallbackChainAdapter({
+    userId: 'timeout-chain-user',
+    maxAttempts: 2,
+    totalDeadlineMs: 10_000,
+    cooldownMs: 5_000,
+    members: [
+      {
+        configKey: 'primary',
+        adapter: {
+          provider: 'openai',
+          model: 'm1',
+          getCapabilities: () => ({
+            structuredOutputs: true,
+            toolCalling: false,
+            streaming: false,
+            imageInputs: false,
+            webSearchGrounding: false,
+            reasoningControl: false,
+          }),
+          testConnection: async () => ({
+            ok: true,
+            provider: 'openai',
+            model: 'm1',
+            latencyMs: 1,
+            message: 'ok',
+            capabilities: {
+              structuredOutputs: true,
+              toolCalling: false,
+              streaming: false,
+              imageInputs: false,
+              webSearchGrounding: false,
+              reasoningControl: false,
+            },
+          }),
+          generate: async (req) => {
+            chainTimeouts.push(req.timeoutMs);
+            return { provider: 'openai', model: 'm1', text: '{"ok":true}' };
+          },
+        },
+      },
+    ],
+  });
+  await chain.generate({ prompt: 'valid', timeoutMs: 3_000 });
+  await chain.generate({ prompt: 'too-large', timeoutMs: 55_000 });
+  await chain.generate({ prompt: 'zero', timeoutMs: 0 });
+  await chain.generate({ prompt: 'neg', timeoutMs: -5 });
+
+  assert.equal(chainTimeouts[0], 3_000);
+  assert.ok(typeof chainTimeouts[1] === 'number' && chainTimeouts[1] > 0 && chainTimeouts[1] <= 10_000);
+  assert.ok(typeof chainTimeouts[2] === 'number' && chainTimeouts[2] > 0 && chainTimeouts[2] <= 10_000);
+  assert.ok(typeof chainTimeouts[3] === 'number' && chainTimeouts[3] > 0 && chainTimeouts[3] <= 10_000);
 });

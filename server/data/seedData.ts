@@ -16,6 +16,7 @@ import type {
   LearnerProgressRecord,
   LearningGoal,
   LearningPath,
+  LessonEnrichmentJob,
   AssessmentResult,
   PersistedKnowledgeNode,
   PersistedMisconceptionRecord,
@@ -58,6 +59,7 @@ export interface DatabaseState {
   retentionRevisionSessions?: RetentionRevisionSession[];
   aiUsageRecords?: AIUsageRecord[];
   aiUsageQuota?: AIUsageQuotaConfig;
+  lessonEnrichmentJobs?: LessonEnrichmentJob[];
 }
 
 export function isAutomatedTestRuntime(
@@ -127,6 +129,7 @@ export function createEmptyState(overrideUser?: Partial<User>): DatabaseState {
     humanReviewAuditEvents: [],
     retentionRevisionSessions: [],
     aiUsageRecords: [],
+    lessonEnrichmentJobs: [],
   };
 }
 
@@ -1104,5 +1107,6 @@ app.MapHealthChecks("/health/ready", new HealthCheckOptions
     adaptiveAssessmentSessions: [],
     humanReviews: [],
     humanReviewAuditEvents: [],
+    lessonEnrichmentJobs: [],
   };
 }

@@ -32,6 +32,8 @@ import type {
   LearnerProgressRecord,
   LearningGoal,
   LearningPath,
+  LessonEnrichmentJob,
+  LessonEnrichmentJobStatus,
   MisconceptionLifecycleStage,
   PersistedKnowledgeNode,
   PersistedMisconceptionRecord,
@@ -420,6 +422,22 @@ export interface LearningRepository {
   updateAIUsageQuota(
     patch: Partial<Omit<AIUsageQuotaConfig, 'updatedAt'>>
   ): Promise<AIUsageQuotaConfig>;
+  listLessonEnrichmentJobs(filter?: {
+    learningPathId?: string;
+    lessonId?: string;
+    statuses?: LessonEnrichmentJobStatus[];
+  }): Promise<LessonEnrichmentJob[]>;
+  upsertLessonEnrichmentJob(
+    job: LessonEnrichmentJob
+  ): Promise<LessonEnrichmentJob>;
+  updateLessonEnrichmentJob(
+    jobId: string,
+    updater: (existing: LessonEnrichmentJob) => LessonEnrichmentJob
+  ): Promise<LessonEnrichmentJob | null>;
+  cancelLessonEnrichmentJobsForPath(
+    learningPathId: string,
+    reason?: string
+  ): Promise<number>;
   resetToSeed(): Promise<WorkspaceSnapshot>;
 }
 
@@ -1209,6 +1227,9 @@ export class FileLearningRepository implements LearningRepository {
       );
       db.retentionRevisionSessions = (db.retentionRevisionSessions ?? []).filter(
         (s) => s.learningPathId !== pathId
+      );
+      db.lessonEnrichmentJobs = (db.lessonEnrichmentJobs ?? []).filter(
+        (j) => j.learningPathId !== pathId
       );
     });
 
@@ -3041,6 +3062,110 @@ export class FileLearningRepository implements LearningRepository {
     });
   }
 
+  async listLessonEnrichmentJobs(filter?: {
+    learningPathId?: string;
+    lessonId?: string;
+    statuses?: LessonEnrichmentJobStatus[];
+  }): Promise<LessonEnrichmentJob[]> {
+    const db = this.readStateFromFile(this.dbFile);
+    let jobs = [...(db.lessonEnrichmentJobs ?? [])].filter(
+      (j) => j.userId === db.user.id
+    );
+    if (filter?.learningPathId) {
+      jobs = jobs.filter((j) => j.learningPathId === filter.learningPathId);
+    }
+    if (filter?.lessonId) {
+      jobs = jobs.filter((j) => j.lessonId === filter.lessonId);
+    }
+    if (filter?.statuses && filter.statuses.length > 0) {
+      const allowed = new Set(filter.statuses);
+      jobs = jobs.filter((j) => allowed.has(j.status));
+    }
+    return jobs.sort(
+      (a, b) =>
+        b.priority - a.priority ||
+        a.createdAt.localeCompare(b.createdAt) ||
+        a.id.localeCompare(b.id)
+    );
+  }
+
+  async upsertLessonEnrichmentJob(
+    job: LessonEnrichmentJob
+  ): Promise<LessonEnrichmentJob> {
+    return this.mutate((db) => {
+      db.lessonEnrichmentJobs ??= [];
+      const idx = db.lessonEnrichmentJobs.findIndex(
+        (j) =>
+          j.userId === db.user.id &&
+          (j.id === job.id ||
+            (j.learningPathId === job.learningPathId &&
+              j.lessonId === job.lessonId))
+      );
+      if (idx === -1) {
+        const saved: LessonEnrichmentJob = {
+          ...job,
+          userId: db.user.id,
+        };
+        db.lessonEnrichmentJobs.push(saved);
+        return saved;
+      }
+      const existing = db.lessonEnrichmentJobs[idx];
+      const saved: LessonEnrichmentJob = {
+        ...job,
+        id: existing.id,
+        userId: existing.userId,
+        createdAt: existing.createdAt,
+      };
+      db.lessonEnrichmentJobs[idx] = saved;
+      return saved;
+    });
+  }
+
+  async updateLessonEnrichmentJob(
+    jobId: string,
+    updater: (existing: LessonEnrichmentJob) => LessonEnrichmentJob
+  ): Promise<LessonEnrichmentJob | null> {
+    return this.mutate((db) => {
+      db.lessonEnrichmentJobs ??= [];
+      const idx = db.lessonEnrichmentJobs.findIndex(
+        (j) => j.id === jobId && j.userId === db.user.id
+      );
+      if (idx === -1) return null;
+      const next = updater(db.lessonEnrichmentJobs[idx]);
+      db.lessonEnrichmentJobs[idx] = next;
+      return next;
+    });
+  }
+
+  async cancelLessonEnrichmentJobsForPath(
+    learningPathId: string,
+    reason = 'Curriculum changed or removed.'
+  ): Promise<number> {
+    return this.mutate((db) => {
+      db.lessonEnrichmentJobs ??= [];
+      const now = new Date().toISOString();
+      let count = 0;
+      db.lessonEnrichmentJobs = db.lessonEnrichmentJobs.map((job) => {
+        if (
+          job.learningPathId === learningPathId &&
+          (job.status === 'pending' || job.status === 'processing')
+        ) {
+          count += 1;
+          return {
+            ...job,
+            status: 'cancelled',
+            nextRetryAt: null,
+            lastError: reason,
+            cancelledAt: now,
+            updatedAt: now,
+          };
+        }
+        return job;
+      });
+      return count;
+    });
+  }
+
   async resetToSeed(): Promise<WorkspaceSnapshot> {
     let callerUid = 'user-primary';
     await this.mutate((db) => {
@@ -3059,6 +3184,7 @@ export class FileLearningRepository implements LearningRepository {
       db.retentionRevisionSessions = [];
       db.aiUsageRecords = [];
       db.aiUsageQuota = undefined;
+      db.lessonEnrichmentJobs = [];
     });
     if (this.isMultiUserFileMode()) {
       await enqueueFileMutation(this.sharedReviewStorePath(), async () => {

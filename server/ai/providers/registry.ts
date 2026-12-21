@@ -5,7 +5,8 @@ import type {
   AIUsageStatus,
 } from '../../../shared/types';
 import { calculateAIUsageCost } from '../pricingRegistry';
-import { getActiveAIUsageHooks } from '../runtimeContext';
+import { getActiveAIContext, getActiveAIUsageHooks } from '../runtimeContext';
+import { recordProviderRateLimitBackoff } from '../usageGuardrails';
 import type { GeminiClientLike } from '../validation';
 import {
   ANTHROPIC_CAPABILITIES,
@@ -392,6 +393,7 @@ export function createCompatClientFromAdapter(
 ): GeminiClientLike & {
   readonly activeProvider: AIProviderType;
   readonly activeModel: string;
+  readonly capabilities: AIProviderCapabilities;
   models: {
     generateContent: (
       params: Record<string, unknown>
@@ -401,6 +403,7 @@ export function createCompatClientFromAdapter(
   return {
     activeProvider: adapter.provider,
     activeModel: adapter.model,
+    capabilities: adapter.getCapabilities(),
     models: {
       generateContent: async (
         rawParams: Record<string, unknown>
@@ -472,6 +475,10 @@ export function createCompatClientFromAdapter(
           maxTokens:
             typeof cfg.maxOutputTokens === 'number' && Number.isFinite(cfg.maxOutputTokens)
               ? cfg.maxOutputTokens
+              : undefined,
+          timeoutMs:
+            typeof cfg.timeoutMs === 'number' && Number.isFinite(cfg.timeoutMs) && cfg.timeoutMs > 0
+              ? cfg.timeoutMs
               : undefined,
         };
 
@@ -571,6 +578,12 @@ export function createCompatClientFromAdapter(
           };
         } catch (err) {
           const latencyMs = Date.now() - t0;
+          if (err instanceof AIProviderError && err.code === 'RATE_LIMITED') {
+            const ctxUserId = getActiveAIContext()?.userId;
+            if (ctxUserId) {
+              recordProviderRateLimitBackoff(ctxUserId, err.retryAfterMs ?? 5_000);
+            }
+          }
           if (usageHooks) {
             const code =
               err instanceof AIProviderError ? err.code : 'UPSTREAM_ERROR';

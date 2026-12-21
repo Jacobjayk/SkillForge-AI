@@ -3835,3 +3835,82 @@ export interface AIBenchmarkPilotResponse {
   run: AIBenchmarkRun | null;
   dashboard: AIBenchmarkDashboardResponse;
 }
+
+// =============================================================================
+// Sequential Background Lesson Enrichment Queue & Status Contracts
+// =============================================================================
+
+export type EnrichmentErrorCategory =
+  | 'rate_limit'
+  | 'provider_error'
+  | 'invalid_structured_output'
+  | 'server_error';
+
+export type LessonEnrichmentJobStatus =
+  | 'pending'
+  | 'processing'
+  | 'completed'
+  | 'failed'
+  | 'cancelled';
+
+export type LessonPreparationState =
+  | 'ready'
+  | 'processing'
+  | 'queued'
+  | 'failed'
+  | 'not_queued';
+
+export interface LessonEnrichmentJob {
+  id: string;
+  userId: string;
+  learningPathId: string;
+  moduleId: string;
+  lessonId: string;
+  lessonTitle: string;
+  curriculumVersion: string;
+  status: LessonEnrichmentJobStatus;
+  priority: number;
+  attemptCount: number;
+  maxAttempts: number;
+  nextRetryAt: string | null;
+  lastError: string | null;
+  lastErrorCode: string | null;
+  lastErrorCategory: EnrichmentErrorCategory | null;
+  retryable: boolean;
+  startedAt: string | null;
+  completedAt: string | null;
+  cancelledAt: string | null;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface LessonEnrichmentStatusItem {
+  lessonId: string;
+  moduleId: string;
+  state: LessonPreparationState;
+  jobId?: string;
+  priority?: number;
+  attemptCount?: number;
+  maxAttempts?: number;
+  nextRetryAt?: string | null;
+  errorMessage?: string | null;
+  errorCategory?: EnrichmentErrorCategory | null;
+  errorCode?: string | null;
+  retryable?: boolean;
+  updatedAt?: string;
+}
+
+export interface PathEnrichmentStatusResponse {
+  learningPathId: string;
+  lookaheadCount: number;
+  activeJobId: string | null;
+  counts: {
+    ready: number;
+    processing: number;
+    queued: number;
+    failed: number;
+    notQueued: number;
+  };
+  lessons: Record<string, LessonEnrichmentStatusItem>;
+}
+

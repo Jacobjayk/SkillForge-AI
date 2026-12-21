@@ -1,6 +1,6 @@
 import dns from 'node:dns';
 import net from 'node:net';
-import type { AIProviderType } from '../../../shared/types';
+import type { AIProviderType, EnrichmentErrorCategory } from '../../../shared/types';
 
 export class GeminiServiceError extends Error {
   statusCode: number;
@@ -64,6 +64,7 @@ export function redactSecretText(
 export class AIProviderError extends GeminiServiceError {
   readonly provider?: AIProviderType;
   readonly retryable: boolean;
+  readonly retryAfterMs?: number;
 
   constructor(params: {
     message: string;
@@ -71,6 +72,7 @@ export class AIProviderError extends GeminiServiceError {
     code: AIErrorCode;
     provider?: AIProviderType;
     retryable?: boolean;
+    retryAfterMs?: number;
     secretsToRedact?: readonly (string | undefined)[];
   }) {
     super(
@@ -81,7 +83,50 @@ export class AIProviderError extends GeminiServiceError {
     this.name = 'AIProviderError';
     this.provider = params.provider;
     this.retryable = Boolean(params.retryable);
+    this.retryAfterMs =
+      typeof params.retryAfterMs === 'number' && Number.isFinite(params.retryAfterMs)
+        ? Math.max(0, Math.round(params.retryAfterMs))
+        : undefined;
   }
+}
+
+export function parseRetryAfterMs(
+  retryAfterHeader?: string | null,
+  bodyText?: string
+): number | undefined {
+  const clamp = (ms: number): number =>
+    Math.max(500, Math.min(120_000, Math.round(ms)));
+
+  if (retryAfterHeader && retryAfterHeader.trim()) {
+    const trimmed = retryAfterHeader.trim();
+    if (/^\d+(?:\.\d+)?$/.test(trimmed)) {
+      const sec = Number(trimmed);
+      if (Number.isFinite(sec) && sec > 0) return clamp(sec * 1000);
+    }
+    const parsedDate = Date.parse(trimmed);
+    if (Number.isFinite(parsedDate)) {
+      const delta = parsedDate - Date.now();
+      if (delta > 0) return clamp(delta);
+    }
+  }
+
+  if (bodyText) {
+    const secMatch =
+      /(?:reset after|try again in|retry after)\s*(\d+(?:\.\d+)?)\s*(ms|s|sec|seconds|m|min|minutes)?/i.exec(
+        bodyText
+      );
+    if (secMatch) {
+      const n = Number(secMatch[1]);
+      const unit = (secMatch[2] || 's').toLowerCase();
+      if (Number.isFinite(n) && n > 0) {
+        if (unit === 'ms') return clamp(n);
+        if (unit === 'm' || unit.startsWith('min')) return clamp(n * 60_000);
+        return clamp(n * 1000);
+      }
+    }
+  }
+
+  return undefined;
 }
 
 export function normalizeHttpProviderError(params: {
@@ -90,8 +135,10 @@ export function normalizeHttpProviderError(params: {
   bodyText: string;
   model?: string;
   apiKey?: string;
+  retryAfterHeader?: string | null;
 }): AIProviderError {
   const safeBody = redactSecretText(params.bodyText, [params.apiKey]).slice(0, 400);
+  const retryAfterMs = parseRetryAfterMs(params.retryAfterHeader, safeBody);
 
   if (params.status === 401 || params.status === 403) {
     return new AIProviderError({
@@ -109,6 +156,7 @@ export function normalizeHttpProviderError(params: {
       statusCode: 429,
       code: 'RATE_LIMITED',
       retryable: true,
+      retryAfterMs,
       message: `${params.provider} rate limit or quota exceeded (HTTP 429). Retry shortly or switch models in Settings.`,
     });
   }
@@ -122,6 +170,7 @@ export function normalizeHttpProviderError(params: {
       statusCode: 429,
       code: 'RATE_LIMITED',
       retryable: true,
+      retryAfterMs,
       message: `${params.provider} tokens-per-minute request limit exceeded (HTTP 413): ${safeBody}`,
     });
   }
@@ -390,3 +439,203 @@ export async function assertSafeEndpointDns(
     }
   }
 }
+
+export interface ClassifiedEnrichmentError {
+  category: EnrichmentErrorCategory;
+  code: string;
+  statusCode: number;
+  retryable: boolean;
+  retryAfterMs?: number;
+  message: string;
+}
+
+/**
+ * Classifies AI / validation / upstream errors into structured categories for
+ * queue retry policy and learner-facing diagnostics.
+ */
+export function classifyEnrichmentError(err: unknown): ClassifiedEnrichmentError {
+  const message = redactSecretText(
+    err instanceof Error ? err.message : String(err ?? 'Unexpected server error')
+  );
+
+  if (err instanceof AIProviderError) {
+    const code = err.code;
+    if (code === 'RATE_LIMITED') {
+      return {
+        category: 'rate_limit',
+        code,
+        statusCode: 429,
+        retryable: true,
+        retryAfterMs: err.retryAfterMs ?? parseRetryAfterMs(undefined, message),
+        message,
+      };
+    }
+    if (code === 'QUOTA_EXCEEDED') {
+      return {
+        category: 'rate_limit',
+        code,
+        statusCode: 429,
+        retryable: false,
+        message,
+      };
+    }
+    if (code === 'INVALID_JSON' || code === 'INVALID_AI_OUTPUT') {
+      return {
+        category: 'invalid_structured_output',
+        code,
+        statusCode: err.statusCode || 502,
+        retryable: false,
+        message,
+      };
+    }
+    if (code === 'EMPTY_RESPONSE') {
+      return {
+        category: 'invalid_structured_output',
+        code,
+        statusCode: err.statusCode || 502,
+        retryable: true,
+        message,
+      };
+    }
+    if (
+      code === 'MISSING_API_KEY' ||
+      code === 'INVALID_API_KEY' ||
+      code === 'MODEL_NOT_FOUND' ||
+      code === 'UNSUPPORTED_CAPABILITY' ||
+      code === 'INVALID_ENDPOINT' ||
+      code === 'PROVIDER_NOT_CONFIGURED'
+    ) {
+      return {
+        category: 'provider_error',
+        code,
+        statusCode: err.statusCode || 400,
+        retryable: false,
+        message,
+      };
+    }
+    return {
+      category: 'provider_error',
+      code,
+      statusCode: err.statusCode || 502,
+      retryable: err.retryable || code === 'TIMEOUT',
+      retryAfterMs: err.retryAfterMs ?? parseRetryAfterMs(undefined, message),
+      message,
+    };
+  }
+
+  if (err instanceof GeminiServiceError) {
+    const code = err.code || 'UPSTREAM_ERROR';
+    if (code === 'INVALID_JSON' || code === 'INVALID_AI_OUTPUT') {
+      return {
+        category: 'invalid_structured_output',
+        code,
+        statusCode: err.statusCode || 502,
+        retryable: false,
+        message,
+      };
+    }
+    if (code === 'RATE_LIMITED') {
+      return {
+        category: 'rate_limit',
+        code,
+        statusCode: 429,
+        retryable: true,
+        retryAfterMs: parseRetryAfterMs(undefined, message),
+        message,
+      };
+    }
+    if (code === 'QUOTA_EXCEEDED') {
+      return {
+        category: 'rate_limit',
+        code,
+        statusCode: 429,
+        retryable: false,
+        message,
+      };
+    }
+    if (
+      code === 'MISSING_API_KEY' ||
+      code === 'API_KEY_INVALID' ||
+      code === 'INVALID_API_KEY' ||
+      code === 'PROVIDER_NOT_CONFIGURED'
+    ) {
+      return {
+        category: 'provider_error',
+        code,
+        statusCode: err.statusCode || 403,
+        retryable: false,
+        message,
+      };
+    }
+    if (code === 'TIMEOUT' || code === 'UPSTREAM_ERROR') {
+      return {
+        category: 'provider_error',
+        code,
+        statusCode: err.statusCode || 502,
+        retryable: true,
+        retryAfterMs: parseRetryAfterMs(undefined, message),
+        message,
+      };
+    }
+    return {
+      category: 'server_error',
+      code,
+      statusCode: err.statusCode || 500,
+      retryable: false,
+      message,
+    };
+  }
+
+  const lower = message.toLowerCase();
+  if (lower.includes('429') || lower.includes('rate limit') || lower.includes('resource_exhausted')) {
+    return {
+      category: 'rate_limit',
+      code: 'RATE_LIMITED',
+      statusCode: 429,
+      retryable: true,
+      retryAfterMs: parseRetryAfterMs(undefined, message),
+      message,
+    };
+  }
+  if (
+    lower.includes('timeout') ||
+    lower.includes('etimedout') ||
+    lower.includes('econnreset') ||
+    lower.includes('socket hang up') ||
+    lower.includes('fetch failed') ||
+    lower.includes('503') ||
+    lower.includes('504') ||
+    lower.includes('502')
+  ) {
+    return {
+      category: 'provider_error',
+      code: 'UPSTREAM_ERROR',
+      statusCode: 502,
+      retryable: true,
+      message,
+    };
+  }
+
+  return {
+    category: 'server_error',
+    code: 'SERVER_ERROR',
+    statusCode: 500,
+    retryable: false,
+    message,
+  };
+}
+
+/**
+ * Resolves a safe positive integer timeout in milliseconds.
+ * Falls back to `defaultMs` for missing, non-finite, zero, or negative inputs.
+ */
+export function resolveEffectiveTimeoutMs(
+  timeoutMs: unknown,
+  defaultMs = 90_000
+): number {
+  if (typeof timeoutMs === 'number' && Number.isFinite(timeoutMs) && timeoutMs > 0) {
+    return Math.floor(timeoutMs);
+  }
+  return defaultMs;
+}
+

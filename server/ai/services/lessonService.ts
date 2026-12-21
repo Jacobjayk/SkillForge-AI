@@ -1,4 +1,4 @@
-import { ThinkingLevel, Type } from '@google/genai';
+import { type GenerateContentConfig, ThinkingLevel, Type } from '@google/genai';
 import { z } from 'zod';
 import {
   CHALLENGE_INTERACTION_TYPES,
@@ -32,7 +32,33 @@ import { isNonProgrammingSubject } from './curriculumService';
 import { getGeminiClient, withGeminiRetry } from '../client';
 import { getModelForRole } from '../modelConfig';
 import { AIProviderError } from '../providers/errors';
+import { getActiveAIProvider } from '../runtimeContext';
 import { executeWithZodValidation, type GeminiClientLike } from '../validation';
+
+/**
+ * Checks whether the active client/provider supports native web search grounding
+ * before invoking `LessonDocsGrounding`, avoiding wasted slots and noisy
+ * UNSUPPORTED_CAPABILITY errors on OpenAI-compatible/Anthropic/OpenRouter providers.
+ */
+export function supportsNativeWebSearchGrounding(
+  client: GeminiClientLike,
+  injectedClient?: GeminiClientLike
+): boolean {
+  const withCaps = client as GeminiClientLike & {
+    capabilities?: { webSearchGrounding?: boolean };
+  };
+  if (typeof withCaps.capabilities?.webSearchGrounding === 'boolean') {
+    return withCaps.capabilities.webSearchGrounding;
+  }
+  const activeAdapter = getActiveAIProvider();
+  if (activeAdapter) {
+    return Boolean(activeAdapter.getCapabilities().webSearchGrounding);
+  }
+  if (injectedClient) {
+    return true;
+  }
+  return true;
+}
 
 function coerceStringArrayLoose(val: unknown): string[] {
   if (Array.isArray(val)) {
@@ -465,6 +491,7 @@ export async function enrichLessonContent(params: {
   previousLessonTitles?: string[];
   openKnowledgeGaps?: string[];
   client?: GeminiClientLike;
+  transportMaxAttempts?: number;
 }): Promise<Lesson> {
   const ai = params.client ?? getGeminiClient();
   const model = getModelForRole('lesson');
@@ -596,18 +623,22 @@ Pedagogical & Domain Standards:
 - Objectives: ${params.lesson.objectives.map((o) => o.statement).join('; ')}
 - Prerequisites: ${params.lesson.prerequisites.join(', ') || 'Module baseline'}${challengeContext}`;
 
-  const [enriched, searchResp] = await Promise.all([
-    executeWithZodValidation({
+  // Run structured generation first so a single lesson never consumes 2
+  // concurrent AI slots, then invoke docs grounding ONLY when natively supported.
+  const enriched = await executeWithZodValidation({
       operationName: 'EnrichLessonStructured',
       schema: EnrichedLessonSchema,
       generate: (correctionHint) =>
-        withGeminiRetry('EnrichLessonStructured', () =>
-          ai.models.generateContent({
-            model,
-            contents: `${correctionHint ? `CORRECTION REQUIRED: ${correctionHint}\n\n` : ''}${prompt}`,
-            config: {
-          systemInstruction,
-          maxOutputTokens: 8192,
+        withGeminiRetry(
+          'EnrichLessonStructured',
+          () =>
+            ai.models.generateContent({
+              model,
+              contents: `${correctionHint ? `CORRECTION REQUIRED: ${correctionHint}\n\n` : ''}${prompt}`,
+              config: {
+            systemInstruction,
+            maxOutputTokens: 8192,
+            timeoutMs: 55_000,
           thinkingConfig: { thinkingLevel: ThinkingLevel.MEDIUM },
           responseMimeType: 'application/json',
           responseSchema: {
@@ -805,9 +836,11 @@ Pedagogical & Domain Standards:
               'acceptanceCriteria',
             ],
           },
-        },
-      })
-    ),
+          } as GenerateContentConfig,
+        }),
+          Math.max(1, params.transportMaxAttempts ?? 2),
+          55_000
+        ),
     semanticValidate: async (data) => {
       const nodeIds = new Set(data.diagram.nodes.map((n) => n.id));
       const labelToId = new Map(
@@ -937,30 +970,35 @@ Pedagogical & Domain Standards:
       }
       return null;
     },
-  }),
-    withGeminiRetry(
-      'LessonDocsGrounding',
-      async () => {
-        try {
-          return await ai.models.generateContent({
-            model: researchModel,
-            contents: `Find official documentation or authoritative technical references for: "${params.learningPath.subject} - ${params.lesson.title}". Briefly summarize key doc sections.`,
-            config: {
-              tools: [{ googleSearch: {} }],
-              thinkingConfig: { thinkingLevel: ThinkingLevel.LOW },
-            },
-          });
-        } catch (err) {
-          if (err instanceof AIProviderError && err.code === 'UNSUPPORTED_CAPABILITY') {
-            return null;
+  });
+
+  const searchResp = supportsNativeWebSearchGrounding(
+    ai as unknown as GeminiClientLike,
+    params.client
+  )
+    ? await withGeminiRetry(
+        'LessonDocsGrounding',
+        async () => {
+          try {
+            return await ai.models.generateContent({
+              model: researchModel,
+              contents: `Find official documentation or authoritative technical references for: "${params.learningPath.subject} - ${params.lesson.title}". Briefly summarize key doc sections.`,
+              config: {
+                tools: [{ googleSearch: {} }],
+                thinkingConfig: { thinkingLevel: ThinkingLevel.LOW },
+              },
+            });
+          } catch (err) {
+            if (err instanceof AIProviderError && err.code === 'UNSUPPORTED_CAPABILITY') {
+              return null;
+            }
+            throw err;
           }
-          throw err;
-        }
-      },
-      2,
-      30_000
-    ).catch(() => null),
-  ]);
+        },
+        2,
+        30_000
+      ).catch(() => null)
+    : null;
 
   // Deduplicate grounded references by URI
   const chunks =

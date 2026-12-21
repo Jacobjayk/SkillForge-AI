@@ -3,7 +3,12 @@ import type {
   AIConnectionTestResult,
   AIProviderCapabilities,
 } from '../../../shared/types';
-import { AIProviderError, redactSecretText } from './errors';
+import {
+  AIProviderError,
+  parseRetryAfterMs,
+  redactSecretText,
+  resolveEffectiveTimeoutMs,
+} from './errors';
 import type {
   AIProviderAdapter,
   AIRequest,
@@ -114,12 +119,36 @@ export class GeminiProviderAdapter implements AIProviderAdapter {
       config.tools = tools;
     }
 
+    const timeoutMs = resolveEffectiveTimeoutMs(request.timeoutMs, 90_000);
+    const controller = new AbortController();
+    config.abortSignal = controller.signal;
+    config.httpOptions = { timeout: timeoutMs };
+
+    let timeoutTimer: ReturnType<typeof setTimeout> | null = null;
+    const timeoutPromise = new Promise<never>((_, reject) => {
+      timeoutTimer = setTimeout(() => {
+        const timeoutErr = new AIProviderError({
+          provider: 'gemini',
+          statusCode: 504,
+          code: 'TIMEOUT',
+          retryable: true,
+          message: `Google Gemini request timed out after ${timeoutMs}ms.`,
+          secretsToRedact: [this.apiKey],
+        });
+        controller.abort(timeoutErr);
+        reject(timeoutErr);
+      }, timeoutMs);
+    });
+
     try {
-      const resp = await this.client.models.generateContent({
-        model: targetModel,
-        contents,
-        config,
-      });
+      const resp = await Promise.race([
+        this.client.models.generateContent({
+          model: targetModel,
+          contents,
+          config,
+        }),
+        timeoutPromise,
+      ]);
 
       const toolCalls: AIToolCall[] = (resp.functionCalls ?? [])
         .filter((fc) => typeof fc.name === 'string')
@@ -175,6 +204,22 @@ export class GeminiProviderAdapter implements AIProviderAdapter {
           : {}),
       };
     } catch (err) {
+      if (err instanceof AIProviderError) {
+        throw err;
+      }
+      if (
+        controller.signal.aborted ||
+        (err instanceof Error && err.name === 'AbortError')
+      ) {
+        throw new AIProviderError({
+          provider: 'gemini',
+          statusCode: 504,
+          code: 'TIMEOUT',
+          retryable: true,
+          message: `Google Gemini request timed out after ${timeoutMs}ms.`,
+          secretsToRedact: [this.apiKey],
+        });
+      }
       const msg = redactSecretText(
         err instanceof Error ? err.message : String(err),
         [this.apiKey]
@@ -195,6 +240,7 @@ export class GeminiProviderAdapter implements AIProviderAdapter {
           statusCode: 429,
           code: 'RATE_LIMITED',
           retryable: true,
+          retryAfterMs: parseRetryAfterMs(undefined, msg),
           message: 'Google Gemini rate limit or quota exceeded (429).',
           secretsToRedact: [this.apiKey],
         });
@@ -217,6 +263,10 @@ export class GeminiProviderAdapter implements AIProviderAdapter {
         message: `Google Gemini request failed: ${msg}`,
         secretsToRedact: [this.apiKey],
       });
+    } finally {
+      if (timeoutTimer) {
+        clearTimeout(timeoutTimer);
+      }
     }
   }
 

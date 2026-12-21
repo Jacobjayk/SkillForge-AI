@@ -171,7 +171,17 @@ import {
   listBenchmarkRunsForUser,
   saveBenchmarkRunForUser,
 } from '../eval/benchmark/store';
-import { AIProviderError, redactSecretText } from '../ai/providers/errors';
+import {
+  AIProviderError,
+  classifyEnrichmentError,
+  redactSecretText,
+} from '../ai/providers/errors';
+import {
+  EnrichmentQueueCancelledError,
+  getSharedLessonEnrichmentQueueManager,
+  LessonEnrichmentQueueManager,
+  type LessonEnrichmentQueueOptions,
+} from '../ai/services/lessonEnrichmentQueue';
 import {
   runWithActiveAIError,
   runWithActiveAIProvider,
@@ -180,6 +190,7 @@ import {
 } from '../ai/runtimeContext';
 import {
   acquireUserAIConcurrencySlot,
+  acquireUserAIConcurrencySlotAsync,
   assertConnectionTestRateLimit,
   assertDailyQuotaAvailable,
   buildAIUsageDashboard,
@@ -390,6 +401,8 @@ export interface ApiRouterOptions extends AuthMiddlewareOptions {
   retentionAiClient?: PracticeGeminiClientLike;
   lessonEnrichAiClient?: { models: { generateContent: (params: Record<string, unknown>) => Promise<{ text?: string }> } };
   aiProviderFetch?: typeof fetch;
+  enrichmentQueueOptions?: LessonEnrichmentQueueOptions;
+  onEnrichmentQueueCreated?: (queue: LessonEnrichmentQueueManager) => void;
 }
 
 const PracticeModeSchema = z.enum([
@@ -784,6 +797,17 @@ const TestAIProviderSchema = z.object({
 export function createApiRouter(options?: ApiRouterOptions): Router {
   const apiRouter = Router();
   const inFlightLessonEnrichments = new Map<string, Promise<Lesson>>();
+  const enrichmentQueue =
+    options?.lessonEnrichAiClient ||
+    options?.aiProviderFetch ||
+    options?.enrichmentQueueOptions
+      ? new LessonEnrichmentQueueManager({
+          lessonEnrichAiClient: options?.lessonEnrichAiClient,
+          aiProviderFetch: options?.aiProviderFetch,
+          ...(options?.enrichmentQueueOptions ?? {}),
+        })
+      : getSharedLessonEnrichmentQueueManager();
+  options?.onEnrichmentQueueCreated?.(enrichmentQueue);
 
   apiRouter.get('/health', (_req, res) => {
     res.json({
@@ -825,6 +849,7 @@ export function createApiRouter(options?: ApiRouterOptions): Router {
 
     const usageHooks: ActiveAIUsageHooks = {
       taskType,
+      priority: 'interactive',
       acquireGuardrail: async () => {
         const quota = await repo.getAIUsageQuota();
         const todayRecords = await repo.listAIUsageRecords({
@@ -832,7 +857,11 @@ export function createApiRouter(options?: ApiRouterOptions): Router {
           limit: 500,
         });
         assertDailyQuotaAvailable({ quota, todayRecords });
-        return acquireUserAIConcurrencySlot(uid, quota.maxConcurrentRequests);
+        return acquireUserAIConcurrencySlotAsync(
+          uid,
+          quota.maxConcurrentRequests,
+          'interactive'
+        );
       },
       recordUsage: async (entry) => {
         try {
@@ -922,6 +951,14 @@ export function createApiRouter(options?: ApiRouterOptions): Router {
       return;
     }
     runWithActiveUsageHooks(usageHooks, () => next(), uid);
+  });
+
+  // Trigger non-blocking per-learner queue recovery once per process
+  apiRouter.use((req, _res, next) => {
+    const uid = req.learner?.uid ?? 'user-primary';
+    const repo = getRepositoryForRequest(req);
+    void enrichmentQueue.ensureRecovered(uid, repo);
+    next();
   });
 
   // --- Multi-Provider AI (BYOK) Configuration Routes ---
@@ -2382,6 +2419,13 @@ apiRouter.post(
         activeDraftVersionId: newVersion.id,
       }));
 
+      await enrichmentQueue.cancelForPath(
+        repo,
+        req.learner?.uid ?? 'user-primary',
+        pathId,
+        'Curriculum blueprint refined.'
+      );
+
       res.json({
         mode: 'patch',
         assistantReply: result.assistantReply,
@@ -2486,6 +2530,7 @@ apiRouter.put(
       }));
     };
 
+    const uid = req.learner?.uid ?? 'user-primary';
     const updated = await repo.updateLearningPath(pathId, (existing) => {
       const next: LearningPath = {
         ...existing,
@@ -2517,7 +2562,26 @@ apiRouter.put(
       return next;
     });
 
-    res.json(sanitizeLearningPathForClient(updated));
+    if (patch.milestones || updated.status !== 'active') {
+      await enrichmentQueue.cancelForPath(
+        repo,
+        uid,
+        pathId,
+        updated.status !== 'active'
+          ? 'Curriculum is no longer active.'
+          : 'Curriculum structure updated.'
+      );
+    }
+
+    let enrichmentStatus = undefined;
+    if (updated.status === 'active') {
+      enrichmentStatus = await enrichmentQueue.syncLookaheadForPath(repo, uid, pathId);
+    }
+
+    res.json({
+      ...sanitizeLearningPathForClient(updated),
+      ...(enrichmentStatus ? { enrichmentStatus } : {}),
+    });
   })
 );
 
@@ -2525,13 +2589,82 @@ apiRouter.delete(
   '/paths/:pathId',
   asyncHandler(async (req, res) => {
     const repo = getRepositoryForRequest(req);
+    const uid = req.learner?.uid ?? 'user-primary';
     const snap = await repo.getSnapshot();
     if (!snap.learningPaths.some((p) => p.id === req.params.pathId)) {
       res.status(404).json({ error: 'Learning path not found for active learner.' });
       return;
     }
+    await enrichmentQueue.cancelForPath(
+      repo,
+      uid,
+      req.params.pathId,
+      'Learning path deleted.'
+    );
     await repo.deleteLearningPath(req.params.pathId);
     res.json({ deleted: true });
+  })
+);
+
+apiRouter.get(
+  '/paths/:pathId/enrichment-status',
+  asyncHandler(async (req, res) => {
+    const repo = getRepositoryForRequest(req);
+    const uid = req.learner?.uid ?? 'user-primary';
+    const status = await enrichmentQueue.getPathEnrichmentStatus(
+      repo,
+      uid,
+      req.params.pathId
+    );
+    res.json(status);
+  })
+);
+
+apiRouter.post(
+  '/paths/:pathId/enrichment-queue/prioritize',
+  asyncHandler(async (req, res) => {
+    const repo = getRepositoryForRequest(req);
+    const uid = req.learner?.uid ?? 'user-primary';
+    const { moduleId, lessonId } = (req.body ?? {}) as {
+      moduleId?: string;
+      lessonId?: string;
+    };
+    if (!moduleId || !lessonId) {
+      res.status(400).json({ error: 'moduleId and lessonId are required.' });
+      return;
+    }
+    const result = await enrichmentQueue.prioritizeLesson(
+      repo,
+      uid,
+      req.params.pathId,
+      moduleId,
+      lessonId
+    );
+    res.json(result);
+  })
+);
+
+apiRouter.post(
+  '/paths/:pathId/enrichment-queue/retry',
+  asyncHandler(async (req, res) => {
+    const repo = getRepositoryForRequest(req);
+    const uid = req.learner?.uid ?? 'user-primary';
+    const { moduleId, lessonId } = (req.body ?? {}) as {
+      moduleId?: string;
+      lessonId?: string;
+    };
+    if (!moduleId || !lessonId) {
+      res.status(400).json({ error: 'moduleId and lessonId are required.' });
+      return;
+    }
+    const result = await enrichmentQueue.retryLesson(
+      repo,
+      uid,
+      req.params.pathId,
+      moduleId,
+      lessonId
+    );
+    res.json(result);
   })
 );
 
@@ -2558,6 +2691,29 @@ apiRouter.post(
     }
 
     const uid = req.learner?.uid ?? 'user-primary';
+
+    if (mode === 'standard') {
+      try {
+        const resultLesson = await enrichmentQueue.enqueueAndAwaitLesson({
+          repo,
+          userId: uid,
+          pathId,
+          moduleId,
+          lessonId,
+          force: Boolean(force),
+        });
+        res.json(sanitizeLessonForClient(resultLesson));
+        return;
+      } catch (err) {
+        const statusCode = (err as { statusCode?: number }).statusCode;
+        if (statusCode === 404) {
+          res.status(404).json({ error: 'Lesson not found.' });
+          return;
+        }
+        throw err;
+      }
+    }
+
     const dedupeKey = `${uid}:${pathId}:${moduleId}:${lessonId}:${mode}`;
     if (!force) {
       const existingInFlight = inFlightLessonEnrichments.get(dedupeKey);
@@ -2582,72 +2738,17 @@ apiRouter.post(
         throw err;
       }
 
-      if (mode === 'simplified') {
-        if (lesson.simplifiedVersion && !force) {
-          return lesson;
-        }
-        const simplified = await simplifyLessonContent({
-          learningPath: pathObj,
-          module: mod,
-          lesson,
-          client: options?.lessonEnrichAiClient,
-        });
-        await repo.saveGeneratedLesson(pathId, moduleId, lessonId, simplified);
-        return simplified;
+      if (lesson.simplifiedVersion && !force) {
+        return lesson;
       }
-
-      const orderedLessons = pathObj.milestones
-        .flatMap((m) => m.modules)
-        .flatMap((m) => m.lessons);
-      const currentIdx = orderedLessons.findIndex((l) => l.id === lessonId);
-      const previousLessonTitles =
-        currentIdx > 0
-          ? orderedLessons.slice(Math.max(0, currentIdx - 3), currentIdx).map((l) => l.title)
-          : [];
-      const openKnowledgeGaps = snapshot.knowledgeGaps
-        .filter((g) => !g.resolved && g.learningPathId === pathId)
-        .map((g) => g.topic);
-
-      const enriched = await enrichLessonContent({
+      const simplified = await simplifyLessonContent({
         learningPath: pathObj,
         module: mod,
         lesson,
-        previousLessonTitles,
-        openKnowledgeGaps,
         client: options?.lessonEnrichAiClient,
       });
-      // Preserve any existing simplifiedVersion if re-generating standard content unless forced
-      const mergedLesson =
-        lesson.simplifiedVersion && !force
-          ? { ...enriched, simplifiedVersion: lesson.simplifiedVersion }
-          : enriched;
-      await repo.saveGeneratedLesson(pathId, moduleId, lessonId, mergedLesson);
-
-      // Abandon any unsubmitted active practice sessions for this lesson so the newly
-      // enriched challenge (or Setup Check) starts cleanly on refresh.
-      const existingSessions = await repo.listPracticeSessions({
-        learningPathId: pathId,
-        moduleId,
-        lessonId,
-        status: 'active',
-        limit: 10,
-      });
-      for (const s of existingSessions) {
-        if (s.attempts.length === 0) {
-          await repo
-            .updatePracticeSession(
-              {
-                ...s,
-                status: 'abandoned',
-                updatedAt: new Date().toISOString(),
-              },
-              { expectedVersion: s.version }
-            )
-            .catch(() => undefined);
-        }
-      }
-
-      return mergedLesson;
+      await repo.saveGeneratedLesson(pathId, moduleId, lessonId, simplified);
+      return simplified;
     })();
 
     if (!force) {
@@ -3874,6 +3975,12 @@ apiRouter.post(
       completed,
       timeSpentMinutes
     );
+    if (completed && targetPath.status === 'active') {
+      const uid = req.learner?.uid ?? 'user-primary';
+      void enrichmentQueue
+        .syncLookaheadForPath(repo, uid, learningPathId)
+        .catch(() => undefined);
+    }
     res.json(record);
   })
 );
@@ -8457,9 +8564,24 @@ apiRouter.post(
 apiRouter.use(
   (err: unknown, _req: Request, res: Response, _next: NextFunction) => {
     if (err instanceof GeminiServiceError) {
+      const classified = classifyEnrichmentError(err);
       res.status(err.statusCode).json({
         error: err.message,
         code: err.code,
+        errorCategory: classified.category,
+        retryable: classified.retryable,
+        ...(typeof classified.retryAfterMs === 'number'
+          ? { retryAfterMs: classified.retryAfterMs }
+          : {}),
+      });
+      return;
+    }
+    if (err instanceof EnrichmentQueueCancelledError) {
+      res.status(err.statusCode).json({
+        error: err.message,
+        code: err.code,
+        errorCategory: err.category,
+        retryable: false,
       });
       return;
     }
@@ -8477,8 +8599,13 @@ apiRouter.use(
       });
       return;
     }
+    const statusCode = (err as { statusCode?: number }).statusCode;
     const message =
       err instanceof Error ? err.message : 'Unexpected server error';
+    if (typeof statusCode === 'number' && statusCode >= 400 && statusCode < 500) {
+      res.status(statusCode).json({ error: message });
+      return;
+    }
     console.error('[API Error]', err);
     res.status(500).json({ error: message });
   }

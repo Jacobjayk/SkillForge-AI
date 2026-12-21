@@ -193,7 +193,7 @@ jobs:
             -v "$SANDBOX_TMP:/submission:ro" -w /workspace \
             -e HOME=/tmp -e TMPDIR=/tmp -e PYTHONDONTWRITEBYTECODE=1 -e PYTHONUNBUFFERED=1 -e PYTHONPATH=/submission \
             skillforge-python-sandbox:ci \
-            python3 -I -B -c "from fastapi.testclient import TestClient; import main; r = TestClient(main.app).get('/health'); assert r.status_code == 200 and r.json() == {'ok': True}; print('ro-mount fastapi ok')"
+            python3 -I -B -c "import sys; sys.path.insert(0, '/submission'); from fastapi.testclient import TestClient; import main; r = TestClient(main.app).get('/health'); assert r.status_code == 200 and r.json() == {'ok': True}; print('ro-mount fastapi ok')"
 
       - name: Scan API image with Trivy
         uses: aquasecurity/trivy-action@v0.36.0

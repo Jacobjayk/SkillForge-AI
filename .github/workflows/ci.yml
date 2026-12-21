@@ -168,6 +168,9 @@ jobs:
           test "$(docker run --rm --entrypoint id skillforge-api:ci -u)" = "10001"
           test "$(docker run --rm --entrypoint id skillforge-worker:ci -u)" = "10001"
           test "$(docker run --rm --entrypoint id skillforge-python-sandbox:ci -u)" = "65532"
+          for img in skillforge-api:ci skillforge-worker:ci skillforge-migrator:ci; do
+            docker run --rm --entrypoint /bin/sh "$img" -c '! command -v npm && ! command -v npx && ! test -d /usr/local/lib/node_modules/npm && node -e "const es = require(\"esbuild\"); console.log(\"$img node\", process.version, \"esbuild\", es.version)"'
+          done
           docker run --rm --read-only --network=none --cap-drop=ALL --security-opt=no-new-privileges \
             --memory=128m --memory-swap=128m --cpus=0.5 --pids-limit=32 \
             --tmpfs /tmp:rw,noexec,nosuid,size=32m \

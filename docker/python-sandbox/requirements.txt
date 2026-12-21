@@ -1,7 +1,7 @@
 # Pinned packages strictly required by SkillForge supported Python challenges.
 # Do NOT add arbitrary packages here without reviewing sandbox attack surface.
-fastapi==0.115.12
-starlette==0.46.2
+fastapi==0.168.4
+starlette==1.11.2
 pydantic==2.11.4
 pydantic-settings==2.9.1
 email-validator==2.2.0

@@ -47,6 +47,9 @@ jobs:
           TEST_FILES=$(find server src -name '*.test.ts' ! -name 'postgresRepository.integration.test.ts')
           npx tsx --test $TEST_FILES
 
+      - name: Production dependency vulnerability audit
+        run: npm audit --omit=dev --audit-level=high
+
   postgres-integration:
     runs-on: ubuntu-latest
 
@@ -160,10 +163,6 @@ jobs:
             --user 65532:65532 \
             skillforge-python-sandbox:ci \
             python3 -I -B -c "import fastapi, pydantic, httpx, numpy, scipy, pytest; print('sandbox ok')"
-
-      - name: Production dependency vulnerability audit
-        continue-on-error: true
-        run: npm audit --omit=dev --audit-level=high
 
       - name: Scan API image with Trivy
         uses: aquasecurity/trivy-action@0.28.0

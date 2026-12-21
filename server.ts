@@ -66,15 +66,16 @@ async function startServer() {
 
   app.listen(PORT, '0.0.0.0', () => {
     console.log(`SkillForge AI server listening on http://localhost:${PORT}`);
-    // Recover persisted background lesson enrichment jobs on startup even if
-    // no browser client immediately opens Classroom.
-    if (!isProductionEnvironment(process.env)) {
+    // Recover persisted background lesson enrichment jobs on startup only when
+    // running the embedded local worker (production uses standalone worker.ts).
+    const queue = getSharedLessonEnrichmentQueueManager();
+    if (!isProductionEnvironment(process.env) && !queue.isExternalWorkerMode()) {
       try {
         const defaultRepo = resolveRepositoryForLearner(undefined, process.env);
         void defaultRepo
           .getSnapshot()
           .then((snap) =>
-            getSharedLessonEnrichmentQueueManager().ensureRecovered(
+            queue.ensureRecovered(
               snap.user.id || 'user-primary',
               defaultRepo
             )

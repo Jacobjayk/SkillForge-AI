@@ -12,6 +12,10 @@ import type {
 } from '../../shared/types';
 import { AI_PRICING_VERSION } from './pricingRegistry';
 import { AIProviderError } from './providers/errors';
+import {
+  resolveSharedAIQuotaReservationStore,
+  type AIQuotaReservationStore,
+} from './quotaReservationStore';
 
 export const MAX_AI_USAGE_RECORDS_IN_STATE = 500;
 
@@ -1100,8 +1104,10 @@ export function assertDailyQuotaAvailable(
  * the user's concurrency slot. Releasing the returned callback frees both the
  * concurrency slot and the in-flight reservation.
  *
- * NOTE: Reservations are process-local to a single Node.js instance. Cross-instance
- * multi-replica deployments still require PostgreSQL-backed reservation rows.
+ * NOTE: When PostgreSQL is configured (or an explicit `reservationStore` is passed),
+ * reservations are coordinated atomically across all API replicas and workers via
+ * `ai_usage_reservations`. Otherwise (local non-production dev/tests), reservations
+ * fall back to process-local memory.
  */
 export async function acquireGuardedAIExecutionSlot(params: {
   userId: string;
@@ -1114,7 +1120,8 @@ export async function acquireGuardedAIExecutionSlot(params: {
   maxWaitMs?: number;
   signal?: AbortSignal;
   onPreempt?: () => void;
-}): Promise<() => void> {
+  reservationStore?: AIQuotaReservationStore | null;
+}): Promise<() => void | Promise<void>> {
   const priority = params.priority ?? 'interactive';
   const conservative = resolveConservativePlatformReservation();
   const reserveTokens =
@@ -1133,6 +1140,24 @@ export async function acquireGuardedAIExecutionSlot(params: {
           params.effectiveLimits.dailyEstimatedCostLimitUsd
         )
       : 0;
+
+  const sharedStore =
+    params.reservationStore !== undefined
+      ? params.reservationStore
+      : resolveSharedAIQuotaReservationStore();
+  if (sharedStore) {
+    return sharedStore.acquire({
+      userId: params.userId,
+      fundingSource: params.fundingSource,
+      effectiveLimits: params.effectiveLimits,
+      priority,
+      reserveTokens,
+      reserveCostUsd,
+      asyncWait: params.asyncWait,
+      maxWaitMs: params.maxWaitMs,
+      signal: params.signal,
+    });
+  }
 
   const reserveAndWrap = (
     releaseSlot: () => void,

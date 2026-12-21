@@ -1010,11 +1010,13 @@ export function createApiRouter(options?: ApiRouterOptions): Router {
     })().catch(next);
   });
 
-  // Trigger non-blocking per-learner queue recovery once per process
+  // Trigger non-blocking per-learner queue recovery once per process (embedded mode only)
   apiRouter.use((req, _res, next) => {
-    const uid = req.learner?.uid ?? 'user-primary';
-    const repo = getRepositoryForRequest(req);
-    void enrichmentQueue.ensureRecovered(uid, repo);
+    if (!enrichmentQueue.isExternalWorkerMode()) {
+      const uid = req.learner?.uid ?? 'user-primary';
+      const repo = getRepositoryForRequest(req);
+      void enrichmentQueue.ensureRecovered(uid, repo);
+    }
     next();
   });
 
@@ -1333,6 +1335,18 @@ export function createApiRouter(options?: ApiRouterOptions): Router {
         personalByokLimits,
         dailySummary,
       });
+      try {
+        const { resolveSharedAIQuotaReservationStore } = await import(
+          '../ai/quotaReservationStore'
+        );
+        const sharedStore = resolveSharedAIQuotaReservationStore();
+        if (sharedStore) {
+          dashboard.today.activeConcurrentRequests =
+            await sharedStore.getActiveCount(uid);
+        }
+      } catch {
+        // Keep process-local fallback count if shared store check fails during read
+      }
       res.json(dashboard);
     })
   );

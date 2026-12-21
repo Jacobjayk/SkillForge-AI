@@ -486,7 +486,7 @@ export function createCompatClientFromAdapter(
 
         const usageHooks = getActiveAIUsageHooks();
         const t0 = Date.now();
-        let releaseSlot: (() => void) | null = null;
+        let releaseSlot: (() => void | Promise<void>) | null = null;
 
         try {
           if (usageHooks) {
@@ -634,7 +634,7 @@ export function createCompatClientFromAdapter(
           throw err;
         } finally {
           if (releaseSlot) {
-            releaseSlot();
+            await Promise.resolve(releaseSlot()).catch(() => undefined);
           }
         }
       },

@@ -3935,6 +3935,12 @@ export interface LessonEnrichmentJob {
   startedAt: string | null;
   completedAt: string | null;
   cancelledAt: string | null;
+  workerId?: string | null;
+  lockedAt?: string | null;
+  leaseExpiresAt?: string | null;
+  heartbeatAt?: string | null;
+  leaseToken?: string | null;
+  forceRefresh?: boolean;
   createdAt: string;
   updatedAt: string;
 }

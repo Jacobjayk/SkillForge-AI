@@ -21,7 +21,10 @@ import type {
 } from '../../../shared/types';
 import type { LearningRepository } from '../../data/repository';
 import { enrichLessonContent } from './lessonService';
+import { isPostgresConfigured } from '../../../src/db/index.ts';
+import { isProductionEnvironment } from '../../middleware/auth';
 import { AIProviderError, classifyEnrichmentError } from '../providers/errors';
+export { classifyEnrichmentError };
 import {
   getActiveAIProvider,
   getActiveAIUsageHooks,
@@ -55,6 +58,20 @@ export const DEFAULT_JOB_SPACING_MS = 1_200;
 export const DEFAULT_RETRY_BASE_MS = 2_500;
 export const DEFAULT_RETRY_MAX_MS = 60_000;
 export const DEFAULT_MAX_JOB_ATTEMPTS = 3;
+export const DEFAULT_EXTERNAL_AWAIT_TIMEOUT_MS = 120_000;
+export const DEFAULT_EXTERNAL_POLL_INTERVAL_MS = 500;
+
+export function computeRetryBackoffMs(params: {
+  attemptCount: number;
+  baseDelayMs?: number;
+  maxDelayMs?: number;
+  retryAfterMs?: number;
+}): number {
+  const base = params.baseDelayMs ?? DEFAULT_RETRY_BASE_MS;
+  const max = params.maxDelayMs ?? DEFAULT_RETRY_MAX_MS;
+  const expDelay = base * Math.pow(2, Math.max(0, params.attemptCount - 1));
+  return Math.min(max, Math.max(params.retryAfterMs ?? 0, expDelay));
+}
 
 export interface LessonEnrichmentQueueOptions {
   lookaheadCount?: number;
@@ -67,6 +84,10 @@ export interface LessonEnrichmentQueueOptions {
   providerRepository?: AIProviderRepository;
   now?: () => number;
   disableAutoWorker?: boolean;
+  externalWorkerMode?: boolean;
+  externalAwaitTimeoutMs?: number;
+  externalPollIntervalMs?: number;
+  requirePostgresInProduction?: boolean;
 }
 
 interface OrderedLessonEntry {
@@ -135,7 +156,7 @@ export function computeCurriculumVersionFingerprint(path: LearningPath): string 
   return createHash('sha256').update(JSON.stringify(payload)).digest('hex').slice(0, 16);
 }
 
-function flattenOrderedLessons(path: LearningPath): OrderedLessonEntry[] {
+export function flattenOrderedLessons(path: LearningPath): OrderedLessonEntry[] {
   const result: OrderedLessonEntry[] = [];
   for (const ms of path.milestones) {
     for (const mod of ms.modules) {
@@ -168,6 +189,10 @@ export class LessonEnrichmentQueueManager {
   private readonly providerRepository?: AIProviderRepository;
   private readonly now: () => number;
   private readonly disableAutoWorker: boolean;
+  private readonly externalWorkerMode: boolean;
+  private readonly externalAwaitTimeoutMs: number;
+  private readonly externalPollIntervalMs: number;
+  private readonly requirePostgresInProduction: boolean;
 
   private readonly reposByUser = new Map<string, LearningRepository>();
   private readonly recoveredRepos = new Set<string>();
@@ -224,7 +249,51 @@ export class LessonEnrichmentQueueManager {
     this.aiProviderFetch = options.aiProviderFetch;
     this.providerRepository = options.providerRepository;
     this.now = options.now ?? (() => Date.now());
-    this.disableAutoWorker = Boolean(options.disableAutoWorker);
+    this.externalWorkerMode =
+      options.externalWorkerMode !== undefined
+        ? Boolean(options.externalWorkerMode)
+        : isProductionEnvironment() ||
+          process.env.EXTERNAL_ENRICHMENT_WORKER === 'true';
+    this.disableAutoWorker =
+      Boolean(options.disableAutoWorker) || this.externalWorkerMode;
+    this.externalAwaitTimeoutMs = Math.max(
+      100,
+      Math.floor(
+        options.externalAwaitTimeoutMs ??
+          (Number(process.env.LESSON_ENRICHMENT_AWAIT_TIMEOUT_MS) ||
+            DEFAULT_EXTERNAL_AWAIT_TIMEOUT_MS)
+      )
+    );
+    this.externalPollIntervalMs = Math.max(
+      20,
+      Math.floor(
+        options.externalPollIntervalMs ??
+          (Number(process.env.LESSON_ENRICHMENT_POLL_INTERVAL_MS) ||
+            DEFAULT_EXTERNAL_POLL_INTERVAL_MS)
+      )
+    );
+    this.requirePostgresInProduction =
+      options.requirePostgresInProduction ?? true;
+  }
+
+  isExternalWorkerMode(): boolean {
+    return this.externalWorkerMode;
+  }
+
+  private assertQueueAvailableForExternalMode(): void {
+    if (
+      this.requirePostgresInProduction &&
+      isProductionEnvironment() &&
+      !isPostgresConfigured()
+    ) {
+      throw new AIProviderError({
+        statusCode: 503,
+        code: 'ENRICHMENT_QUEUE_UNAVAILABLE',
+        retryable: true,
+        message:
+          'PostgreSQL-backed lesson enrichment queue is unavailable in production.',
+      });
+    }
   }
 
   private waiterKey(userId: string, pathId: string, lessonId: string): string {
@@ -256,6 +325,7 @@ export class LessonEnrichmentQueueManager {
    */
   async ensureRecovered(userId: string, repo: LearningRepository): Promise<void> {
     this.registerRepository(userId, repo);
+    if (this.externalWorkerMode) return;
     const recoverKey = `${userId}`;
     if (this.recoveredRepos.has(recoverKey)) return;
     this.recoveredRepos.add(recoverKey);
@@ -384,6 +454,7 @@ export class LessonEnrichmentQueueManager {
     }
   ): Promise<PathEnrichmentStatusResponse> {
     this.registerRepository(userId, repo);
+    this.assertQueueAvailableForExternalMode();
 
     const snapshot = await repo.getSnapshot();
     const pathObj = snapshot.learningPaths.find((p) => p.id === pathId);
@@ -525,6 +596,7 @@ export class LessonEnrichmentQueueManager {
         startedAt: null,
         completedAt: null,
         cancelledAt: null,
+        forceRefresh: false,
         createdAt: existing?.createdAt ?? nowIso,
         updatedAt: nowIso,
       };
@@ -635,6 +707,7 @@ export class LessonEnrichmentQueueManager {
     force?: boolean;
   }): Promise<Lesson> {
     this.registerRepository(params.userId, params.repo);
+    this.assertQueueAvailableForExternalMode();
     const snapshot = await params.repo.getSnapshot();
     const pathObj = snapshot.learningPaths.find((p) => p.id === params.pathId);
     const mod = pathObj?.milestones
@@ -654,6 +727,80 @@ export class LessonEnrichmentQueueManager {
       lessonId: params.lessonId,
     });
     const existing = jobs[0];
+
+    if (this.externalWorkerMode) {
+      if (
+        !params.force &&
+        existing &&
+        existing.curriculumVersion === cv &&
+        existing.status === 'processing'
+      ) {
+        return this.pollExternalJobUntilSettled(
+          params.repo,
+          params.pathId,
+          params.moduleId,
+          params.lessonId,
+          existing.id
+        );
+      }
+
+      if (
+        !params.force &&
+        existing &&
+        existing.curriculumVersion === cv &&
+        existing.status === 'pending'
+      ) {
+        const nextPriority = Math.max(existing.priority, 1_000);
+        if (nextPriority > existing.priority || existing.nextRetryAt !== null) {
+          await params.repo.updateLessonEnrichmentJob(existing.id, (cur) => ({
+            ...cur,
+            priority: nextPriority,
+            nextRetryAt: null,
+            updatedAt: nowIso,
+          }));
+        }
+        return this.pollExternalJobUntilSettled(
+          params.repo,
+          params.pathId,
+          params.moduleId,
+          params.lessonId,
+          existing.id
+        );
+      }
+
+      const upsertJob: LessonEnrichmentJob = {
+        id: makeJobId(params.pathId, params.lessonId),
+        userId: params.userId,
+        learningPathId: params.pathId,
+        moduleId: params.moduleId,
+        lessonId: params.lessonId,
+        lessonTitle: lesson.title,
+        curriculumVersion: cv,
+        status: 'pending',
+        priority: params.force ? 1_100 : 1_000,
+        attemptCount: 0,
+        maxAttempts: this.maxAttempts,
+        nextRetryAt: null,
+        lastError: null,
+        lastErrorCode: null,
+        lastErrorCategory: null,
+        retryable: true,
+        startedAt: null,
+        completedAt: null,
+        cancelledAt: null,
+        forceRefresh: Boolean(params.force),
+        createdAt: existing?.createdAt ?? nowIso,
+        updatedAt: nowIso,
+      };
+      await params.repo.upsertLessonEnrichmentJob(upsertJob);
+      return this.pollExternalJobUntilSettled(
+        params.repo,
+        params.pathId,
+        params.moduleId,
+        params.lessonId,
+        upsertJob.id
+      );
+    }
 
     const key = this.waiterKey(params.userId, params.pathId, params.lessonId);
     const alreadyHasWaiters = (this.waitersByKey.get(key)?.length ?? 0) > 0;
@@ -698,6 +845,7 @@ export class LessonEnrichmentQueueManager {
       startedAt: null,
       completedAt: null,
       cancelledAt: null,
+      forceRefresh: Boolean(params.force),
       createdAt: existing?.createdAt ?? nowIso,
       updatedAt: nowIso,
     };
@@ -708,6 +856,92 @@ export class LessonEnrichmentQueueManager {
     }
 
     return promise;
+  }
+
+  private async pollExternalJobUntilSettled(
+    repo: LearningRepository,
+    pathId: string,
+    moduleId: string,
+    lessonId: string,
+    jobId: string
+  ): Promise<Lesson> {
+    const deadline = this.now() + this.externalAwaitTimeoutMs;
+    while (!this.stopped) {
+      const jobs = await repo.listLessonEnrichmentJobs({
+        learningPathId: pathId,
+        lessonId,
+      });
+      const job = jobs.find((j) => j.id === jobId) ?? jobs[0];
+      if (job?.status === 'completed') {
+        const snap = await repo.getSnapshot();
+        const lesson = snap.learningPaths
+          .find((p) => p.id === pathId)
+          ?.milestones.flatMap((m) => m.modules)
+          .find((m) => m.id === moduleId)
+          ?.lessons.find((l) => l.id === lessonId);
+        if (lesson) return lesson;
+        throw new AIProviderError({
+          statusCode: 500,
+          code: 'UPSTREAM_ERROR',
+          retryable: false,
+          message: 'Lesson enrichment completed but lesson record was not found.',
+        });
+      }
+      if (job?.status === 'failed') {
+        const statusCode =
+          job.lastErrorCategory === 'rate_limit' ||
+          job.lastErrorCode === 'QUOTA_EXCEEDED'
+            ? 429
+            : job.lastErrorCode === 'TIMEOUT'
+              ? 504
+              : job.lastErrorCategory === 'server_error'
+                ? 500
+                : 502;
+        const errCode =
+          job.lastErrorCode === 'QUOTA_EXCEEDED'
+            ? 'QUOTA_EXCEEDED'
+            : job.lastErrorCode === 'RATE_LIMITED'
+              ? 'RATE_LIMITED'
+              : job.lastErrorCode === 'CONCURRENT_LIMIT_REACHED'
+                ? 'CONCURRENT_LIMIT_REACHED'
+                : job.lastErrorCode === 'TIMEOUT'
+                  ? 'TIMEOUT'
+                  : job.lastErrorCode === 'INVALID_API_KEY'
+                    ? 'INVALID_API_KEY'
+                    : job.lastErrorCode === 'MISSING_API_KEY'
+                      ? 'MISSING_API_KEY'
+                      : job.lastErrorCode === 'INVALID_AI_OUTPUT'
+                        ? 'INVALID_AI_OUTPUT'
+                        : job.lastErrorCode === 'INVALID_JSON'
+                          ? 'INVALID_JSON'
+                          : job.lastErrorCode === 'PROVIDER_NOT_CONFIGURED'
+                            ? 'PROVIDER_NOT_CONFIGURED'
+                            : 'UPSTREAM_ERROR';
+        throw new AIProviderError({
+          statusCode,
+          code: errCode,
+          retryable: Boolean(job.retryable),
+          message: job.lastError || 'Lesson enrichment failed.',
+        });
+      }
+      if (job?.status === 'cancelled') {
+        throw new EnrichmentQueueCancelledError(
+          job.lastError || 'Curriculum changed before lesson preparation finished.'
+        );
+      }
+      if (this.now() >= deadline) {
+        throw new AIProviderError({
+          statusCode: 504,
+          code: 'TIMEOUT',
+          retryable: true,
+          message: `Timed out waiting for background worker to enrich lesson (${this.externalAwaitTimeoutMs}ms).`,
+        });
+      }
+      await delayMsUnref(
+        Math.min(this.externalPollIntervalMs, Math.max(10, deadline - this.now()))
+      );
+    }
+    throw new EnrichmentQueueCancelledError('Enrichment queue waiter stopped.');
   }
 
   async getPathEnrichmentStatus(
@@ -1451,12 +1685,12 @@ export class LessonEnrichmentQueueManager {
       const canRetry =
         classified.retryable && processingJob.attemptCount < processingJob.maxAttempts;
       if (canRetry) {
-        const expDelay =
-          this.baseRetryDelayMs * Math.pow(2, Math.max(0, processingJob.attemptCount - 1));
-        const waitMs = Math.min(
-          this.maxRetryDelayMs,
-          Math.max(classified.retryAfterMs ?? 0, expDelay)
-        );
+        const waitMs = computeRetryBackoffMs({
+          attemptCount: processingJob.attemptCount,
+          baseDelayMs: this.baseRetryDelayMs,
+          maxDelayMs: this.maxRetryDelayMs,
+          retryAfterMs: classified.retryAfterMs,
+        });
         const nextRetryAt = new Date(this.now() + waitMs).toISOString();
         await repo.updateLessonEnrichmentJob(job.id, (cur) => ({
           ...cur,

@@ -995,6 +995,12 @@ export const lessonEnrichmentJobs = pgTable(
     startedAt: text('started_at'),
     completedAt: text('completed_at'),
     cancelledAt: text('cancelled_at'),
+    workerId: text('worker_id'),
+    lockedAt: timestamp('locked_at', { withTimezone: true }),
+    leaseExpiresAt: timestamp('lease_expires_at', { withTimezone: true }),
+    heartbeatAt: timestamp('heartbeat_at', { withTimezone: true }),
+    leaseToken: text('lease_token'),
+    forceRefresh: boolean('force_refresh').notNull().default(false),
     createdAt: text('created_at').notNull(),
     updatedAt: text('updated_at').notNull(),
   },
@@ -1016,6 +1022,43 @@ export const lessonEnrichmentJobs = pgTable(
       table.createdAt,
       table.id
     ),
+    index('idx_lesson_enrichment_jobs_claimable').on(
+      table.status,
+      table.priority,
+      table.createdAt
+    ),
+    index('idx_lesson_enrichment_jobs_lease_expiry').on(table.leaseExpiresAt),
+    index('idx_lesson_enrichment_jobs_user_active_lease').on(
+      table.userId,
+      table.leaseExpiresAt
+    ),
+  ]
+);
+
+export const aiUsageReservations = pgTable(
+  'ai_usage_reservations',
+  {
+    id: text('id').primaryKey(),
+    userId: text('user_id')
+      .notNull()
+      .references(() => users.id, { onDelete: 'cascade' }),
+    fundingSource: text('funding_source').notNull(),
+    priority: text('priority').notNull(),
+    reservedRequests: integer('reserved_requests').notNull().default(1),
+    reservedTokens: integer('reserved_tokens').notNull().default(0),
+    reservedCostUsd: doublePrecision('reserved_cost_usd').notNull().default(0),
+    ownerId: text('owner_id').notNull(),
+    expiresAt: timestamp('expires_at', { withTimezone: true }).notNull(),
+    createdAt: timestamp('created_at', { withTimezone: true })
+      .notNull()
+      .defaultNow(),
+  },
+  (table) => [
+    index('idx_ai_usage_reservations_user_expires').on(
+      table.userId,
+      table.expiresAt
+    ),
+    index('idx_ai_usage_reservations_expires').on(table.expiresAt),
   ]
 );
 

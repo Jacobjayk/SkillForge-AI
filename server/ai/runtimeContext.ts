@@ -15,7 +15,7 @@ export interface ActiveAIUsageHooks {
   taskType: AIUsageTaskType;
   fundingSource?: AIUsageFundingSource;
   priority?: AIUsagePriority;
-  acquireGuardrail: () => Promise<() => void>;
+  acquireGuardrail: () => Promise<() => void | Promise<void>>;
   recordUsage: (entry: UsageRecordInput) => Promise<void>;
 }
 

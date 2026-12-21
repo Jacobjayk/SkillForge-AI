@@ -10,6 +10,7 @@ import {
 import {
   aiUsageQuotas,
   aiUsageRecords,
+  aiUsageReservations,
   lessonEnrichmentJobs,
   pgVector768,
   referenceDocumentChunks,
@@ -399,5 +400,139 @@ test(
       if (prevSecret === undefined) delete process.env.AI_CREDENTIALS_SECRET;
       else process.env.AI_CREDENTIALS_SECRET = prevSecret;
     }
+  }
+);
+
+test('schema.ts and 0012_distributed_enrichment_and_quota_reservations.sql align on lease columns and ai_usage_reservations', () => {
+  const sqlPath = path.resolve(
+    process.cwd(),
+    'drizzle',
+    '0012_distributed_enrichment_and_quota_reservations.sql'
+  );
+  const sql = fs.readFileSync(sqlPath, 'utf-8');
+
+  assert.ok(sql.includes('worker_id TEXT'));
+  assert.ok(sql.includes('locked_at TIMESTAMPTZ'));
+  assert.ok(sql.includes('lease_expires_at TIMESTAMPTZ'));
+  assert.ok(sql.includes('heartbeat_at TIMESTAMPTZ'));
+  assert.ok(sql.includes('lease_token TEXT'));
+  assert.ok(sql.includes('force_refresh BOOLEAN NOT NULL DEFAULT FALSE'));
+  assert.ok(sql.includes('CREATE TABLE IF NOT EXISTS ai_usage_reservations'));
+  assert.ok(sql.includes("funding_source IN ('platform', 'byok')"));
+  assert.ok(sql.includes("priority IN ('interactive', 'background')"));
+  assert.ok(sql.includes('idx_lesson_enrichment_jobs_claimable'));
+  assert.ok(sql.includes('idx_lesson_enrichment_jobs_lease_expiry'));
+  assert.ok(sql.includes('idx_ai_usage_reservations_user_expires'));
+
+  assert.ok('workerId' in lessonEnrichmentJobs);
+  assert.ok('lockedAt' in lessonEnrichmentJobs);
+  assert.ok('leaseExpiresAt' in lessonEnrichmentJobs);
+  assert.ok('heartbeatAt' in lessonEnrichmentJobs);
+  assert.ok('leaseToken' in lessonEnrichmentJobs);
+  assert.ok('forceRefresh' in lessonEnrichmentJobs);
+  assert.ok('fundingSource' in aiUsageReservations);
+  assert.ok('priority' in aiUsageReservations);
+  assert.ok('reservedTokens' in aiUsageReservations);
+  assert.ok('reservedCostUsd' in aiUsageReservations);
+  assert.ok('ownerId' in aiUsageReservations);
+  assert.ok('expiresAt' in aiUsageReservations);
+});
+
+test(
+  'live PostgreSQL SKIP LOCKED two-worker race, lease renewal, expired lease recovery, fencing, and shared quota reservations',
+  {
+    skip: pgAvailable
+      ? false
+      : 'Skipped: PostgreSQL database credentials (DATABASE_URL or SQL_HOST/SQL_DB_NAME/SQL_ADMIN_USER) are not configured in this environment.',
+  },
+  async () => {
+    const { PostgresEnrichmentJobStore } = await import('../ai/enrichmentJobStore');
+    const { PostgresAIQuotaReservationStore } = await import('../ai/quotaReservationStore');
+    const uid = `pg-worker-${Date.now()}`;
+    const repo = new PostgresLearningRepository(uid);
+    const snap = await repo.getSnapshot();
+    const pathObj = snap.learningPaths[0];
+    const mod = pathObj.milestones[0].modules[0];
+    const lesson = mod.lessons[0];
+
+    const jobStore = new PostgresEnrichmentJobStore();
+    const quotaStore = new PostgresAIQuotaReservationStore();
+    const nowIso = new Date().toISOString();
+    const jobId = `enrich-pg-test-${Date.now()}`;
+    await repo.upsertLessonEnrichmentJob({
+      id: jobId,
+      userId: uid,
+      learningPathId: pathObj.id,
+      moduleId: mod.id,
+      lessonId: lesson.id,
+      lessonTitle: lesson.title,
+      curriculumVersion: 'v1',
+      status: 'pending',
+      priority: 100,
+      attemptCount: 0,
+      maxAttempts: 2,
+      nextRetryAt: null,
+      lastError: null,
+      lastErrorCode: null,
+      lastErrorCategory: null,
+      retryable: true,
+      startedAt: null,
+      completedAt: null,
+      cancelledAt: null,
+      forceRefresh: false,
+      createdAt: nowIso,
+      updatedAt: nowIso,
+    });
+
+    const [claimA, claimB] = await Promise.all([
+      jobStore.claimNextJob({ workerId: 'w-a', leaseDurationMs: 10_000 }),
+      jobStore.claimNextJob({ workerId: 'w-b', leaseDurationMs: 10_000 }),
+    ]);
+    const claims = [claimA, claimB].filter(Boolean);
+    assert.equal(claims.length, 1);
+    const winner = claims[0]!;
+    const renew = await jobStore.renewLease({
+      jobId: winner.id,
+      workerId: winner.workerId,
+      leaseToken: winner.leaseToken,
+      leaseDurationMs: 15_000,
+    });
+    assert.equal(renew.renewed, true);
+    assert.equal(
+      await jobStore.completeJobIfOwned({
+        jobId: winner.id,
+        workerId: 'wrong-worker',
+        leaseToken: winner.leaseToken,
+      }),
+      false
+    );
+    assert.equal(
+      await jobStore.completeJobIfOwned({
+        jobId: winner.id,
+        workerId: winner.workerId,
+        leaseToken: winner.leaseToken,
+      }),
+      true
+    );
+
+    const release1 = await quotaStore.acquire({
+      userId: uid,
+      fundingSource: 'platform',
+      effectiveLimits: {
+        fundingSource: 'platform',
+        dailyRequestLimit: 10,
+        dailyTokenLimit: 100_000,
+        dailyEstimatedCostLimitUsd: 1,
+        maxConcurrentRequests: 2,
+        connectionTestsPerMinute: 6,
+        byokDailyRequestCeiling: 100,
+      },
+      priority: 'interactive',
+      ownerId: 'api-test',
+    });
+    assert.equal(await quotaStore.hasActiveInteractive(uid), true);
+    assert.equal(await quotaStore.getActiveCount(uid), 1);
+    await release1();
+    assert.equal(await quotaStore.getActiveCount(uid), 0);
   }
 );

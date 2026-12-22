@@ -192,6 +192,8 @@ export const CHALLENGE_INTERACTION_TYPES = [
   'code_editor',
   'multiple_choice',
   'multiple_select',
+  'fill_in_blank',
+  'concept_check',
   'short_text',
   'numerical',
   'terminal_command',
@@ -203,6 +205,42 @@ export const CHALLENGE_INTERACTION_TYPES = [
 
 export type ChallengeInteractionType =
   (typeof CHALLENGE_INTERACTION_TYPES)[number];
+
+export type ConceptCheckQuestionType =
+  | 'multiple_choice'
+  | 'multiple_select'
+  | 'fill_in_blank';
+
+export interface ConceptCheckBlankPublic {
+  id: string;
+  label?: string;
+  placeholder?: string;
+}
+
+export interface ConceptCheckBlankFull extends ConceptCheckBlankPublic {
+  acceptedAnswers: string[];
+  caseSensitive?: boolean;
+}
+
+export interface ConceptCheckQuestionPublic {
+  id: string;
+  conceptTag: string;
+  type: ConceptCheckQuestionType;
+  prompt: string;
+  options?: PracticeExerciseOption[];
+  blanks?: ConceptCheckBlankPublic[];
+}
+
+export interface ConceptCheckQuestionFull extends ConceptCheckQuestionPublic {
+  correctOptionIds?: string[];
+  blanks?: ConceptCheckBlankFull[];
+  explanation: string;
+}
+
+export interface ConceptCheckAnswerItem {
+  selectedOptionIds?: string[];
+  blankAnswers?: Record<string, string>;
+}
 
 /**
  * Strictly learner-safe public projection of a Lesson Exercise.
@@ -225,6 +263,8 @@ export interface PublicLessonExercise {
   verificationMode: 'deterministic_js' | 'ai_rubric' | 'sandbox_execution';
   responseFormat?: PracticeExerciseFormat;
   options?: PracticeExerciseOption[];
+  blanks?: ConceptCheckBlankPublic[];
+  conceptQuestions?: ConceptCheckQuestionPublic[];
   numericUnit?: string;
   roundingInstruction?: string;
   terminalPrompt?: string;
@@ -241,6 +281,8 @@ export interface PublicLessonExercise {
 export interface Exercise extends PublicLessonExercise {
   evaluationStrategy?:
     | 'deterministic_objective'
+    | 'deterministic_fill_in_blank'
+    | 'deterministic_concept_check'
     | 'deterministic_numerical'
     | 'deterministic_terminal'
     | 'deterministic_sequence'
@@ -248,6 +290,8 @@ export interface Exercise extends PublicLessonExercise {
     | 'ai_rubric';
   /** Server-only evaluation material — stripped by toPublicLessonExercise before client delivery */
   correctOptionIds?: string[];
+  blanks?: ConceptCheckBlankFull[];
+  conceptQuestions?: ConceptCheckQuestionFull[];
   expectedNumericValue?: number;
   numericTolerance?: number;
   calculationExpression?: string;
@@ -1671,6 +1715,8 @@ export type PracticeDifficulty =
 export type PracticeExerciseFormat =
   | 'multiple_choice'
   | 'multiple_select'
+  | 'fill_in_blank'
+  | 'concept_check'
   | 'short_written'
   | 'extended_written'
   | 'numerical'
@@ -1745,6 +1791,8 @@ export interface PracticeExerciseFull {
   patternFingerprint: string;
   noveltyNote?: string;
   options?: PracticeExerciseOption[];
+  blanks?: ConceptCheckBlankFull[];
+  conceptQuestions?: ConceptCheckQuestionFull[];
   numericUnit?: string;
   roundingInstruction?: string;
   terminalPrompt?: string;
@@ -1799,6 +1847,8 @@ export interface PracticeExercisePublic {
   selectionRationale: string;
   noveltyNote?: string;
   options?: PracticeExerciseOption[];
+  blanks?: ConceptCheckBlankPublic[];
+  conceptQuestions?: ConceptCheckQuestionPublic[];
   numericUnit?: string;
   roundingInstruction?: string;
   terminalPrompt?: string;
@@ -1876,6 +1926,8 @@ export interface PracticeEvaluationResult {
 export interface PracticeSubmissionPayload {
   textResponse?: string;
   selectedOptionIds?: string[];
+  blankAnswers?: Record<string, string>;
+  conceptAnswers?: Record<string, ConceptCheckAnswerItem>;
   numericResponse?: string;
   codeResponse?: string;
   commandResponse?: string;

@@ -100,6 +100,19 @@ export function hasNonEmptySubmission(
   submission: PracticeSubmissionPayload | undefined
 ): boolean {
   if (!submission) return false;
+  if (format === 'concept_check') {
+    return Boolean(
+      submission.conceptAnswers &&
+        Object.keys(submission.conceptAnswers).length > 0
+    );
+  }
+  if (format === 'fill_in_blank') {
+    return Boolean(
+      (submission.blankAnswers &&
+        Object.values(submission.blankAnswers).some((v) => v.trim().length > 0)) ||
+        submission.textResponse?.trim()
+    );
+  }
   if (format === 'multiple_choice' || format === 'multiple_select') {
     return (
       Array.isArray(submission.selectedOptionIds) &&

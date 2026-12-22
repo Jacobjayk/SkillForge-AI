@@ -82,8 +82,10 @@ test('Objective-driven format classification selects appropriate interaction for
     exampleLanguages: ['bash'],
   });
   assert.equal(venvProfile.forbidCodeEditor, true);
-  assert.equal(venvProfile.recommendedInteractionType, 'multiple_choice');
+  assert.equal(venvProfile.recommendedInteractionType, 'concept_check');
   assert.ok(venvProfile.allowedInteractionTypes.includes('terminal_command'));
+  assert.ok(venvProfile.allowedInteractionTypes.includes('multiple_choice'));
+  assert.ok(venvProfile.allowedInteractionTypes.includes('fill_in_blank'));
   assert.equal(venvProfile.allowedInteractionTypes.includes('code_editor'), false);
 
   // 2. Python implementation lesson -> code_editor, forbids terminal_command
@@ -110,10 +112,9 @@ test('Objective-driven format classification selects appropriate interaction for
     ],
   });
   assert.equal(httpConceptsProfile.forbidCodeEditor, true);
-  assert.ok(
-    httpConceptsProfile.recommendedInteractionType === 'multiple_choice' ||
-      httpConceptsProfile.recommendedInteractionType === 'scenario'
-  );
+  assert.equal(httpConceptsProfile.recommendedInteractionType, 'concept_check');
+  assert.ok(httpConceptsProfile.allowedInteractionTypes.includes('multiple_choice'));
+  assert.ok(httpConceptsProfile.allowedInteractionTypes.includes('fill_in_blank'));
 
   // 4. Async programming implementation lesson -> code_editor
   const asyncProfile = classifyLessonObjectiveForChallenge({
@@ -140,7 +141,9 @@ test('Objective-driven format classification selects appropriate interaction for
   });
   assert.equal(nonProgProfile.forbidCodeEditor, true);
   assert.equal(nonProgProfile.forbidTerminalSimulator, true);
-  assert.equal(nonProgProfile.recommendedInteractionType, 'scenario');
+  assert.equal(nonProgProfile.recommendedInteractionType, 'concept_check');
+  assert.ok(nonProgProfile.allowedInteractionTypes.includes('scenario'));
+  assert.ok(nonProgProfile.allowedInteractionTypes.includes('fill_in_blank'));
   assert.equal(nonProgProfile.allowedInteractionTypes.includes('code_editor'), false);
   assert.equal(nonProgProfile.allowedInteractionTypes.includes('debugging'), false);
 });
@@ -251,6 +254,77 @@ test('validateGeneratedChallenge accepts valid definitions for all 10 explicit C
       verificationMode: 'ai_rubric',
       responseFormat: 'short_written',
       evaluationStrategy: 'ai_rubric',
+    },
+    fill_in_blank: {
+      id: 'ex-fib',
+      lessonId: 'les-fib',
+      title: 'HTTP Idempotency Fill in the Blank',
+      type: 'guided',
+      interactionType: 'fill_in_blank',
+      prompt: 'An HTTP method where repeating the identical request leaves server state unchanged is called ___.',
+      blanks: [
+        {
+          id: 'b1',
+          label: 'Key term',
+          acceptedAnswers: ['idempotent', 'idempotency'],
+        },
+      ],
+      acceptanceCriteria: ['Names idempotency accurately'],
+      hints: ['Think of GET, PUT, and DELETE compared to POST.'],
+      verificationMode: 'deterministic_js',
+      responseFormat: 'fill_in_blank',
+      evaluationStrategy: 'deterministic_fill_in_blank',
+    },
+    concept_check: {
+      id: 'ex-cc',
+      lessonId: 'les-cc',
+      title: 'HTTP Concepts Check',
+      type: 'guided',
+      interactionType: 'concept_check',
+      prompt: 'Answer all questions to verify your understanding of every concept in this lesson.',
+      conceptQuestions: [
+        {
+          id: 'q1',
+          conceptTag: 'Idempotent Methods',
+          type: 'multiple_choice',
+          prompt: 'Which HTTP method is NOT idempotent?',
+          options: [
+            { id: 'a', label: 'GET' },
+            { id: 'b', label: 'PUT' },
+            { id: 'c', label: 'POST' },
+            { id: 'd', label: 'DELETE' },
+          ],
+          correctOptionIds: ['c'],
+          explanation: 'POST creates a new resource on each call and is not idempotent.',
+        },
+        {
+          id: 'q2',
+          conceptTag: 'Safe Methods',
+          type: 'multiple_select',
+          prompt: 'Select all HTTP status codes indicating a client error.',
+          options: [
+            { id: 'a', label: '400 Bad Request' },
+            { id: 'b', label: '201 Created' },
+            { id: 'c', label: '404 Not Found' },
+            { id: 'd', label: '503 Service Unavailable' },
+          ],
+          correctOptionIds: ['a', 'c'],
+          explanation: '4xx status codes represent client errors.',
+        },
+        {
+          id: 'q3',
+          conceptTag: 'Created Status Code',
+          type: 'fill_in_blank',
+          prompt: 'Successful resource creation returns HTTP status code ___.',
+          blanks: [{ id: 'b1', acceptedAnswers: ['201', '201 Created'] }],
+          explanation: '201 Created confirms a new resource was persisted.',
+        },
+      ],
+      acceptanceCriteria: ['Covers all taught HTTP concepts'],
+      hints: ['Review HTTP verbs and status code families.'],
+      verificationMode: 'deterministic_js',
+      responseFormat: 'concept_check',
+      evaluationStrategy: 'deterministic_concept_check',
     },
     numerical: {
       id: 'ex-num',

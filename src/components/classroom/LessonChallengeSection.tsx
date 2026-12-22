@@ -33,6 +33,7 @@ import type {
 import { routeChallengeExecution } from '../../../shared/runtimeRouting';
 import type {
   ChallengeVisibleCheck,
+  ConceptCheckAnswerItem,
   Exercise,
   LabLanguage,
   PracticeAttemptRecord,
@@ -182,6 +183,8 @@ export function LessonChallengeSection({
   studioMode = false,
 }: LessonChallengeSectionProps) {
   const [selectedOptionIds, setSelectedOptionIds] = useState<string[]>([]);
+  const [blankAnswers, setBlankAnswers] = useState<Record<string, string>>({});
+  const [conceptAnswers, setConceptAnswers] = useState<Record<string, ConceptCheckAnswerItem>>({});
   const [numericDraft, setNumericDraft] = useState('');
   const [textDraft, setTextDraft] = useState('');
   const [codeDraft, setCodeDraft] = useState('');
@@ -283,6 +286,8 @@ export function LessonChallengeSection({
     setTerminalOutput(null);
     if (!exercise || !draftKey) {
       setSelectedOptionIds([]);
+      setBlankAnswers({});
+      setConceptAnswers({});
       setNumericDraft('');
       setTextDraft('');
       setCodeDraft('');
@@ -297,6 +302,20 @@ export function LessonChallengeSection({
       busy: false,
     });
     setSelectedOptionIds(nextState.initialOptions);
+    const lastAttemptForExercise =
+      session && session.attempts.length > 0
+        ? [...session.attempts].reverse().find((a) => a.exerciseId === exercise.id)
+        : undefined;
+    setBlankAnswers(
+      lastAttemptForExercise?.submission.blankAnswers
+        ? { ...lastAttemptForExercise.submission.blankAnswers }
+        : {}
+    );
+    setConceptAnswers(
+      lastAttemptForExercise?.submission.conceptAnswers
+        ? { ...lastAttemptForExercise.submission.conceptAnswers }
+        : {}
+    );
     setNumericDraft(nextState.initialNumeric);
     setTextDraft(nextState.initialText);
     setCodeDraft(nextState.initialCode);
@@ -365,6 +384,8 @@ export function LessonChallengeSection({
         interactionType: exercise.interactionType,
         format: exercise.format,
         options: exercise.options,
+        blanks: exercise.blanks,
+        conceptQuestions: exercise.conceptQuestions,
         sequenceItems: exercise.sequenceItems,
         starterCode: exercise.starterCode,
       })
@@ -524,6 +545,28 @@ export function LessonChallengeSection({
 
   const canSubmit = (() => {
     if (!canEditSession || !exercise) return false;
+    if (exercise.format === 'concept_check') {
+      const qs = exercise.conceptQuestions ?? [];
+      if (qs.length === 0) return false;
+      return qs.every((q) => {
+        const ans = conceptAnswers[q.id];
+        if (q.type === 'fill_in_blank') {
+          const blanks = q.blanks ?? [];
+          return (
+            blanks.length > 0 &&
+            blanks.every((b) => Boolean(ans?.blankAnswers?.[b.id]?.trim()))
+          );
+        }
+        return (ans?.selectedOptionIds?.length ?? 0) > 0;
+      });
+    }
+    if (exercise.format === 'fill_in_blank') {
+      const blanks = exercise.blanks ?? [];
+      return (
+        blanks.length > 0 &&
+        blanks.every((b) => Boolean(blankAnswers[b.id]?.trim()))
+      );
+    }
     if (isObjectivePracticeFormat(exercise.format)) {
       return selectedOptionIds.length > 0;
     }
@@ -580,6 +623,8 @@ export function LessonChallengeSection({
   const isCodeEditorVisible =
     exercise !== null &&
     !isObjectivePracticeFormat(exercise.format) &&
+    exercise.format !== 'concept_check' &&
+    exercise.format !== 'fill_in_blank' &&
     exercise.format !== 'numerical' &&
     exercise.format !== 'terminal_command' &&
     exercise.format !== 'sequence' &&
@@ -716,19 +761,22 @@ export function LessonChallengeSection({
 
   const handleSubmit = async () => {
     if (!exercise || !canSubmit) return;
-    const payload: PracticeSubmissionPayload = isObjectivePracticeFormat(
-      exercise.format
-    )
-      ? { selectedOptionIds }
-      : exercise.format === 'sequence'
-        ? { orderedItemIds }
-        : exercise.format === 'terminal_command'
-          ? { commandResponse: commandDraft.trim() }
-          : exercise.format === 'numerical'
-            ? { numericResponse: numericDraft.trim() }
-            : isCodePracticeFormat(exercise.format)
-              ? { codeResponse: codeDraft }
-              : { textResponse: textDraft.trim() };
+    const payload: PracticeSubmissionPayload =
+      exercise.format === 'concept_check'
+        ? { conceptAnswers }
+        : exercise.format === 'fill_in_blank'
+          ? { blankAnswers }
+          : isObjectivePracticeFormat(exercise.format)
+            ? { selectedOptionIds }
+            : exercise.format === 'sequence'
+              ? { orderedItemIds }
+              : exercise.format === 'terminal_command'
+                ? { commandResponse: commandDraft.trim() }
+                : exercise.format === 'numerical'
+                  ? { numericResponse: numericDraft.trim() }
+                  : isCodePracticeFormat(exercise.format)
+                    ? { codeResponse: codeDraft }
+                    : { textResponse: textDraft.trim() };
 
     knownAttemptIdsRef.current = new Set(
       (session?.attempts ?? []).map((a) => a.id)
@@ -1498,7 +1546,225 @@ export function LessonChallengeSection({
 
           {/* Format-Specific Answer Editor */}
           <div className="space-y-3">
-            {isObjectivePracticeFormat(exercise.format) && exercise.options ? (
+            {exercise.format === 'concept_check' && exercise.conceptQuestions ? (
+              <div data-testid="challenge-concept-check" className="space-y-3.5">
+                <div className="flex flex-wrap items-center justify-between gap-2 text-xs text-slate-300">
+                  <span className="font-medium">
+                    Concept Check · {exercise.conceptQuestions.length} Questions
+                  </span>
+                  <span className="text-[11px] font-mono text-slate-400">
+                    {
+                      exercise.conceptQuestions.filter((q) => {
+                        const ans = conceptAnswers[q.id];
+                        if (q.type === 'fill_in_blank') {
+                          const blanks = q.blanks ?? [];
+                          return (
+                            blanks.length > 0 &&
+                            blanks.every((b) => Boolean(ans?.blankAnswers?.[b.id]?.trim()))
+                          );
+                        }
+                        return (ans?.selectedOptionIds?.length ?? 0) > 0;
+                      }).length
+                    }{' '}
+                    / {exercise.conceptQuestions.length} concepts answered
+                  </span>
+                </div>
+
+                {exercise.conceptQuestions.map((q, qIdx) => {
+                  const ans = conceptAnswers[q.id] ?? {};
+                  const critResult = viewedAttempt?.evaluation.criterionResults.find(
+                    (c) => c.criterionId === q.id
+                  );
+                  const cardBorder = critResult
+                    ? critResult.met === 'full'
+                      ? 'border-emerald-500/40 bg-emerald-500/5'
+                      : critResult.met === 'partial'
+                        ? 'border-amber-500/40 bg-amber-500/5'
+                        : 'border-rose-500/40 bg-rose-500/5'
+                    : 'border-white/10 bg-[#0F1420]';
+                  const typeLabel =
+                    q.type === 'multiple_select'
+                      ? 'Multi-Select'
+                      : q.type === 'fill_in_blank'
+                        ? 'Fill in the Blank'
+                        : 'Single Choice';
+
+                  return (
+                    <div
+                      key={q.id}
+                      data-testid={`concept-question-${q.id}`}
+                      className={`p-3.5 rounded-xl border space-y-2.5 ${cardBorder}`}
+                    >
+                      <div className="flex flex-wrap items-center justify-between gap-2">
+                        <div className="flex flex-wrap items-center gap-2">
+                          <span className="inline-flex items-center justify-center w-5 h-5 rounded-full bg-white/10 text-[10px] font-mono text-slate-200">
+                            {qIdx + 1}
+                          </span>
+                          <span className="px-2 py-0.5 rounded-full bg-blue-500/15 border border-blue-500/30 text-[10px] font-medium text-blue-200">
+                            {q.conceptTag}
+                          </span>
+                          <span className="text-[10px] text-slate-400">
+                            {typeLabel}
+                          </span>
+                        </div>
+                        {critResult && (
+                          <span
+                            className={`text-[11px] font-medium ${
+                              critResult.met === 'full'
+                                ? 'text-emerald-300'
+                                : critResult.met === 'partial'
+                                  ? 'text-amber-300'
+                                  : 'text-rose-300'
+                            }`}
+                          >
+                            {critResult.met === 'full'
+                              ? '✓ Correct'
+                              : critResult.met === 'partial'
+                                ? `~ Partial (${critResult.scorePercent}%)`
+                                : '✕ Incorrect'}
+                          </span>
+                        )}
+                      </div>
+
+                      <p className="text-xs sm:text-sm text-slate-100 leading-relaxed whitespace-pre-wrap">
+                        {q.prompt}
+                      </p>
+
+                      {q.type === 'fill_in_blank' && q.blanks ? (
+                        <div className="space-y-2">
+                          {q.blanks.map((b) => (
+                            <div key={b.id} className="space-y-1">
+                              {b.label && (
+                                <label
+                                  htmlFor={`cc-${q.id}-${b.id}`}
+                                  className="block text-[11px] text-slate-400"
+                                >
+                                  {b.label}
+                                </label>
+                              )}
+                              <input
+                                id={`cc-${q.id}-${b.id}`}
+                                type="text"
+                                disabled={!canEditSession}
+                                value={ans.blankAnswers?.[b.id] ?? ''}
+                                onChange={(e) => {
+                                  const val = e.target.value;
+                                  setConceptAnswers((prev) => ({
+                                    ...prev,
+                                    [q.id]: {
+                                      ...prev[q.id],
+                                      blankAnswers: {
+                                        ...(prev[q.id]?.blankAnswers ?? {}),
+                                        [b.id]: val,
+                                      },
+                                    },
+                                  }));
+                                }}
+                                placeholder={b.placeholder || 'Type your answer...'}
+                                className="w-full rounded-lg bg-[#111622] border border-white/15 px-3 py-2 text-xs text-slate-100 font-mono placeholder:text-slate-500 focus:border-blue-500 focus:outline-none disabled:opacity-60"
+                              />
+                            </div>
+                          ))}
+                        </div>
+                      ) : q.options ? (
+                        <div
+                          role={q.type === 'multiple_choice' ? 'radiogroup' : 'group'}
+                          className="space-y-1.5"
+                        >
+                          {q.options.map((opt) => {
+                            const selected = (ans.selectedOptionIds ?? []).includes(opt.id);
+                            return (
+                              <button
+                                key={opt.id}
+                                type="button"
+                                role={q.type === 'multiple_choice' ? 'radio' : 'checkbox'}
+                                aria-checked={selected}
+                                disabled={!canEditSession}
+                                onClick={() => {
+                                  setConceptAnswers((prev) => {
+                                    const current = prev[q.id]?.selectedOptionIds ?? [];
+                                    const nextIds =
+                                      q.type === 'multiple_choice'
+                                        ? [opt.id]
+                                        : current.includes(opt.id)
+                                          ? current.filter((id) => id !== opt.id)
+                                          : [...current, opt.id];
+                                    return {
+                                      ...prev,
+                                      [q.id]: {
+                                        ...prev[q.id],
+                                        selectedOptionIds: nextIds,
+                                      },
+                                    };
+                                  });
+                                }}
+                                className={`w-full text-left p-2.5 rounded-lg border text-xs transition-colors flex items-start gap-2.5 ${
+                                  selected
+                                    ? 'border-blue-500/60 bg-blue-500/15 text-white'
+                                    : 'border-white/10 bg-[#111622] hover:border-white/25 text-slate-200'
+                                } disabled:opacity-60`}
+                              >
+                                <span
+                                  className={`mt-0.5 w-4 h-4 shrink-0 flex items-center justify-center border text-[10px] font-mono ${
+                                    q.type === 'multiple_choice' ? 'rounded-full' : 'rounded'
+                                  } ${
+                                    selected
+                                      ? 'border-blue-400 bg-blue-500 text-white'
+                                      : 'border-white/25 text-slate-400'
+                                  }`}
+                                >
+                                  {opt.id.toUpperCase()}
+                                </span>
+                                <span className="leading-relaxed">{opt.label}</span>
+                              </button>
+                            );
+                          })}
+                        </div>
+                      ) : null}
+
+                      {critResult && (
+                        <div className="pt-2 border-t border-white/10 space-y-1 text-[11px] text-slate-300">
+                          {critResult.met !== 'full' && (
+                            <p className="text-slate-200">
+                              <span className="text-slate-400">Your answer:</span>{' '}
+                              {critResult.actual ?? '(blank)'} ·{' '}
+                              <span className="text-emerald-300">Expected:</span>{' '}
+                              {critResult.expected ?? ''}
+                            </p>
+                          )}
+                          <p className="text-slate-300">{critResult.feedback}</p>
+                        </div>
+                      )}
+                    </div>
+                  );
+                })}
+              </div>
+            ) : exercise.format === 'fill_in_blank' && exercise.blanks ? (
+              <div data-testid="challenge-fill-in-blank" className="space-y-2.5">
+                {exercise.blanks.map((b) => (
+                  <div key={b.id} className="space-y-1">
+                    <label
+                      htmlFor={`fib-${b.id}`}
+                      className="block text-xs text-slate-300"
+                    >
+                      {b.label || `Blank (${b.id})`}
+                    </label>
+                    <input
+                      id={`fib-${b.id}`}
+                      type="text"
+                      disabled={!canEditSession}
+                      value={blankAnswers[b.id] ?? ''}
+                      onChange={(e) => {
+                        const val = e.target.value;
+                        setBlankAnswers((prev) => ({ ...prev, [b.id]: val }));
+                      }}
+                      placeholder={b.placeholder || 'Type your answer...'}
+                      className="w-full rounded-lg bg-[#111622] border border-white/15 px-3.5 py-2.5 text-sm text-slate-100 font-mono placeholder:text-slate-500 focus:border-blue-500 focus:outline-none disabled:opacity-60"
+                    />
+                  </div>
+                ))}
+              </div>
+            ) : isObjectivePracticeFormat(exercise.format) && exercise.options ? (
               <div className="space-y-2.5">
                 <div
                   role={

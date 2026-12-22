@@ -7,6 +7,8 @@ import type {
   ChallengePrivateTestCase,
   ChallengeRuntimeRequirements,
   ChallengeVisibleCheck,
+  ConceptCheckBlankFull,
+  ConceptCheckQuestionFull,
   Exercise,
   InstructionalFormat,
   LabLanguage,
@@ -1051,6 +1053,8 @@ export interface GeneratedChallengeValidationInput {
   hints?: ReadonlyArray<string | { guidance?: string; prompt?: string }>;
   options?: ReadonlyArray<PracticeExerciseOption>;
   correctOptionIds?: ReadonlyArray<string>;
+  blanks?: ReadonlyArray<ConceptCheckBlankFull>;
+  conceptQuestions?: ReadonlyArray<ConceptCheckQuestionFull>;
   expectedNumericValue?: number;
   numericTolerance?: number;
   numericUnit?: string;
@@ -1251,6 +1255,135 @@ export function validateGeneratedChallenge(
     }
     if (input.runtimeRequirements) {
       errors.push(`${parsedType} must not declare code runtimeRequirements.`);
+    }
+  } else if (parsedType === 'fill_in_blank') {
+    const blanks = (input.blanks ?? []).filter((b) => b?.id?.trim());
+    if (blanks.length === 0) {
+      errors.push('fill_in_blank requires at least 1 blank definition.');
+    }
+    const blankIds = new Set<string>();
+    for (const b of blanks) {
+      const idKey = b.id.trim().toLowerCase();
+      if (blankIds.has(idKey)) {
+        errors.push(`fill_in_blank contains duplicate blank id "${b.id}".`);
+      }
+      blankIds.add(idKey);
+      const accepted = (b.acceptedAnswers ?? []).map((a) => a.trim()).filter(Boolean);
+      if (accepted.length === 0) {
+        errors.push(`fill_in_blank blank "${b.id}" must specify at least 1 acceptedAnswer.`);
+      }
+    }
+    if (input.starterCode && input.starterCode.trim().length > 0) {
+      errors.push('fill_in_blank must not include starterCode.');
+    }
+    if (input.runtimeRequirements) {
+      errors.push('fill_in_blank must not declare code runtimeRequirements.');
+    }
+  } else if (parsedType === 'concept_check') {
+    const qs = input.conceptQuestions ?? [];
+    if (qs.length < 3) {
+      errors.push(
+        `concept_check requires at least 3 questions covering the lesson concepts (found ${qs.length}).`
+      );
+    } else if (qs.length > 10) {
+      errors.push(`concept_check allows at most 10 questions (found ${qs.length}).`);
+    }
+    const seenIds = new Set<string>();
+    const seenConcepts = new Set<string>();
+    for (let i = 0; i < qs.length; i++) {
+      const q = qs[i];
+      const qId = (q?.id ?? '').trim();
+      const conceptTag = (q?.conceptTag ?? '').trim();
+      if (!qId) {
+        errors.push(`conceptQuestions[${i}] requires a non-empty id.`);
+      } else if (seenIds.has(qId.toLowerCase())) {
+        errors.push(`conceptQuestions[${i}] duplicates id "${qId}".`);
+      } else {
+        seenIds.add(qId.toLowerCase());
+      }
+      if (!conceptTag) {
+        errors.push(`conceptQuestions[${i}] requires a non-empty conceptTag.`);
+      } else if (seenConcepts.has(conceptTag.toLowerCase())) {
+        errors.push(
+          `conceptQuestions[${i}] duplicates conceptTag "${conceptTag}"; each question should cover a distinct concept.`
+        );
+      } else {
+        seenConcepts.add(conceptTag.toLowerCase());
+      }
+      if ((q?.prompt ?? '').trim().length < 8) {
+        errors.push(`conceptQuestions[${i}] prompt is missing or too short.`);
+      }
+      if (!(q?.explanation ?? '').trim()) {
+        errors.push(`conceptQuestions[${i}] requires a non-empty explanation.`);
+      }
+      if (q.type === 'multiple_choice' || q.type === 'multiple_select') {
+        const opts = (q.options ?? []).filter((o) => o?.id?.trim() && o?.label?.trim());
+        if (opts.length < 3) {
+          errors.push(
+            `conceptQuestions[${i}] (${q.type}) requires at least 3 options (found ${opts.length}).`
+          );
+        }
+        const optIds = new Set<string>();
+        const optLabels = new Set<string>();
+        for (const o of opts) {
+          const ok = o.id.trim().toLowerCase();
+          const lk = o.label.trim().toLowerCase();
+          if (optIds.has(ok)) {
+            errors.push(`conceptQuestions[${i}] has duplicate option id "${o.id}".`);
+          }
+          optIds.add(ok);
+          if (optLabels.has(lk)) {
+            errors.push(`conceptQuestions[${i}] has duplicate option label "${o.label}".`);
+          }
+          optLabels.add(lk);
+          if (/^option\s+[a-f0-9]$/i.test(o.label.trim())) {
+            errors.push(`conceptQuestions[${i}] contains placeholder option "${o.label}".`);
+          }
+        }
+        const rawOptIds = new Set(opts.map((o) => o.id.trim()));
+        const correctIds = (q.correctOptionIds ?? []).map((id) => id.trim()).filter(Boolean);
+        if (correctIds.length === 0) {
+          errors.push(`conceptQuestions[${i}] (${q.type}) must specify correctOptionIds.`);
+        } else if (q.type === 'multiple_choice' && correctIds.length !== 1) {
+          errors.push(
+            `conceptQuestions[${i}] (multiple_choice) must specify exactly 1 correctOptionId.`
+          );
+        }
+        for (const cid of correctIds) {
+          if (!rawOptIds.has(cid)) {
+            errors.push(
+              `conceptQuestions[${i}] correctOptionId "${cid}" does not match any option id.`
+            );
+          }
+        }
+      } else if (q.type === 'fill_in_blank') {
+        const blanks = (q.blanks ?? []).filter((b) => b?.id?.trim());
+        if (blanks.length === 0) {
+          errors.push(`conceptQuestions[${i}] (fill_in_blank) requires at least 1 blank.`);
+        }
+        const blankIds = new Set<string>();
+        for (const b of blanks) {
+          const bk = b.id.trim().toLowerCase();
+          if (blankIds.has(bk)) {
+            errors.push(`conceptQuestions[${i}] has duplicate blank id "${b.id}".`);
+          }
+          blankIds.add(bk);
+          const accepted = (b.acceptedAnswers ?? []).map((a) => a.trim()).filter(Boolean);
+          if (accepted.length === 0) {
+            errors.push(
+              `conceptQuestions[${i}] blank "${b.id}" must specify at least 1 acceptedAnswer.`
+            );
+          }
+        }
+      } else {
+        errors.push(`conceptQuestions[${i}] has invalid type "${String(q.type)}".`);
+      }
+    }
+    if (input.starterCode && input.starterCode.trim().length > 0) {
+      errors.push('concept_check must not include starterCode.');
+    }
+    if (input.runtimeRequirements) {
+      errors.push('concept_check must not declare code runtimeRequirements.');
     }
   } else if (parsedType === 'code_editor' || parsedType === 'debugging') {
     const lang = normalizeLabLangStrict(
@@ -1555,6 +1688,8 @@ export function toPublicLessonExercise(exe: Exercise): PublicLessonExercise {
     responseFormat: exe.responseFormat,
     options: exe.options,
     correctOptionIds: exe.correctOptionIds,
+    blanks: exe.blanks,
+    conceptQuestions: exe.conceptQuestions,
     expectedNumericValue: exe.expectedNumericValue,
     acceptedCommands: exe.acceptedCommands,
     sequenceItems: exe.sequenceItems,
@@ -1577,6 +1712,37 @@ export function toPublicLessonExercise(exe: Exercise): PublicLessonExercise {
     verificationMode: exe.verificationMode,
     ...(exe.responseFormat !== undefined ? { responseFormat: exe.responseFormat } : {}),
     ...(exe.options ? { options: exe.options.map((o) => ({ id: o.id, label: o.label })) } : {}),
+    ...(exe.blanks
+      ? {
+          blanks: exe.blanks.map((b) => ({
+            id: b.id,
+            ...(b.label !== undefined ? { label: b.label } : {}),
+            ...(b.placeholder !== undefined ? { placeholder: b.placeholder } : {}),
+          })),
+        }
+      : {}),
+    ...(exe.conceptQuestions
+      ? {
+          conceptQuestions: exe.conceptQuestions.map((q) => ({
+            id: q.id,
+            conceptTag: q.conceptTag,
+            type: q.type,
+            prompt: q.prompt,
+            ...(q.options
+              ? { options: q.options.map((o) => ({ id: o.id, label: o.label })) }
+              : {}),
+            ...(q.blanks
+              ? {
+                  blanks: q.blanks.map((b) => ({
+                    id: b.id,
+                    ...(b.label !== undefined ? { label: b.label } : {}),
+                    ...(b.placeholder !== undefined ? { placeholder: b.placeholder } : {}),
+                  })),
+                }
+              : {}),
+          })),
+        }
+      : {}),
     ...(exe.numericUnit !== undefined ? { numericUnit: exe.numericUnit } : {}),
     ...(exe.roundingInstruction !== undefined
       ? { roundingInstruction: exe.roundingInstruction }
@@ -1653,7 +1819,7 @@ export function sanitizeAssessmentForClient(assessment: Assessment): Assessment 
 export function sanitizeLessonForClient(lesson: Lesson): Lesson {
   return {
     ...lesson,
-    exercises: lesson.exercises.map(sanitizeExerciseForClient),
+    exercises: lesson.exercises.map(sanitizeExerciseForClient) as Exercise[],
   };
 }
 

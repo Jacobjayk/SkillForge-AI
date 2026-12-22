@@ -445,6 +445,18 @@ const SubmitPracticeSchema = z.object({
     .object({
       textResponse: z.string().max(8000).optional(),
       selectedOptionIds: z.array(z.string().trim().min(1).max(40)).max(16).optional(),
+      blankAnswers: z.record(z.string().trim().min(1).max(40), z.string().max(400)).optional(),
+      conceptAnswers: z
+        .record(
+          z.string().trim().min(1).max(40),
+          z
+            .object({
+              selectedOptionIds: z.array(z.string().trim().min(1).max(40)).max(16).optional(),
+              blankAnswers: z.record(z.string().trim().min(1).max(40), z.string().max(400)).optional(),
+            })
+            .strict()
+        )
+        .optional(),
       numericResponse: z.string().max(120).optional(),
       codeResponse: z.string().max(12000).optional(),
       commandResponse: z.string().max(4000).optional(),
@@ -7040,9 +7052,27 @@ apiRouter.post(
 
     const exercise = session.currentExercise;
     const hasAnswer =
-      (exercise.format === 'multiple_choice' ||
-        exercise.format === 'multiple_select')
-        ? (submission.selectedOptionIds?.length ?? 0) > 0
+      exercise.format === 'concept_check'
+        ? Boolean(
+            submission.conceptAnswers &&
+              Object.values(submission.conceptAnswers).some(
+                (item) =>
+                  (item.selectedOptionIds?.length ?? 0) > 0 ||
+                  Boolean(
+                    item.blankAnswers &&
+                      Object.values(item.blankAnswers).some((v) => v.trim().length > 0)
+                  )
+              )
+          )
+        : exercise.format === 'fill_in_blank'
+          ? Boolean(
+              (submission.blankAnswers &&
+                Object.values(submission.blankAnswers).some((v) => v.trim().length > 0)) ||
+                (submission.textResponse ?? '').trim()
+            )
+          : (exercise.format === 'multiple_choice' ||
+              exercise.format === 'multiple_select')
+            ? (submission.selectedOptionIds?.length ?? 0) > 0
         : exercise.format === 'sequence'
           ? ((submission.orderedItemIds ?? submission.selectedOptionIds)?.length ?? 0) > 0
           : exercise.format === 'terminal_command'

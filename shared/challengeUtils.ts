@@ -422,6 +422,15 @@ export function parseChallengeInteractionType(
     case 'checkbox':
     case 'checkboxes':
       return 'multiple_select';
+    case 'fill_in_blank':
+    case 'fill_in':
+    case 'fill_in_the_blank':
+    case 'cloze':
+      return 'fill_in_blank';
+    case 'concept_check':
+    case 'concept_quiz':
+    case 'mcq_and_fill_in':
+      return 'concept_check';
     case 'short_written':
     case 'short_answer':
     case 'concise_text':
@@ -472,6 +481,10 @@ export function interactionTypeToPracticeFormat(
       return 'multiple_choice';
     case 'multiple_select':
       return 'multiple_select';
+    case 'fill_in_blank':
+      return 'fill_in_blank';
+    case 'concept_check':
+      return 'concept_check';
     case 'short_text':
       return 'short_written';
     case 'numerical':
@@ -497,6 +510,8 @@ export function resolveChallengeInteractionType(input: {
   responseFormat?: PracticeExerciseFormat | string | null;
   options?: ReadonlyArray<PracticeExerciseOption>;
   correctOptionIds?: ReadonlyArray<string>;
+  blanks?: ReadonlyArray<{ id: string }>;
+  conceptQuestions?: ReadonlyArray<{ id: string }>;
   expectedNumericValue?: number;
   acceptedCommands?: ReadonlyArray<string>;
   sequenceItems?: ReadonlyArray<PracticeExerciseOption>;
@@ -506,6 +521,12 @@ export function resolveChallengeInteractionType(input: {
   const direct = parseChallengeInteractionType(input.interactionType);
   if (direct) return direct;
 
+  if (input.conceptQuestions && input.conceptQuestions.length > 0) {
+    return 'concept_check';
+  }
+  if (input.blanks && input.blanks.length > 0) {
+    return 'fill_in_blank';
+  }
   if (input.sequenceItems && input.sequenceItems.length >= 2) {
     return 'sequence';
   }
@@ -593,8 +614,10 @@ export function classifyLessonObjectiveForChallenge(params: {
         recommendedInteractionType: 'numerical',
         allowedInteractionTypes: [
           'numerical',
+          'concept_check',
           'multiple_choice',
           'multiple_select',
+          'fill_in_blank',
           'short_text',
           'structured_response',
         ],
@@ -614,8 +637,10 @@ export function classifyLessonObjectiveForChallenge(params: {
         recommendedInteractionType: 'sequence',
         allowedInteractionTypes: [
           'sequence',
+          'concept_check',
           'multiple_choice',
           'multiple_select',
+          'fill_in_blank',
           'scenario',
           'structured_response',
         ],
@@ -633,10 +658,12 @@ export function classifyLessonObjectiveForChallenge(params: {
     ) {
       return {
         category: 'non_programming_analysis',
-        recommendedInteractionType: 'multiple_choice',
+        recommendedInteractionType: 'concept_check',
         allowedInteractionTypes: [
+          'concept_check',
           'multiple_choice',
           'multiple_select',
+          'fill_in_blank',
           'short_text',
           'scenario',
           'numerical',
@@ -646,25 +673,27 @@ export function classifyLessonObjectiveForChallenge(params: {
         forbidCodeEditor: true,
         forbidTerminalSimulator: true,
         rationale:
-          'Conceptual non-programming objective maps to knowledge check, short text, or scenario analysis.',
+          'Conceptual non-programming objective should test all lesson concepts using multi-question MCQ and/or fill-in-the-blank checks.',
       };
     }
     return {
       category: 'non_programming_analysis',
-      recommendedInteractionType: 'scenario',
+      recommendedInteractionType: 'concept_check',
       allowedInteractionTypes: [
+        'concept_check',
+        'multiple_choice',
+        'multiple_select',
+        'fill_in_blank',
         'scenario',
         'structured_response',
         'short_text',
-        'multiple_choice',
-        'multiple_select',
         'sequence',
         'numerical',
       ],
       forbidCodeEditor: true,
       forbidTerminalSimulator: true,
       rationale:
-        'Applied non-programming objective maps to realistic scenario decision or structured response.',
+        'Non-programming lesson should assess understanding of every concept with multi-question MCQ and/or fill-in-the-blank checks (or scenario analysis).',
     };
   }
 
@@ -687,10 +716,12 @@ export function classifyLessonObjectiveForChallenge(params: {
       );
     return {
       category: 'environment_and_cli',
-      recommendedInteractionType: prefersTerminal ? 'terminal_command' : 'multiple_choice',
+      recommendedInteractionType: prefersTerminal ? 'terminal_command' : 'concept_check',
       allowedInteractionTypes: [
+        'concept_check',
         'multiple_choice',
         'multiple_select',
+        'fill_in_blank',
         'terminal_command',
         'sequence',
         'short_text',
@@ -698,7 +729,7 @@ export function classifyLessonObjectiveForChallenge(params: {
       forbidCodeEditor: true,
       forbidTerminalSimulator: false,
       rationale:
-        'Virtual environment, package manager, or shell/CLI command lessons cannot run inside a Python/Pyodide code editor and must use command selection (multiple_choice/multiple_select), simulated terminal_command, or step sequence.',
+        'Virtual environment, package manager, or shell/CLI command lessons cannot run inside a Python/Pyodide code editor and must use multi-question MCQ/fill-in concept checks, simulated terminal_command, or step sequence.',
     };
   }
 
@@ -735,17 +766,14 @@ export function classifyLessonObjectiveForChallenge(params: {
       ));
 
   if (conceptualSignal) {
-    const prefersScenario =
-      params.lessonFormat === 'architecture_and_design' ||
-      /\b(trade-?offs?|choose|decision|architecture|design|when\s+to\s+use|incident|scenario)\b/i.test(
-        combined
-      );
     return {
       category: 'conceptual_or_protocol',
-      recommendedInteractionType: prefersScenario ? 'scenario' : 'multiple_choice',
+      recommendedInteractionType: 'concept_check',
       allowedInteractionTypes: [
+        'concept_check',
         'multiple_choice',
         'multiple_select',
+        'fill_in_blank',
         'scenario',
         'short_text',
         'sequence',
@@ -754,7 +782,7 @@ export function classifyLessonObjectiveForChallenge(params: {
       forbidCodeEditor: true,
       forbidTerminalSimulator: true,
       rationale:
-        'Conceptual/protocol/architecture objective should assess conceptual discrimination or scenario reasoning rather than forcing boilerplate code.',
+        'Conceptual/protocol/architecture objective should assess every taught concept using multi-question MCQ and/or fill-in-the-blank checks rather than forcing boilerplate code.',
     };
   }
 

@@ -234,6 +234,13 @@ export function isPracticeSessionStaleForLesson(
   }
 
   if (
+    Boolean(primaryExercise?.conceptQuestions?.length) !==
+    Boolean(session.currentExercise.conceptQuestions?.length)
+  ) {
+    return true;
+  }
+
+  if (
     primaryExercise &&
     session.currentExercise.generatedByModel === 'lesson_embedded_challenge' &&
     session.currentExercise.id !== `lesson-chal-${lesson.id}-${primaryExercise.id}`
@@ -1166,6 +1173,8 @@ export function sanitizeExerciseForLearner(
     format: exercise.format,
     options: exercise.options,
     correctOptionIds: exercise.correctOptionIds,
+    blanks: exercise.blanks,
+    conceptQuestions: exercise.conceptQuestions,
     expectedNumericValue: exercise.expectedNumericValue,
     acceptedCommands: exercise.acceptedCommands,
     sequenceItems: exercise.sequenceItems,
@@ -1230,6 +1239,37 @@ export function sanitizeExerciseForLearner(
     selectionRationale: exercise.selectionRationale,
     ...(exercise.noveltyNote ? { noveltyNote: exercise.noveltyNote } : {}),
     ...(exercise.options ? { options: exercise.options.map((o) => ({ ...o })) } : {}),
+    ...(exercise.blanks
+      ? {
+          blanks: exercise.blanks.map((b) => ({
+            id: b.id,
+            ...(b.label !== undefined ? { label: b.label } : {}),
+            ...(b.placeholder !== undefined ? { placeholder: b.placeholder } : {}),
+          })),
+        }
+      : {}),
+    ...(exercise.conceptQuestions
+      ? {
+          conceptQuestions: exercise.conceptQuestions.map((q) => ({
+            id: q.id,
+            conceptTag: q.conceptTag,
+            type: q.type,
+            prompt: q.prompt,
+            ...(q.options
+              ? { options: q.options.map((o) => ({ id: o.id, label: o.label })) }
+              : {}),
+            ...(q.blanks
+              ? {
+                  blanks: q.blanks.map((b) => ({
+                    id: b.id,
+                    ...(b.label !== undefined ? { label: b.label } : {}),
+                    ...(b.placeholder !== undefined ? { placeholder: b.placeholder } : {}),
+                  })),
+                }
+              : {}),
+          })),
+        }
+      : {}),
     ...(exercise.numericUnit ? { numericUnit: exercise.numericUnit } : {}),
     ...(exercise.roundingInstruction
       ? { roundingInstruction: exercise.roundingInstruction }
@@ -1388,10 +1428,20 @@ export function buildPracticeExerciseFromLessonExercise(params: {
     Boolean(exercise.acceptedCommands && exercise.acceptedCommands.length >= 1) ||
     explicitInteraction === 'terminal_command' ||
     exercise.responseFormat === 'terminal_command';
+  const hasRealConceptCheck =
+    Boolean(exercise.conceptQuestions && exercise.conceptQuestions.length > 0) ||
+    explicitInteraction === 'concept_check' ||
+    exercise.responseFormat === 'concept_check';
+  const hasRealBlanks =
+    Boolean(exercise.blanks && exercise.blanks.length > 0) ||
+    explicitInteraction === 'fill_in_blank' ||
+    exercise.responseFormat === 'fill_in_blank';
 
   const isSetupConfirm =
     !hasRealSequence &&
     !hasRealTerminal &&
+    !hasRealConceptCheck &&
+    !hasRealBlanks &&
     (!exercise.options || exercise.options.length < 2) &&
     !exercise.sandboxTestCode?.trim() &&
     isSetupConfirmationLesson(lesson.title, exercise.title, exercise.prompt);
@@ -1400,16 +1450,22 @@ export function buildPracticeExerciseFromLessonExercise(params: {
     !isSetupConfirm &&
     !hasRealTerminal &&
     !hasRealSequence &&
+    !hasRealConceptCheck &&
+    !hasRealBlanks &&
     (!exercise.options || exercise.options.length < 2) &&
     !exercise.sandboxTestCode?.trim() &&
     isCliCommandLesson(lesson.title, exercise.title, exercise.prompt);
 
   const inferredFormat: PracticeExerciseFormat = isSetupConfirm
     ? 'multiple_choice'
-    : hasRealTerminal
-      ? 'terminal_command'
-      : hasRealSequence
-        ? 'sequence'
+    : hasRealConceptCheck
+      ? 'concept_check'
+      : hasRealBlanks
+        ? 'fill_in_blank'
+        : hasRealTerminal
+          ? 'terminal_command'
+          : hasRealSequence
+            ? 'sequence'
         : explicitInteraction
           ? interactionTypeToPracticeFormat(explicitInteraction)
           : isCliCmd
@@ -1439,6 +1495,8 @@ export function buildPracticeExerciseFromLessonExercise(params: {
     format: inferredFormat,
     options: isSetupConfirm ? SETUP_CONFIRMATION_OPTIONS : exercise.options,
     correctOptionIds: exercise.correctOptionIds,
+    blanks: exercise.blanks,
+    conceptQuestions: exercise.conceptQuestions,
     expectedNumericValue: exercise.expectedNumericValue,
     acceptedCommands: exercise.acceptedCommands,
     sequenceItems: exercise.sequenceItems,
@@ -1521,18 +1579,26 @@ export function buildPracticeExerciseFromLessonExercise(params: {
 
   const splitCriteriaForRubric = normalizedContract.instructions;
 
-  const rubricCriteria: import('../../shared/types').PracticeRubricCriterion[] = (
-    splitCriteriaForRubric.length > 0
-      ? splitCriteriaForRubric
-      : ['Demonstrates accurate, verifiable understanding of the lesson objective.']
-  )
-    .slice(0, 6)
-    .map((desc, idx, arr) => ({
-      id: `crit-${idx + 1}`,
-      description: desc,
-      weight: Math.round((100 / arr.length) * 10) / 10,
-      requiredForFullCredit: idx === 0,
-    }));
+  const rubricCriteria: import('../../shared/types').PracticeRubricCriterion[] =
+    exercise.conceptQuestions && exercise.conceptQuestions.length > 0
+      ? exercise.conceptQuestions.map((q, _idx, arr) => ({
+          id: q.id,
+          description: `${q.conceptTag}: ${q.prompt}`,
+          weight: Math.round((100 / arr.length) * 10) / 10,
+          requiredForFullCredit: true,
+        }))
+      : (
+          splitCriteriaForRubric.length > 0
+            ? splitCriteriaForRubric
+            : ['Demonstrates accurate, verifiable understanding of the lesson objective.']
+        )
+          .slice(0, 6)
+          .map((desc, idx, arr) => ({
+            id: `crit-${idx + 1}`,
+            description: desc,
+            weight: Math.round((100 / arr.length) * 10) / 10,
+            requiredForFullCredit: idx === 0,
+          }));
 
   const criteriaSummary =
     splitCriteriaForRubric.length > 0
@@ -1593,6 +1659,31 @@ export function buildPracticeExerciseFromLessonExercise(params: {
     ...(effectiveOptions ? { options: effectiveOptions } : {}),
     ...(effectiveCorrectOptionIds
       ? { correctOptionIds: effectiveCorrectOptionIds }
+      : {}),
+    ...(exercise.blanks
+      ? {
+          blanks: exercise.blanks.map((b) => ({
+            ...b,
+            acceptedAnswers: [...b.acceptedAnswers],
+          })),
+        }
+      : {}),
+    ...(exercise.conceptQuestions
+      ? {
+          conceptQuestions: exercise.conceptQuestions.map((q) => ({
+            ...q,
+            ...(q.options ? { options: q.options.map((o) => ({ ...o })) } : {}),
+            ...(q.correctOptionIds ? { correctOptionIds: [...q.correctOptionIds] } : {}),
+            ...(q.blanks
+              ? {
+                  blanks: q.blanks.map((b) => ({
+                    ...b,
+                    acceptedAnswers: [...b.acceptedAnswers],
+                  })),
+                }
+              : {}),
+          })),
+        }
       : {}),
     ...(typeof exercise.expectedNumericValue === 'number'
       ? {

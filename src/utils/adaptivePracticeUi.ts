@@ -42,6 +42,10 @@ export function formatPracticeFormatLabel(format: PracticeExerciseFormat): strin
       return 'Multiple Choice';
     case 'multiple_select':
       return 'Multi-Select';
+    case 'fill_in_blank':
+      return 'Fill in the Blank';
+    case 'concept_check':
+      return 'Concept Check';
     case 'short_written':
       return 'Short Written';
     case 'extended_written':
@@ -128,6 +132,10 @@ export function formatInteractionTypeLabel(
       return 'Multiple Choice';
     case 'multiple_select':
       return 'Multi-Select';
+    case 'fill_in_blank':
+      return 'Fill in the Blank';
+    case 'concept_check':
+      return 'Concept Check';
     case 'short_text':
       return 'Short Text';
     case 'numerical':

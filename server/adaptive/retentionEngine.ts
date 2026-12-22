@@ -52,6 +52,8 @@ const PROGRAMMING_ONLY_FORMATS = new Set<PracticeExerciseFormat>([
 const OBJECTIVE_ONLY_FORMATS = new Set<PracticeExerciseFormat>([
   'multiple_choice',
   'multiple_select',
+  'fill_in_blank',
+  'concept_check',
   'numerical',
 ]);
 

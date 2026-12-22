@@ -114,6 +114,8 @@ function preprocessEnrichedLesson(raw: unknown): unknown {
       'explanation',
       'options',
       'correctOptionIds',
+      'blanks',
+      'conceptQuestions',
       'expectedNumericValue',
       'numericTolerance',
       'numericUnit',
@@ -275,6 +277,187 @@ function preprocessEnrichedLesson(raw: unknown): unknown {
       ex.acceptedCommands = [ex.acceptedCommands.trim()];
     }
 
+    if (Array.isArray(ex.blanks)) {
+      const cleanBlanks = ex.blanks
+        .map((b, bIdx) => {
+          if (!b || typeof b !== 'object') return null;
+          const bo = b as Record<string, unknown>;
+          const id =
+            typeof bo.id === 'string' && bo.id.trim()
+              ? bo.id.trim()
+              : `b${bIdx + 1}`;
+          const acceptedRaw = Array.isArray(bo.acceptedAnswers)
+            ? bo.acceptedAnswers
+            : typeof bo.acceptedAnswer === 'string'
+              ? [bo.acceptedAnswer]
+              : typeof bo.answer === 'string'
+                ? [bo.answer]
+                : [];
+          const acceptedAnswers = acceptedRaw
+            .filter((v): v is string => typeof v === 'string' && v.trim().length > 0)
+            .map((v) => v.trim());
+          if (acceptedAnswers.length === 0) return null;
+          return {
+            id,
+            ...(typeof bo.label === 'string' && bo.label.trim()
+              ? { label: bo.label.trim() }
+              : {}),
+            ...(typeof bo.placeholder === 'string' && bo.placeholder.trim()
+              ? { placeholder: bo.placeholder.trim() }
+              : {}),
+            acceptedAnswers,
+            ...(typeof bo.caseSensitive === 'boolean'
+              ? { caseSensitive: bo.caseSensitive }
+              : {}),
+          };
+        })
+        .filter((v): v is NonNullable<typeof v> => v !== null);
+      if (cleanBlanks.length > 0) ex.blanks = cleanBlanks;
+      else delete ex.blanks;
+    }
+
+    if (Array.isArray(ex.conceptQuestions)) {
+      const optionLetters = ['a', 'b', 'c', 'd', 'e', 'f'];
+      const cleanQuestions = ex.conceptQuestions
+        .map((qItem, qIdx) => {
+          if (!qItem || typeof qItem !== 'object') return null;
+          const qo = qItem as Record<string, unknown>;
+          const id =
+            typeof qo.id === 'string' && qo.id.trim()
+              ? qo.id.trim()
+              : `q${qIdx + 1}`;
+          const conceptTag =
+            typeof qo.conceptTag === 'string' && qo.conceptTag.trim()
+              ? qo.conceptTag.trim()
+              : typeof qo.concept === 'string' && qo.concept.trim()
+                ? qo.concept.trim()
+                : `Concept ${qIdx + 1}`;
+          const rawQType = String(qo.type ?? '')
+            .trim()
+            .toLowerCase()
+            .replace(/[\s-]+/g, '_');
+          const type: 'multiple_choice' | 'multiple_select' | 'fill_in_blank' =
+            rawQType === 'multiple_select' || rawQType === 'multi_select' || rawQType === 'checkbox'
+              ? 'multiple_select'
+              : rawQType === 'fill_in_blank' ||
+                  rawQType === 'fill_in' ||
+                  rawQType === 'fill_in_the_blank' ||
+                  rawQType === 'cloze'
+                ? 'fill_in_blank'
+                : 'multiple_choice';
+          const prompt =
+            typeof qo.prompt === 'string' && qo.prompt.trim()
+              ? qo.prompt.trim()
+              : typeof qo.question === 'string' && qo.question.trim()
+                ? qo.question.trim()
+                : '';
+          const explanation =
+            typeof qo.explanation === 'string' && qo.explanation.trim()
+              ? qo.explanation.trim()
+              : `Tests understanding of ${conceptTag}.`;
+          if (!prompt) return null;
+
+          if (type === 'fill_in_blank') {
+            const rawBlanks = Array.isArray(qo.blanks) ? qo.blanks : [];
+            const cleanBlanks = rawBlanks
+              .map((b, bIdx) => {
+                if (!b || typeof b !== 'object') return null;
+                const bo = b as Record<string, unknown>;
+                const bid =
+                  typeof bo.id === 'string' && bo.id.trim()
+                    ? bo.id.trim()
+                    : `b${bIdx + 1}`;
+                const acceptedRaw = Array.isArray(bo.acceptedAnswers)
+                  ? bo.acceptedAnswers
+                  : typeof bo.acceptedAnswer === 'string'
+                    ? [bo.acceptedAnswer]
+                    : typeof bo.answer === 'string'
+                      ? [bo.answer]
+                      : [];
+                const acceptedAnswers = acceptedRaw
+                  .filter((v): v is string => typeof v === 'string' && v.trim().length > 0)
+                  .map((v) => v.trim());
+                if (acceptedAnswers.length === 0) return null;
+                return {
+                  id: bid,
+                  ...(typeof bo.label === 'string' && bo.label.trim()
+                    ? { label: bo.label.trim() }
+                    : {}),
+                  ...(typeof bo.placeholder === 'string' && bo.placeholder.trim()
+                    ? { placeholder: bo.placeholder.trim() }
+                    : {}),
+                  acceptedAnswers,
+                  ...(typeof bo.caseSensitive === 'boolean'
+                    ? { caseSensitive: bo.caseSensitive }
+                    : {}),
+                };
+              })
+              .filter((v): v is NonNullable<typeof v> => v !== null);
+            return {
+              id,
+              conceptTag,
+              type,
+              prompt,
+              blanks: cleanBlanks,
+              explanation,
+            };
+          }
+
+          const rawOpts = Array.isArray(qo.options) ? qo.options : [];
+          const cleanOpts = rawOpts
+            .map((opt, oIdx) => {
+              if (typeof opt === 'string' && opt.trim()) {
+                return { id: optionLetters[oIdx] ?? `opt-${oIdx + 1}`, label: opt.trim() };
+              }
+              if (opt && typeof opt === 'object') {
+                const oo = opt as Record<string, unknown>;
+                const oid =
+                  typeof oo.id === 'string' && oo.id.trim()
+                    ? oo.id.trim()
+                    : typeof oo.key === 'string' && oo.key.trim()
+                      ? oo.key.trim()
+                      : optionLetters[oIdx] ?? `opt-${oIdx + 1}`;
+                const olabel =
+                  typeof oo.label === 'string' && oo.label.trim()
+                    ? oo.label.trim()
+                    : typeof oo.text === 'string' && oo.text.trim()
+                      ? oo.text.trim()
+                      : typeof oo.value === 'string' && oo.value.trim()
+                        ? oo.value.trim()
+                        : '';
+                if (olabel) return { id: oid, label: olabel };
+              }
+              return null;
+            })
+            .filter((v): v is { id: string; label: string } => v !== null);
+          const rawCorr = Array.isArray(qo.correctOptionIds)
+            ? qo.correctOptionIds.filter((v): v is string => typeof v === 'string' && v.trim().length > 0)
+            : typeof qo.correctOptionId === 'string' && qo.correctOptionId.trim()
+              ? [qo.correctOptionId.trim()]
+              : typeof qo.correctAnswer === 'string' && qo.correctAnswer.trim()
+                ? [qo.correctAnswer.trim()]
+                : [];
+          const correctOptionIds = rawCorr.map((cid) => {
+            const byId = cleanOpts.find((o) => o.id.toLowerCase() === cid.trim().toLowerCase());
+            if (byId) return byId.id;
+            const byLabel = cleanOpts.find((o) => o.label.toLowerCase() === cid.trim().toLowerCase());
+            return byLabel ? byLabel.id : cid.trim();
+          });
+          return {
+            id,
+            conceptTag,
+            type,
+            prompt,
+            options: cleanOpts,
+            correctOptionIds,
+            explanation,
+          };
+        })
+        .filter((v): v is NonNullable<typeof v> => v !== null);
+      if (cleanQuestions.length > 0) ex.conceptQuestions = cleanQuestions;
+      else delete ex.conceptQuestions;
+    }
+
     if (rawExplicitInteraction) {
       const parsedExplicit = parseChallengeInteractionType(rawExplicitInteraction);
       ex.interactionType = parsedExplicit ?? rawExplicitInteraction;
@@ -287,6 +470,12 @@ function preprocessEnrichedLesson(raw: unknown): unknown {
           : undefined,
         correctOptionIds: Array.isArray(ex.correctOptionIds)
           ? (ex.correctOptionIds as string[])
+          : undefined,
+        blanks: Array.isArray(ex.blanks)
+          ? (ex.blanks as Array<{ id: string }>)
+          : undefined,
+        conceptQuestions: Array.isArray(ex.conceptQuestions)
+          ? (ex.conceptQuestions as Array<{ id: string }>)
           : undefined,
         expectedNumericValue:
           typeof ex.expectedNumericValue === 'number' ? ex.expectedNumericValue : undefined,
@@ -448,6 +637,56 @@ const RawEnrichedLessonSchema = z.object({
           .max(6)
           .optional(),
         correctOptionIds: z.array(z.string().trim().min(1).max(40)).max(6).optional(),
+        blanks: z
+          .array(
+            z.object({
+              id: z.string().trim().min(1).max(40),
+              label: z.string().trim().max(120).optional(),
+              placeholder: z.string().trim().max(120).optional(),
+              acceptedAnswers: z.array(z.string().trim().min(1).max(200)).min(1).max(12),
+              caseSensitive: z.boolean().optional(),
+            })
+          )
+          .min(1)
+          .max(6)
+          .optional(),
+        conceptQuestions: z
+          .array(
+            z.object({
+              id: z.string().trim().min(1).max(40),
+              conceptTag: z.string().trim().min(1).max(100),
+              type: z.enum(['multiple_choice', 'multiple_select', 'fill_in_blank']),
+              prompt: z.string().trim().min(8).max(1000),
+              options: z
+                .array(
+                  z.object({
+                    id: z.string().trim().min(1).max(40),
+                    label: z.string().trim().min(2).max(400),
+                  })
+                )
+                .min(2)
+                .max(6)
+                .optional(),
+              correctOptionIds: z.array(z.string().trim().min(1).max(40)).max(6).optional(),
+              blanks: z
+                .array(
+                  z.object({
+                    id: z.string().trim().min(1).max(40),
+                    label: z.string().trim().max(120).optional(),
+                    placeholder: z.string().trim().max(120).optional(),
+                    acceptedAnswers: z.array(z.string().trim().min(1).max(200)).min(1).max(12),
+                    caseSensitive: z.boolean().optional(),
+                  })
+                )
+                .min(1)
+                .max(4)
+                .optional(),
+              explanation: z.string().trim().min(4).max(1000),
+            })
+          )
+          .min(3)
+          .max(8)
+          .optional(),
         expectedNumericValue: z.number().finite().optional(),
         numericTolerance: z.number().finite().min(0).optional(),
         numericUnit: z.string().trim().max(64).optional(),
@@ -584,6 +823,8 @@ Pedagogical & Domain Standards:
    - NEVER force a Python/JS code_editor IDE onto non-coding tasks (such as virtual environment creation/activation, pip/npm installation, CLI usage, or conceptual protocol questions). NEVER invent artificial functions like \`def verify_...(data):\`.
    - When teaching virtual environments (\`venv\`), explicitly distinguish Unix/macOS activation (\`source .venv/bin/activate\`) from Windows activation (\`.venv\\Scripts\\activate\` in CMD / \`.venv\\Scripts\\Activate.ps1\` in PowerShell).
    - Required fields by \`interactionType\` (omit unused optional fields — NEVER set them to \`null\`):
+     * \`concept_check\` (DEFAULT FOR NON-CODING / CONCEPTUAL / PROTOCOL / ARCHITECTURE LESSONS): provide \`conceptQuestions\` covering **EVERY distinct concept, key term, rule, distinction, and pitfall taught in this lesson** (minimum 3, maximum 8 questions — typically 4-6 for focused lessons, up to 8 for concept-rich lessons). Mix \`multiple_choice\` / \`multiple_select\` AND \`fill_in_blank\` items so learners both recognize and actively recall every concept. Each item requires: \`id\` ("q1", "q2", ...), a **unique** \`conceptTag\` naming the exact concept tested, \`type\` ("multiple_choice" | "multiple_select" | "fill_in_blank"), \`prompt\` (use \`___\` in the prompt for blanks), \`explanation\`, plus either 4 distinct \`options\` + \`correctOptionIds\` (for MCQ/multi-select) OR \`blanks: [{id:"b1", label?, placeholder?, acceptedAnswers:[canonical, ...variants], caseSensitive?: false}]\` (for fill_in_blank). Set \`starterCode: ""\`.
+     * \`fill_in_blank\`: provide \`blanks\` ([{id:"b1", label?, placeholder?, acceptedAnswers:[canonical, ...variants], caseSensitive?: false}]), \`explanation\`, and set \`starterCode: ""\`.
      * \`multiple_choice\` / \`multiple_select\`: provide 4 distinct \`options\` ([{id:"a",label:"..."},{id:"b",label:"..."},{id:"c",label:"..."},{id:"d",label:"..."}]), \`correctOptionIds\` (1 id for multiple_choice, 2-3 for multiple_select), \`explanation\`, and set \`starterCode: ""\`. Every distractor MUST be genuinely incorrect (never an alternative valid CLI flag ordering).
      * \`terminal_command\`: provide \`acceptedCommands\` (array of >= 1 valid CLI command equivalents, e.g. ["source .venv/bin/activate", ". .venv/bin/activate"] or ["docker build -t myapp:1.0 .", "docker build . -t myapp:1.0"]), optional \`terminalPrompt\` (e.g. "$"), \`explanation\`, and set \`starterCode: ""\`. Never use \`terminal_command\` for writing application source code.
      * \`numerical\`: provide \`calculationExpression\` (REQUIRED pure mathematical arithmetic/function formula using only numbers, operators \`+ - * / ^\`, parentheses, \`%\`, \`pi\`, \`e\`, and standard math functions like \`sqrt\`, \`ln\`, \`log10\`, \`exp\`, \`round\`, \`comb\`, \`factorial\` — e.g. \`"0.0049 / (0.0049 + 0.0199)"\` or \`"((120 - 80) / 80) * 100"\` — whose exact result matches \`expectedNumericValue\` in the exact same scale/unit!), \`expectedNumericValue\` (number), \`numericTolerance\` (>= 0), optional \`numericUnit\`, optional \`roundingInstruction\` (e.g. \`"Round to 4 decimal places"\`), \`explanation\`, and \`starterCode: ""\`.
@@ -771,6 +1012,72 @@ Pedagogical & Domain Standards:
                       type: Type.ARRAY,
                       items: { type: Type.STRING },
                     },
+                    blanks: {
+                      type: Type.ARRAY,
+                      items: {
+                        type: Type.OBJECT,
+                        properties: {
+                          id: { type: Type.STRING },
+                          label: { type: Type.STRING },
+                          placeholder: { type: Type.STRING },
+                          acceptedAnswers: {
+                            type: Type.ARRAY,
+                            items: { type: Type.STRING },
+                          },
+                          caseSensitive: { type: Type.BOOLEAN },
+                        },
+                        required: ['id', 'acceptedAnswers'],
+                      },
+                    },
+                    conceptQuestions: {
+                      type: Type.ARRAY,
+                      items: {
+                        type: Type.OBJECT,
+                        properties: {
+                          id: { type: Type.STRING },
+                          conceptTag: { type: Type.STRING },
+                          type: {
+                            type: Type.STRING,
+                            enum: ['multiple_choice', 'multiple_select', 'fill_in_blank'],
+                          },
+                          prompt: { type: Type.STRING },
+                          options: {
+                            type: Type.ARRAY,
+                            items: {
+                              type: Type.OBJECT,
+                              properties: {
+                                id: { type: Type.STRING },
+                                label: { type: Type.STRING },
+                              },
+                              required: ['id', 'label'],
+                            },
+                          },
+                          correctOptionIds: {
+                            type: Type.ARRAY,
+                            items: { type: Type.STRING },
+                          },
+                          blanks: {
+                            type: Type.ARRAY,
+                            items: {
+                              type: Type.OBJECT,
+                              properties: {
+                                id: { type: Type.STRING },
+                                label: { type: Type.STRING },
+                                placeholder: { type: Type.STRING },
+                                acceptedAnswers: {
+                                  type: Type.ARRAY,
+                                  items: { type: Type.STRING },
+                                },
+                                caseSensitive: { type: Type.BOOLEAN },
+                              },
+                              required: ['id', 'acceptedAnswers'],
+                            },
+                          },
+                          explanation: { type: Type.STRING },
+                        },
+                        required: ['id', 'conceptTag', 'type', 'prompt', 'explanation'],
+                      },
+                    },
                     expectedNumericValue: { type: Type.NUMBER },
                     numericTolerance: { type: Type.NUMBER },
                     numericUnit: { type: Type.STRING },
@@ -895,6 +1202,8 @@ Pedagogical & Domain Standards:
           hints: primary.hints,
           options: primary.options,
           correctOptionIds: primary.correctOptionIds,
+          blanks: primary.blanks,
+          conceptQuestions: primary.conceptQuestions,
           expectedNumericValue: primary.expectedNumericValue,
           numericTolerance: primary.numericTolerance,
           numericUnit: primary.numericUnit,
@@ -1085,17 +1394,21 @@ Pedagogical & Domain Standards:
     }
 
     const evaluationStrategy: Exercise['evaluationStrategy'] =
-      interactionType === 'multiple_choice' || interactionType === 'multiple_select'
-        ? 'deterministic_objective'
-        : interactionType === 'numerical'
-          ? 'deterministic_numerical'
-          : interactionType === 'terminal_command'
-            ? 'deterministic_terminal'
-            : interactionType === 'sequence'
-              ? 'deterministic_sequence'
-              : treatAsCode
-                ? 'sandbox_execution'
-                : 'ai_rubric';
+      interactionType === 'concept_check'
+        ? 'deterministic_concept_check'
+        : interactionType === 'fill_in_blank'
+          ? 'deterministic_fill_in_blank'
+          : interactionType === 'multiple_choice' || interactionType === 'multiple_select'
+            ? 'deterministic_objective'
+            : interactionType === 'numerical'
+              ? 'deterministic_numerical'
+              : interactionType === 'terminal_command'
+                ? 'deterministic_terminal'
+                : interactionType === 'sequence'
+                  ? 'deterministic_sequence'
+                  : treatAsCode
+                    ? 'sandbox_execution'
+                    : 'ai_rubric';
 
     const verificationMode: Exercise['verificationMode'] =
       treatAsCode
@@ -1148,6 +1461,49 @@ Pedagogical & Domain Standards:
             ...(exe.correctOptionIds
               ? { correctOptionIds: exe.correctOptionIds.map((c) => c.trim()) }
               : {}),
+          }
+        : {}),
+      ...(interactionType === 'fill_in_blank' && exe.blanks
+        ? {
+            blanks: exe.blanks.map((b) => ({
+              id: b.id.trim(),
+              ...(b.label?.trim() ? { label: b.label.trim() } : {}),
+              ...(b.placeholder?.trim() ? { placeholder: b.placeholder.trim() } : {}),
+              acceptedAnswers: b.acceptedAnswers.map((a) => a.trim()),
+              ...(typeof b.caseSensitive === 'boolean'
+                ? { caseSensitive: b.caseSensitive }
+                : {}),
+            })),
+          }
+        : {}),
+      ...(interactionType === 'concept_check' && exe.conceptQuestions
+        ? {
+            conceptQuestions: exe.conceptQuestions.map((q) => ({
+              id: q.id.trim(),
+              conceptTag: q.conceptTag.trim(),
+              type: q.type,
+              prompt: q.prompt.trim(),
+              ...(q.options
+                ? { options: q.options.map((o) => ({ id: o.id.trim(), label: o.label.trim() })) }
+                : {}),
+              ...(q.correctOptionIds
+                ? { correctOptionIds: q.correctOptionIds.map((c) => c.trim()) }
+                : {}),
+              ...(q.blanks
+                ? {
+                    blanks: q.blanks.map((b) => ({
+                      id: b.id.trim(),
+                      ...(b.label?.trim() ? { label: b.label.trim() } : {}),
+                      ...(b.placeholder?.trim() ? { placeholder: b.placeholder.trim() } : {}),
+                      acceptedAnswers: b.acceptedAnswers.map((a) => a.trim()),
+                      ...(typeof b.caseSensitive === 'boolean'
+                        ? { caseSensitive: b.caseSensitive }
+                        : {}),
+                    })),
+                  }
+                : {}),
+              explanation: q.explanation.trim(),
+            })),
           }
         : {}),
       ...(interactionType === 'numerical' &&

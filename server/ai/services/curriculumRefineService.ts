@@ -395,17 +395,21 @@ function buildPendingMicroLesson(params: {
   const isCode = interactionType === 'code_editor' || interactionType === 'debugging';
 
   const evaluationStrategy: Exercise['evaluationStrategy'] =
-    interactionType === 'multiple_choice' || interactionType === 'multiple_select'
-      ? 'deterministic_objective'
-      : interactionType === 'numerical'
-        ? 'deterministic_numerical'
-        : interactionType === 'terminal_command'
-          ? 'deterministic_terminal'
-          : interactionType === 'sequence'
-            ? 'deterministic_sequence'
-            : isCode
-              ? 'sandbox_execution'
-              : 'ai_rubric';
+    interactionType === 'concept_check'
+      ? 'deterministic_concept_check'
+      : interactionType === 'fill_in_blank'
+        ? 'deterministic_fill_in_blank'
+        : interactionType === 'multiple_choice' || interactionType === 'multiple_select'
+          ? 'deterministic_objective'
+          : interactionType === 'numerical'
+            ? 'deterministic_numerical'
+            : interactionType === 'terminal_command'
+              ? 'deterministic_terminal'
+              : interactionType === 'sequence'
+                ? 'deterministic_sequence'
+                : isCode
+                  ? 'sandbox_execution'
+                  : 'ai_rubric';
 
   const now = new Date().toISOString();
   return {

@@ -30,6 +30,8 @@ export const MAX_HUMAN_REVIEW_RATIONALE_CHARS = 2000;
 const OBJECTIVE_ONLY_FORMATS = new Set<PracticeExerciseFormat>([
   'multiple_choice',
   'multiple_select',
+  'fill_in_blank',
+  'concept_check',
   'numerical',
   'sequence',
   'terminal_command',

@@ -1,5 +1,8 @@
 import { resolveChallengeEntryFileName } from '../../shared/challengeUtils';
 import type {
+  ConceptCheckAnswerItem,
+  ConceptCheckBlankFull,
+  ConceptCheckQuestionFull,
   LabExecutionResult,
   PracticeCriterionEvaluation,
   PracticeEvaluationResult,
@@ -791,8 +794,324 @@ function buildSandboxEvaluationResult(params: {
   };
 }
 
+export function normalizeBlankAnswer(
+  raw: string,
+  caseSensitive?: boolean
+): string {
+  const cleaned = raw
+    .trim()
+    .replace(/^(`+)([^`]+)\1$/, '$2')
+    .replace(/^(['"])(.+)\1$/, '$2')
+    .replace(/\s+/g, ' ')
+    .trim();
+  return caseSensitive ? cleaned : cleaned.toLowerCase();
+}
+
+function gradeBlankRecord(
+  blanks: ReadonlyArray<ConceptCheckBlankFull>,
+  answers: Record<string, string> | undefined
+): {
+  scorePercent: number;
+  expectedSummary: string;
+  actualSummary: string;
+  allCorrect: boolean;
+  anyCorrect: boolean;
+} {
+  if (blanks.length === 0) {
+    return {
+      scorePercent: 0,
+      expectedSummary: 'Configured blank answer key missing',
+      actualSummary: '',
+      allCorrect: false,
+      anyCorrect: false,
+    };
+  }
+  let correctCount = 0;
+  const expectedParts: string[] = [];
+  const actualParts: string[] = [];
+  for (const b of blanks) {
+    const rawAns = answers?.[b.id] ?? '';
+    const normAns = normalizeBlankAnswer(rawAns, b.caseSensitive);
+    const accepted = b.acceptedAnswers.map((a) =>
+      normalizeBlankAnswer(a, b.caseSensitive)
+    );
+    const matched = normAns.length > 0 && accepted.includes(normAns);
+    if (matched) correctCount += 1;
+    expectedParts.push(
+      blanks.length > 1
+        ? `${b.label || b.id}: ${b.acceptedAnswers[0]}`
+        : b.acceptedAnswers[0]
+    );
+    actualParts.push(
+      blanks.length > 1
+        ? `${b.label || b.id}: ${rawAns.trim() || '(blank)'}`
+        : rawAns.trim() || '(blank)'
+    );
+  }
+  const scorePercent = Math.round((correctCount / blanks.length) * 100);
+  return {
+    scorePercent,
+    expectedSummary: expectedParts.join(' | '),
+    actualSummary: actualParts.join(' | '),
+    allCorrect: correctCount === blanks.length,
+    anyCorrect: correctCount > 0,
+  };
+}
+
+export function evaluateFillInBlankSubmission(params: {
+  exercise: PracticeExerciseFull;
+  blankAnswers: Record<string, string>;
+  nowIso?: string;
+}): PracticeEvaluationResult {
+  const nowIso = params.nowIso ?? new Date().toISOString();
+  const blanks = params.exercise.blanks ?? [];
+  if (blanks.length === 0) {
+    return {
+      outcome: 'ambiguous',
+      scorePercent: 0,
+      passed: false,
+      verificationMethod: 'deterministic',
+      feedbackSummary:
+        'This fill-in-the-blank item has no answer key configured; marking as ambiguous without penalty.',
+      criterionResults: [],
+      reasoningGaps: [],
+      detectedMisconceptions: [],
+      suggestedNextSteps: ['Request the next recommended exercise.'],
+      explanation: params.exercise.explanation,
+      referenceSolution: params.exercise.referenceSolution,
+      uncertaintyNote: 'Missing server answer key for fill-in-the-blank item.',
+      evaluatedAt: nowIso,
+    };
+  }
+
+  const graded = gradeBlankRecord(blanks, params.blankAnswers);
+  const outcome = graded.allCorrect
+    ? 'correct'
+    : graded.anyCorrect
+      ? 'partially_correct'
+      : 'incorrect';
+
+  const criterionResults: PracticeCriterionEvaluation[] = blanks.map((b) => {
+    const rawAns = params.blankAnswers[b.id] ?? '';
+    const normAns = normalizeBlankAnswer(rawAns, b.caseSensitive);
+    const matched =
+      normAns.length > 0 &&
+      b.acceptedAnswers.some(
+        (a) => normalizeBlankAnswer(a, b.caseSensitive) === normAns
+      );
+    return {
+      criterionId: b.id,
+      description: b.label ? `Blank: ${b.label}` : `Blank (${b.id})`,
+      met: matched ? 'full' : 'missed',
+      scorePercent: matched ? 100 : 0,
+      expected: b.acceptedAnswers[0],
+      actual: rawAns.trim() || '(blank)',
+      feedback: matched
+        ? 'Exact match with accepted answer.'
+        : `Expected "${b.acceptedAnswers[0]}" (or equivalent accepted phrasing).`,
+    };
+  });
+
+  return {
+    outcome,
+    scorePercent: graded.scorePercent,
+    passed: outcome === 'correct',
+    verificationMethod: 'deterministic',
+    feedbackSummary:
+      outcome === 'correct'
+        ? 'All blanks filled correctly.'
+        : outcome === 'partially_correct'
+          ? `Partially correct (${graded.scorePercent}%): review the missed blank(s) below.`
+          : 'Incorrect response. Compare your answer with the expected term below.',
+    criterionResults,
+    reasoningGaps:
+      outcome === 'correct'
+        ? []
+        : ['One or more blank answers did not match the expected concept terminology.'],
+    detectedMisconceptions: [],
+    suggestedNextSteps:
+      outcome === 'correct'
+        ? ['Continue to the next lesson.']
+        : ['Review the lesson explanation and try again.'],
+    explanation: params.exercise.explanation,
+    referenceSolution:
+      params.exercise.referenceSolution || graded.expectedSummary,
+    evaluatedAt: nowIso,
+  };
+}
+
+function gradeConceptQuestion(
+  q: ConceptCheckQuestionFull,
+  answer: ConceptCheckAnswerItem | undefined
+): PracticeCriterionEvaluation {
+  if (q.type === 'fill_in_blank') {
+    const graded = gradeBlankRecord(q.blanks ?? [], answer?.blankAnswers);
+    return {
+      criterionId: q.id,
+      description: `${q.conceptTag}: ${q.prompt}`,
+      met: graded.allCorrect ? 'full' : graded.anyCorrect ? 'partial' : 'missed',
+      scorePercent: graded.scorePercent,
+      expected: graded.expectedSummary,
+      actual: graded.actualSummary || '(blank)',
+      feedback: q.explanation,
+    };
+  }
+
+  const expectedSet = new Set(
+    (q.correctOptionIds ?? []).map((id) => id.trim()).filter(Boolean)
+  );
+  const selectedIds = (answer?.selectedOptionIds ?? [])
+    .map((id) => id.trim())
+    .filter(Boolean);
+  const selectedSet = new Set(selectedIds);
+  const labelForId = (id: string) =>
+    q.options?.find((o) => o.id === id)?.label ?? id;
+
+  let tp = 0;
+  let fp = 0;
+  for (const sel of selectedSet) {
+    if (expectedSet.has(sel)) tp += 1;
+    else fp += 1;
+  }
+
+  const scorePercent =
+    expectedSet.size === 0
+      ? 0
+      : q.type === 'multiple_choice'
+        ? tp === 1 && fp === 0 && selectedSet.size === 1
+          ? 100
+          : 0
+        : Math.max(
+            0,
+            Math.min(100, Math.round(((tp - 0.5 * fp) / expectedSet.size) * 100))
+          );
+
+  const met: PracticeCriterionEvaluation['met'] =
+    scorePercent === 100 ? 'full' : scorePercent > 0 ? 'partial' : 'missed';
+
+  return {
+    criterionId: q.id,
+    description: `${q.conceptTag}: ${q.prompt}`,
+    met,
+    scorePercent,
+    expected: Array.from(expectedSet).map(labelForId).join('; '),
+    actual:
+      selectedSet.size > 0
+        ? Array.from(selectedSet).map(labelForId).join('; ')
+        : '(no selection)',
+    feedback: q.explanation,
+  };
+}
+
+export function evaluateConceptCheckSubmission(params: {
+  exercise: PracticeExerciseFull;
+  conceptAnswers: Record<string, ConceptCheckAnswerItem>;
+  nowIso?: string;
+}): PracticeEvaluationResult {
+  const nowIso = params.nowIso ?? new Date().toISOString();
+  const questions = params.exercise.conceptQuestions ?? [];
+  if (questions.length === 0) {
+    return {
+      outcome: 'ambiguous',
+      scorePercent: 0,
+      passed: false,
+      verificationMethod: 'deterministic',
+      feedbackSummary:
+        'This concept check has no questions configured; marking as ambiguous without penalty.',
+      criterionResults: [],
+      reasoningGaps: [],
+      detectedMisconceptions: [],
+      suggestedNextSteps: ['Request the next recommended exercise.'],
+      explanation: params.exercise.explanation,
+      referenceSolution: params.exercise.referenceSolution,
+      uncertaintyNote: 'Missing conceptQuestions on concept_check item.',
+      evaluatedAt: nowIso,
+    };
+  }
+
+  const answeredCount = questions.filter((q) => {
+    const ans = params.conceptAnswers[q.id];
+    if (q.type === 'fill_in_blank') {
+      const blanks = q.blanks ?? [];
+      return (
+        blanks.length > 0 &&
+        blanks.every((b) => Boolean(ans?.blankAnswers?.[b.id]?.trim()))
+      );
+    }
+    return (
+      Array.isArray(ans?.selectedOptionIds) &&
+      ans.selectedOptionIds.filter((s) => s.trim().length > 0).length > 0
+    );
+  }).length;
+  const allAnswered = answeredCount === questions.length;
+
+  const criterionResults = questions.map((q) =>
+    gradeConceptQuestion(q, params.conceptAnswers[q.id])
+  );
+  const avgScore = Math.round(
+    criterionResults.reduce((sum, c) => sum + c.scorePercent, 0) /
+      criterionResults.length
+  );
+  const fullCount = criterionResults.filter((c) => c.met === 'full').length;
+  const passed = allAnswered && avgScore >= 80;
+  const outcome = passed
+    ? 'correct'
+    : avgScore > 0
+      ? 'partially_correct'
+      : 'incorrect';
+
+  const reasoningGaps: string[] = [];
+  if (!allAnswered) {
+    reasoningGaps.push(
+      `Incomplete submission: answered ${answeredCount} of ${questions.length} questions; all questions must be answered to pass.`
+    );
+  }
+  for (const c of criterionResults) {
+    if (c.met !== 'full') {
+      const q = questions.find((item) => item.id === c.criterionId);
+      reasoningGaps.push(
+        q
+          ? `Review "${q.conceptTag}": ${q.explanation}`
+          : `Review: ${c.description}`
+      );
+    }
+  }
+
+  return {
+    outcome,
+    scorePercent: avgScore,
+    passed,
+    verificationMethod: 'deterministic',
+    feedbackSummary:
+      passed && fullCount === questions.length
+        ? `Passed concept check (${fullCount}/${questions.length} questions answered correctly, ${avgScore}%).`
+        : passed
+          ? `Passed concept check (${fullCount}/${questions.length} full, ${avgScore}%). Review the missed question(s) below.`
+          : !allAnswered
+            ? `Incomplete submission (${answeredCount}/${questions.length} answered, ${avgScore}%). Answer all questions to pass.`
+            : outcome === 'partially_correct'
+              ? `Partially correct (${fullCount}/${questions.length} full, ${avgScore}% — 80% required to pass). Review the highlighted questions below.`
+              : `Needs revision (${fullCount}/${questions.length} full, ${avgScore}%). Review the lesson explanations for each missed question below.`,
+    criterionResults,
+    reasoningGaps,
+    detectedMisconceptions: [],
+    suggestedNextSteps: passed
+      ? ['Continue to the next lesson.']
+      : ['Review the missed concept explanations above and resubmit.'],
+    explanation: params.exercise.explanation,
+    referenceSolution:
+      params.exercise.referenceSolution ||
+      criterionResults
+        .map((c) => `${c.description} -> ${c.expected ?? ''}`)
+        .join('\n'),
+    evaluatedAt: nowIso,
+  };
+}
+
 /**
  * Evaluates a learner's practice submission using the appropriate verification method:
+ * - concept_check -> deterministic multi-question MCQ + fill-in-the-blank grading (pass >= 80%)
+ * - fill_in_blank -> deterministic normalized blank matching
  * - multiple_choice / multiple_select -> deterministic exact & partial credit
  * - numerical -> deterministic numeric parser + tolerance band
  * - code_writing / debugging -> real sandbox execution when runtime & harness are available;
@@ -811,6 +1130,32 @@ export async function evaluatePracticeSubmission(params: {
 }): Promise<PracticeEvaluationResult> {
   const nowIso = params.nowIso ?? new Date().toISOString();
   const { exercise, submission } = params;
+
+  if (exercise.format === 'concept_check') {
+    return evaluateConceptCheckSubmission({
+      exercise,
+      conceptAnswers: submission.conceptAnswers ?? {},
+      nowIso,
+    });
+  }
+
+  if (exercise.format === 'fill_in_blank') {
+    const blankAnswers: Record<string, string> = {
+      ...(submission.blankAnswers ?? {}),
+    };
+    if (
+      Object.keys(blankAnswers).length === 0 &&
+      submission.textResponse?.trim() &&
+      exercise.blanks?.[0]
+    ) {
+      blankAnswers[exercise.blanks[0].id] = submission.textResponse.trim();
+    }
+    return evaluateFillInBlankSubmission({
+      exercise,
+      blankAnswers,
+      nowIso,
+    });
+  }
 
   if (
     exercise.format === 'multiple_choice' ||

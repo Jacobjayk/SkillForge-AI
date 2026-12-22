@@ -1,27 +1,38 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import http from 'node:http';
+import express from 'express';
 import type {
+  CompetencyEvidenceInput,
   Exercise,
   LearningPath,
   Lesson,
   Module,
   PracticeExerciseFull,
+  PracticeSessionActionResponse,
+  WorkspaceSnapshot,
 } from '../../../shared/types';
 import { classifyLessonObjectiveForChallenge } from '../../../shared/challengeUtils';
 import {
   toPublicLessonExercise,
   validateGeneratedChallenge,
 } from '../challengeContract';
+import { projectKnowledgeNode } from '../knowledgeModel';
 import {
+  evaluateFillInBlankSubmission,
   evaluatePracticeSubmission,
   normalizeBlankAnswer,
 } from '../practiceEvaluator';
 import {
   buildPracticeExerciseFromLessonExercise,
   isPracticeSessionStaleForLesson,
+  mapPracticeAttemptToEvidenceSpec,
   sanitizeExerciseForLearner,
 } from '../practiceSelector';
 import { enrichLessonContent } from '../../ai/services/lessonService';
+import { createApiRouter } from '../../routes/api';
+import { createIsolatedTestDataDir } from '../../routes/testDataDir';
+import { resolveRepositoryForLearner } from '../../data/repositoryFactory';
 
 function makeConceptCheckExercise(): Exercise {
   return {
@@ -596,4 +607,445 @@ test('enrichLessonContent persists a validated multi-question concept_check end-
   assert.equal(enriched.exercises[0]?.evaluationStrategy, 'deterministic_concept_check');
   assert.equal(enriched.exercises[0]?.verificationMode, 'deterministic_js');
   assert.equal(enriched.exercises[0]?.conceptQuestions?.length, 5);
+});
+
+test('concept_check and fill_in_blank map to objective_only evidence and cannot establish mastery alone', async () => {
+  const exe = makeConceptCheckExercise();
+  const { path, module, lesson } = makeSamplePathAndLesson(exe);
+  const { practiceContext, decision } = makePracticeContextAndDecision(path, module, lesson);
+  const full = buildPracticeExerciseFromLessonExercise({
+    lesson,
+    exercise: exe,
+    context: practiceContext,
+    decision,
+    nowIso: '2026-12-22T10:00:00.000Z',
+  });
+  const independentFull: PracticeExerciseFull = { ...full, mode: 'application' };
+
+  // 1. Passing independent concept_check -> objective_only, deterministic, capped <= 65, proficiency = 'practising'
+  const passEval = await evaluatePracticeSubmission({
+    exercise: independentFull,
+    submission: {
+      conceptAnswers: {
+        q1: { selectedOptionIds: ['c'] },
+        q2: { selectedOptionIds: ['a', 'c'] },
+        q3: { blankAnswers: { b1: '201' } },
+        q4: { blankAnswers: { b1: 'GET' } },
+        q5: { selectedOptionIds: ['a'] },
+      },
+    },
+    subject: path.subject,
+    attemptId: 'att-ev-pass',
+    nowIso: '2026-12-22T10:00:00.000Z',
+  });
+  assert.equal(passEval.passed, true);
+  assert.equal(passEval.scorePercent, 100);
+
+  const passSpec = mapPracticeAttemptToEvidenceSpec({
+    exercise: independentFull,
+    evaluation: passEval,
+    assistanceLevel: 'independent',
+    attemptId: 'att-ev-pass',
+  });
+  assert.equal(passSpec.shouldRecord, true);
+  assert.equal(passSpec.verificationType, 'deterministic');
+  assert.equal(passSpec.evidenceScope, 'objective_only');
+  assert.equal(passSpec.dimension, 'conceptual_understanding');
+  assert.equal(passSpec.assisted, false);
+  assert.equal(passSpec.passed, true);
+
+  const evidenceInput: CompetencyEvidenceInput = {
+    id: 'ev-cc-1',
+    competencyId: 'comp-http',
+    sourceType: passSpec.sourceType,
+    verificationType: passSpec.verificationType,
+    evidenceScope: passSpec.evidenceScope,
+    dimension: passSpec.dimension,
+    score: passSpec.score,
+    passed: passSpec.passed,
+    assisted: passSpec.assisted,
+    createdAt: '2026-12-22T10:00:00.000Z',
+  };
+  const node = projectKnowledgeNode({
+    competency: {
+      id: 'comp-http',
+      learningPathId: path.id,
+      code: 'HTTP-101',
+      title: 'HTTP Semantics',
+      description: 'Understand HTTP methods and status codes.',
+      status: 'not_started',
+      confidenceScore: 0,
+      lastEvaluatedAt: null,
+    },
+    evidence: [evidenceInput],
+    nowIso: '2026-12-22T10:00:00.000Z',
+  });
+  assert.equal(node.proficiency, 'practising');
+  assert.ok(node.confidenceScore <= 65, `Expected confidenceScore <= 65, got ${node.confidenceScore}`);
+
+  // 2. Incomplete submission (4/5 answered correctly, 5th omitted -> raw avg 80%) MUST fail & never create passing evidence
+  const incompleteEval = await evaluatePracticeSubmission({
+    exercise: independentFull,
+    submission: {
+      conceptAnswers: {
+        q1: { selectedOptionIds: ['c'] },
+        q2: { selectedOptionIds: ['a', 'c'] },
+        q3: { blankAnswers: { b1: '201' } },
+        q4: { blankAnswers: { b1: 'GET' } },
+        // q5 omitted
+      },
+    },
+    subject: path.subject,
+    attemptId: 'att-ev-incomplete',
+    nowIso: '2026-12-22T10:00:00.000Z',
+  });
+  assert.equal(incompleteEval.scorePercent, 80);
+  assert.equal(incompleteEval.passed, false);
+  assert.equal(incompleteEval.outcome, 'partially_correct');
+  assert.match(incompleteEval.feedbackSummary, /Incomplete submission \(4\/5 answered/);
+  assert.ok(incompleteEval.reasoningGaps.some((g) => /Incomplete submission/.test(g)));
+  assert.equal(incompleteEval.criterionResults.length, 5);
+
+  const incompleteSpec = mapPracticeAttemptToEvidenceSpec({
+    exercise: independentFull,
+    evaluation: incompleteEval,
+    assistanceLevel: 'independent',
+    attemptId: 'att-ev-incomplete',
+  });
+  assert.equal(incompleteSpec.passed, false);
+
+  // 3. Failed and worked_solution attempts never record passing evidence
+  const failedEval = await evaluatePracticeSubmission({
+    exercise: independentFull,
+    submission: {
+      conceptAnswers: {
+        q1: { selectedOptionIds: ['a'] },
+        q2: { selectedOptionIds: ['b'] },
+        q3: { blankAnswers: { b1: '500' } },
+        q4: { blankAnswers: { b1: 'POST' } },
+        q5: { selectedOptionIds: ['c'] },
+      },
+    },
+    subject: path.subject,
+    attemptId: 'att-ev-fail',
+  });
+  const failedSpec = mapPracticeAttemptToEvidenceSpec({
+    exercise: independentFull,
+    evaluation: failedEval,
+    assistanceLevel: 'independent',
+    attemptId: 'att-ev-fail',
+  });
+  assert.equal(failedSpec.passed, false);
+
+  const workedSpec = mapPracticeAttemptToEvidenceSpec({
+    exercise: independentFull,
+    evaluation: passEval,
+    assistanceLevel: 'worked_solution',
+    attemptId: 'att-ev-worked',
+  });
+  assert.equal(workedSpec.shouldRecord, false);
+  assert.equal(workedSpec.passed, false);
+
+  // 4. Standalone fill_in_blank also maps to objective_only
+  const fibExe: PracticeExerciseFull = {
+    ...independentFull,
+    format: 'fill_in_blank',
+    interactionType: 'fill_in_blank',
+    conceptQuestions: undefined,
+    blanks: [{ id: 'b1', acceptedAnswers: ['idempotent'] }],
+  };
+  const fibEval = await evaluatePracticeSubmission({
+    exercise: fibExe,
+    submission: { blankAnswers: { b1: 'idempotent' } },
+    subject: path.subject,
+    attemptId: 'att-fib',
+  });
+  const fibSpec = mapPracticeAttemptToEvidenceSpec({
+    exercise: fibExe,
+    evaluation: fibEval,
+    assistanceLevel: 'independent',
+    attemptId: 'att-fib',
+  });
+  assert.equal(fibSpec.evidenceScope, 'objective_only');
+  assert.equal(fibSpec.verificationType, 'deterministic');
+});
+
+test('validateGeneratedChallenge enforces 3-8 question bound and rejects duplicate prompts', () => {
+  const base = makeConceptCheckExercise();
+  const nineQuestions = Array.from({ length: 9 }, (_, i) => ({
+    id: `q${i + 1}`,
+    conceptTag: `Concept ${i + 1}`,
+    type: 'multiple_choice' as const,
+    prompt: `Which statement best describes unique concept number ${i + 1}?`,
+    options: [
+      { id: 'a', label: 'Alpha definition' },
+      { id: 'b', label: 'Beta definition' },
+      { id: 'c', label: 'Gamma definition' },
+    ],
+    correctOptionIds: ['a'],
+    explanation: `Explains concept ${i + 1}.`,
+  }));
+  assert.equal(
+    validateGeneratedChallenge({
+      interactionType: 'concept_check',
+      title: base.title,
+      prompt: base.prompt,
+      conceptQuestions: nineQuestions,
+      acceptanceCriteria: base.acceptanceCriteria,
+      hints: base.hints,
+    }).valid,
+    false
+  );
+
+  // Duplicate prompt under distinct conceptTags must fail
+  const dupPrompt = (base.conceptQuestions ?? []).map((q, idx) =>
+    idx === 1
+      ? {
+          ...q,
+          conceptTag: 'Different Tag',
+          prompt: (base.conceptQuestions ?? [])[0].prompt.toLowerCase(),
+        }
+      : q
+  );
+  assert.equal(
+    validateGeneratedChallenge({
+      interactionType: 'concept_check',
+      title: base.title,
+      prompt: base.prompt,
+      conceptQuestions: dupPrompt,
+      acceptanceCriteria: base.acceptanceCriteria,
+      hints: base.hints,
+    }).valid,
+    false
+  );
+});
+
+test('deterministic blank grading handles case sensitivity, delimiters, punctuation, whitespace, partials, and lookalikes', () => {
+  // Mismatched quotes must NOT be stripped
+  assert.equal(normalizeBlankAnswer('"GET\''), '"get\'');
+  assert.equal(normalizeBlankAnswer('`GET`'), 'get');
+  assert.equal(normalizeBlankAnswer('  pip   install  '), 'pip install');
+  assert.equal(normalizeBlankAnswer('  GET ', true), 'GET');
+
+  const exe: PracticeExerciseFull = {
+    id: 'pex-fib-edge',
+    mode: 'application',
+    difficulty: 'Beginner',
+    format: 'fill_in_blank',
+    interactionType: 'fill_in_blank',
+    title: 'Multi-blank edge cases',
+    prompt: 'Fill all blanks accurately.',
+    instructions: ['Provide exact values.'],
+    estimatedMinutes: 5,
+    targetCompetencyId: 'comp-1',
+    targetCompetencyCode: 'CORE-101',
+    targetCompetencyTitle: 'Core Terms',
+    selectionRationale: 'Edge case test',
+    patternFingerprint: 'fp-fib-edge',
+    blanks: [
+      { id: 'b1', label: 'Status', acceptedAnswers: ['201', '201 Created', 'HTTP 201'] },
+      { id: 'b2', label: 'Method', acceptedAnswers: ['GET'], caseSensitive: true },
+      { id: 'b3', label: 'Command', acceptedAnswers: ['pip install'] },
+      { id: 'b4', label: 'Venv', acceptedAnswers: ['source .venv/bin/activate'] },
+      { id: 'b5', label: 'Lang', acceptedAnswers: ['C++'] },
+    ],
+    hints: [],
+    expectedAnswer: '201 | GET | pip install | source .venv/bin/activate | C++',
+    rubricCriteria: [],
+    partialCreditGuidance: '',
+    referenceSolution: '',
+    explanation: 'Exact terms required.',
+    generatedByModel: 'test',
+    generatedAt: '2026-12-22T00:00:00.000Z',
+  };
+
+  // All correct with multiple accepted answer + whitespace normalization
+  const allOk = evaluateFillInBlankSubmission({
+    exercise: exe,
+    blankAnswers: {
+      b1: '  http   201  ',
+      b2: 'GET',
+      b3: '  pip   install ',
+      b4: 'source .venv/bin/activate',
+      b5: 'c++',
+    },
+  });
+  assert.equal(allOk.scorePercent, 100);
+  assert.equal(allOk.passed, true);
+
+  // Case-sensitive failure + punctuation mismatch + lookalikes
+  const badLookalikes = evaluateFillInBlankSubmission({
+    exercise: exe,
+    blankAnswers: {
+      b1: '200', // lookalike status
+      b2: 'get', // wrong case (caseSensitive: true)
+      b3: 'pip uninstall', // lookalike command
+      b4: 'source venv/bin/activate', // missing dot
+      b5: 'C', // missing ++
+    },
+  });
+  assert.equal(badLookalikes.scorePercent, 0);
+  assert.equal(badLookalikes.passed, false);
+  assert.equal(badLookalikes.outcome, 'incorrect');
+
+  // Mismatched quotes & partial completion (1/5)
+  const partial = evaluateFillInBlankSubmission({
+    exercise: exe,
+    blankAnswers: {
+      b1: '"201\'', // mismatched quotes -> must fail
+      b2: 'GET/POST', // lookalike -> must fail
+      b3: '   ', // whitespace -> must fail
+      b4: 'source .venv/bin/activate', // only this matches
+    },
+  });
+  assert.equal(partial.scorePercent, 20);
+  assert.equal(partial.passed, false);
+  assert.equal(partial.outcome, 'partially_correct');
+});
+
+test('POST /api/practice/sessions/:id/submit enforces strict schema, hides answer keys, rejects incomplete pass, and persists objective_only evidence', async () => {
+  const prevFallback = process.env.USE_LOCAL_UID_FALLBACK;
+  process.env.USE_LOCAL_UID_FALLBACK = 'true';
+  const isolatedData = createIsolatedTestDataDir('skillforge-cc-api');
+  const uid = `cc-alice-${process.pid}-${Date.now()}`;
+
+  const app = express();
+  app.use(express.json());
+  app.use(
+    '/api',
+    createApiRouter({
+      requireAuth: () => true,
+      verifyIdToken: async (token: string) => {
+        if (token === 'token-alice') {
+          return { uid, email: 'alice@example.com', name: 'Alice' };
+        }
+        throw new Error('Unauthorized');
+      },
+    })
+  );
+
+  const server = http.createServer(app);
+  await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+  const addr = server.address();
+  assert.ok(addr && typeof addr === 'object');
+  const baseUrl = `http://127.0.0.1:${addr.port}/api`;
+  const headers = {
+    'Content-Type': 'application/json',
+    Authorization: 'Bearer token-alice',
+  };
+
+  try {
+    // Seed a concept_check lesson into Alice's workspace
+    const repo = resolveRepositoryForLearner({
+      uid,
+      email: 'alice@example.com',
+      displayName: 'Alice',
+      authMode: 'firebase_authenticated',
+    });
+    const snap = await repo.getSnapshot();
+    const firstPath = snap.learningPaths[0];
+    const firstMs = firstPath.milestones[0];
+    const firstMod = firstMs.modules[0];
+    const firstLesson = firstMod.lessons[0];
+    const ccExercise: Exercise = {
+      ...makeConceptCheckExercise(),
+      id: 'exe-api-cc',
+      lessonId: firstLesson.id,
+    };
+    await repo.updateLearningPath(firstPath.id, (p) => ({
+      ...p,
+      milestones: p.milestones.map((ms) =>
+        ms.id !== firstMs.id
+          ? ms
+          : {
+              ...ms,
+              modules: ms.modules.map((m) =>
+                m.id !== firstMod.id
+                  ? m
+                  : {
+                      ...m,
+                      lessons: m.lessons.map((l) =>
+                        l.id !== firstLesson.id ? l : { ...l, exercises: [ccExercise] }
+                      ),
+                    }
+              ),
+            }
+      ),
+    }));
+
+    // 1. Start lesson challenge session -> verify zero answer-key leakage
+    const startRes = await fetch(`${baseUrl}/practice/sessions`, {
+      method: 'POST',
+      headers,
+      body: JSON.stringify({
+        learningPathId: firstPath.id,
+        moduleId: firstMod.id,
+        lessonId: firstLesson.id,
+        source: 'lesson_challenge',
+      }),
+    });
+    assert.equal(startRes.status, 201);
+    const startRaw = await startRes.text();
+    assert.equal(startRaw.includes('correctOptionIds'), false);
+    assert.equal(startRaw.includes('acceptedAnswers'), false);
+    assert.equal(startRaw.includes('201 created'), false);
+    const startBody = JSON.parse(startRaw) as PracticeSessionActionResponse;
+    assert.equal(startBody.session.currentExercise?.format, 'concept_check');
+
+    // 2. Tamper attempt (inject scorePercent / passed) must be rejected with 400
+    const tamperRes = await fetch(
+      `${baseUrl}/practice/sessions/${startBody.session.id}/submit`,
+      {
+        method: 'POST',
+        headers,
+        body: JSON.stringify({
+          submission: {
+            conceptAnswers: { q1: { selectedOptionIds: ['c'] } },
+            scorePercent: 100,
+            passed: true,
+          },
+        }),
+      }
+    );
+    assert.equal(tamperRes.status, 400);
+
+    // 3. Submit complete passing concept_check -> persists criterionResults & objective_only evidence
+    const submitRes = await fetch(
+      `${baseUrl}/practice/sessions/${startBody.session.id}/submit`,
+      {
+        method: 'POST',
+        headers,
+        body: JSON.stringify({
+          submission: {
+            conceptAnswers: {
+              q1: { selectedOptionIds: ['c'] },
+              q2: { selectedOptionIds: ['a', 'c'] },
+              q3: { blankAnswers: { b1: '201' } },
+              q4: { blankAnswers: { b1: 'get' } },
+              q5: { selectedOptionIds: ['a'] },
+            },
+          },
+        }),
+      }
+    );
+    assert.equal(submitRes.status, 200);
+    const submitBody = (await submitRes.json()) as PracticeSessionActionResponse;
+    const latestAttempt = submitBody.session.attempts[submitBody.session.attempts.length - 1];
+    assert.equal(latestAttempt.evaluation.passed, true);
+    assert.equal(latestAttempt.evaluation.scorePercent, 100);
+    assert.equal(latestAttempt.evaluation.criterionResults.length, 5);
+    assert.equal(latestAttempt.evidenceRecorded, true);
+
+    const wsRes = await fetch(`${baseUrl}/workspace`, { headers });
+    const ws = (await wsRes.json()) as WorkspaceSnapshot;
+    const ev = ws.competencyEvidence.find((e) => e.id === latestAttempt.evidenceId);
+    assert.ok(ev);
+    assert.equal(ev.evidenceScope, 'objective_only');
+    assert.equal(ev.verificationType, 'deterministic');
+  } finally {
+    await new Promise<void>((resolve) => server.close(() => resolve()));
+    isolatedData.cleanup();
+    if (prevFallback === undefined) delete process.env.USE_LOCAL_UID_FALLBACK;
+    else process.env.USE_LOCAL_UID_FALLBACK = prevFallback;
+  }
 });

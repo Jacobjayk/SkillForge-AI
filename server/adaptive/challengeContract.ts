@@ -1285,11 +1285,12 @@ export function validateGeneratedChallenge(
       errors.push(
         `concept_check requires at least 3 questions covering the lesson concepts (found ${qs.length}).`
       );
-    } else if (qs.length > 10) {
-      errors.push(`concept_check allows at most 10 questions (found ${qs.length}).`);
+    } else if (qs.length > 8) {
+      errors.push(`concept_check allows at most 8 questions (found ${qs.length}).`);
     }
     const seenIds = new Set<string>();
     const seenConcepts = new Set<string>();
+    const seenPrompts = new Set<string>();
     for (let i = 0; i < qs.length; i++) {
       const q = qs[i];
       const qId = (q?.id ?? '').trim();
@@ -1310,8 +1311,15 @@ export function validateGeneratedChallenge(
       } else {
         seenConcepts.add(conceptTag.toLowerCase());
       }
-      if ((q?.prompt ?? '').trim().length < 8) {
+      const normalizedPrompt = (q?.prompt ?? '').trim().toLowerCase().replace(/\s+/g, ' ');
+      if (normalizedPrompt.length < 8) {
         errors.push(`conceptQuestions[${i}] prompt is missing or too short.`);
+      } else if (seenPrompts.has(normalizedPrompt)) {
+        errors.push(
+          `conceptQuestions[${i}] duplicates another question prompt; each question must test a distinct concept without redundancy.`
+        );
+      } else {
+        seenPrompts.add(normalizedPrompt);
       }
       if (!(q?.explanation ?? '').trim()) {
         errors.push(`conceptQuestions[${i}] requires a non-empty explanation.`);

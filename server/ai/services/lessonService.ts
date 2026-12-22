@@ -685,7 +685,7 @@ const RawEnrichedLessonSchema = z.object({
             })
           )
           .min(3)
-          .max(10)
+          .max(8)
           .optional(),
         expectedNumericValue: z.number().finite().optional(),
         numericTolerance: z.number().finite().min(0).optional(),

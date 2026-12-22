@@ -800,8 +800,8 @@ export function normalizeBlankAnswer(
 ): string {
   const cleaned = raw
     .trim()
-    .replace(/^`+([^`]+)`+$/, '$1')
-    .replace(/^["']([^"']+)["']$/, '$1')
+    .replace(/^(`+)([^`]+)\1$/, '$2')
+    .replace(/^(['"])(.+)\1$/, '$2')
     .replace(/\s+/g, ' ')
     .trim();
   return caseSensitive ? cleaned : cleaned.toLowerCase();
@@ -1029,6 +1029,22 @@ export function evaluateConceptCheckSubmission(params: {
     };
   }
 
+  const answeredCount = questions.filter((q) => {
+    const ans = params.conceptAnswers[q.id];
+    if (q.type === 'fill_in_blank') {
+      const blanks = q.blanks ?? [];
+      return (
+        blanks.length > 0 &&
+        blanks.every((b) => Boolean(ans?.blankAnswers?.[b.id]?.trim()))
+      );
+    }
+    return (
+      Array.isArray(ans?.selectedOptionIds) &&
+      ans.selectedOptionIds.filter((s) => s.trim().length > 0).length > 0
+    );
+  }).length;
+  const allAnswered = answeredCount === questions.length;
+
   const criterionResults = questions.map((q) =>
     gradeConceptQuestion(q, params.conceptAnswers[q.id])
   );
@@ -1037,32 +1053,45 @@ export function evaluateConceptCheckSubmission(params: {
       criterionResults.length
   );
   const fullCount = criterionResults.filter((c) => c.met === 'full').length;
-  const passed = avgScore >= 80;
+  const passed = allAnswered && avgScore >= 80;
   const outcome = passed
     ? 'correct'
     : avgScore > 0
       ? 'partially_correct'
       : 'incorrect';
 
-  const reasoningGaps = criterionResults
-    .filter((c) => c.met !== 'full')
-    .map((c) => {
+  const reasoningGaps: string[] = [];
+  if (!allAnswered) {
+    reasoningGaps.push(
+      `Incomplete submission: answered ${answeredCount} of ${questions.length} questions; all questions must be answered to pass.`
+    );
+  }
+  for (const c of criterionResults) {
+    if (c.met !== 'full') {
       const q = questions.find((item) => item.id === c.criterionId);
-      return q
-        ? `Review "${q.conceptTag}": ${q.explanation}`
-        : `Review: ${c.description}`;
-    });
+      reasoningGaps.push(
+        q
+          ? `Review "${q.conceptTag}": ${q.explanation}`
+          : `Review: ${c.description}`
+      );
+    }
+  }
 
   return {
     outcome,
     scorePercent: avgScore,
     passed,
     verificationMethod: 'deterministic',
-    feedbackSummary: passed
-      ? `Passed concept check (${fullCount}/${questions.length} full, ${avgScore}%). All core lesson concepts checked.`
-      : outcome === 'partially_correct'
-        ? `Partially correct (${fullCount}/${questions.length} full, ${avgScore}% — 80% required to pass). Review the highlighted concepts below.`
-        : `Needs revision (${fullCount}/${questions.length} full, ${avgScore}%). Re-read the lesson explanations for each missed concept below.`,
+    feedbackSummary:
+      passed && fullCount === questions.length
+        ? `Passed concept check (${fullCount}/${questions.length} questions answered correctly, ${avgScore}%).`
+        : passed
+          ? `Passed concept check (${fullCount}/${questions.length} full, ${avgScore}%). Review the missed question(s) below.`
+          : !allAnswered
+            ? `Incomplete submission (${answeredCount}/${questions.length} answered, ${avgScore}%). Answer all questions to pass.`
+            : outcome === 'partially_correct'
+              ? `Partially correct (${fullCount}/${questions.length} full, ${avgScore}% — 80% required to pass). Review the highlighted questions below.`
+              : `Needs revision (${fullCount}/${questions.length} full, ${avgScore}%). Review the lesson explanations for each missed question below.`,
     criterionResults,
     reasoningGaps,
     detectedMisconceptions: [],

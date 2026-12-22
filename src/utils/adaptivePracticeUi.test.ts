@@ -18,7 +18,9 @@ import {
   resolveChallengeEditorState,
   evaluatePassCelebrationTransition,
   findMissingTargetSymbol,
+  buildYourTaskBriefing,
   shouldDiscardExecutionResult,
+  shouldHideSpoilerCriteria,
   shouldTriggerPassCelebration,
 } from './adaptivePracticeUi';
 
@@ -788,4 +790,89 @@ test('findMissingTargetSymbol detects stale code missing expected signature symb
     }),
     null
   );
+});
+
+test('shouldHideSpoilerCriteria and buildYourTaskBriefing protect objective answers and deduplicate Your Task', () => {
+  for (const objType of [
+    'multiple_choice',
+    'multiple_select',
+    'numerical',
+    'terminal_command',
+    'sequence',
+    'concept_check',
+    'fill_in_blank',
+  ]) {
+    assert.equal(shouldHideSpoilerCriteria(objType, false), true, objType);
+    assert.equal(shouldHideSpoilerCriteria(objType, true), false, `${objType} setup`);
+  }
+
+  for (const openType of [
+    'code_editor',
+    'debugging',
+    'scenario',
+    'short_text',
+    'structured_response',
+  ]) {
+    assert.equal(shouldHideSpoilerCriteria(openType, false), false, openType);
+  }
+
+  const rawPrompt = 'A runner jogs 300m north and 300m south. What is total displacement?';
+  const mcq = buildYourTaskBriefing({
+    lessonTitle: 'Define Displacement vs Distance',
+    interactionType: 'multiple_choice',
+    rawPrompt,
+  });
+  assert.equal(mcq.useBriefing, true);
+  assert.match(mcq.text, /Answer the question\(s\)/);
+  assert.match(mcq.text, /Define Displacement vs Distance/);
+  assert.equal(mcq.text.includes('300m north'), false);
+
+  const num = buildYourTaskBriefing({
+    lessonTitle: 'Calculate Velocity',
+    interactionType: 'numerical',
+    rawPrompt,
+  });
+  assert.equal(num.useBriefing, true);
+  assert.match(num.text, /Solve the calculation/);
+
+  const term = buildYourTaskBriefing({
+    lessonTitle: 'Activate venv',
+    interactionType: 'terminal_command',
+    rawPrompt,
+  });
+  assert.equal(term.useBriefing, true);
+  assert.match(term.text, /simulated terminal/);
+
+  const seq = buildYourTaskBriefing({
+    lessonTitle: 'Setup Order',
+    interactionType: 'sequence',
+    rawPrompt,
+  });
+  assert.equal(seq.useBriefing, true);
+  assert.match(seq.text, /correct order/);
+
+  const scen = buildYourTaskBriefing({
+    lessonTitle: 'API Design',
+    interactionType: 'scenario',
+    rawPrompt,
+  });
+  assert.equal(scen.useBriefing, true);
+  assert.match(scen.text, /Complete the challenge/);
+
+  const code = buildYourTaskBriefing({
+    lessonTitle: 'Handle query params',
+    interactionType: 'code_editor',
+    rawPrompt: 'Implement GET /items.',
+  });
+  assert.equal(code.useBriefing, false);
+  assert.equal(code.text, 'Implement GET /items.');
+
+  const setup = buildYourTaskBriefing({
+    lessonTitle: 'Install Python',
+    interactionType: 'multiple_choice',
+    isSetupCheck: true,
+    rawPrompt: 'Install Python 3.11.',
+  });
+  assert.equal(setup.useBriefing, false);
+  assert.equal(setup.text, 'Install Python 3.11.');
 });

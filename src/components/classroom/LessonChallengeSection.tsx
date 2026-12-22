@@ -59,6 +59,7 @@ import {
   saveAutoAdvancePreference,
   evaluatePassCelebrationTransition,
   shouldDiscardExecutionResult,
+  shouldHideSpoilerCriteria,
   splitStructuredCriteria,
 } from '../../utils/adaptivePracticeUi';
 import {
@@ -1509,7 +1510,8 @@ export function LessonChallengeSection({
                 </div>
               )}
 
-            {cleanCriteria.length > 0 && (
+            {cleanCriteria.length > 0 &&
+              !shouldHideSpoilerCriteria(activeInteractionType, isSetupConfirmation) && (
               <div className="space-y-1">
                 {isSetupConfirmation && (
                   <div className="text-[11px] font-medium uppercase tracking-wider text-cyan-300">

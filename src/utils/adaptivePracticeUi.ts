@@ -739,4 +739,69 @@ export function findMissingTargetSymbol(params: {
   return symbol;
 }
 
+const OBJECTIVE_SPOILER_TYPES = new Set<string>([
+  'multiple_choice',
+  'multiple_select',
+  'numerical',
+  'terminal_command',
+  'sequence',
+  'concept_check',
+  'fill_in_blank',
+]);
+
+export function shouldHideSpoilerCriteria(
+  interactionType: ChallengeInteractionType | string | null | undefined,
+  isSetupCheck = false
+): boolean {
+  if (isSetupCheck || !interactionType) return false;
+  return OBJECTIVE_SPOILER_TYPES.has(String(interactionType).trim().toLowerCase());
+}
+
+export function buildYourTaskBriefing(params: {
+  lessonTitle: string;
+  interactionType: ChallengeInteractionType | string | null | undefined;
+  isSetupCheck?: boolean;
+  rawPrompt: string;
+}): { useBriefing: boolean; text: string } {
+  const key = String(params.interactionType ?? '').trim().toLowerCase();
+  if (
+    params.isSetupCheck ||
+    !key ||
+    key === 'code_editor' ||
+    key === 'debugging'
+  ) {
+    return { useBriefing: false, text: params.rawPrompt };
+  }
+  switch (key) {
+    case 'multiple_choice':
+    case 'multiple_select':
+    case 'concept_check':
+    case 'fill_in_blank':
+      return {
+        useBriefing: true,
+        text: `Answer the question(s) in the Lesson Challenge panel to demonstrate your understanding of "${params.lessonTitle}".`,
+      };
+    case 'numerical':
+      return {
+        useBriefing: true,
+        text: `Solve the calculation in the Lesson Challenge panel to demonstrate your understanding of "${params.lessonTitle}".`,
+      };
+    case 'terminal_command':
+      return {
+        useBriefing: true,
+        text: `Enter the command in the simulated terminal in the Lesson Challenge panel to demonstrate your understanding of "${params.lessonTitle}".`,
+      };
+    case 'sequence':
+      return {
+        useBriefing: true,
+        text: `Arrange the steps in the correct order in the Lesson Challenge panel to demonstrate your understanding of "${params.lessonTitle}".`,
+      };
+    default:
+      return {
+        useBriefing: true,
+        text: `Complete the challenge in the Lesson Challenge panel to demonstrate your understanding of "${params.lessonTitle}".`,
+      };
+  }
+}
+
 export { extractStarterCodeAndCleanPrompt, splitStructuredCriteria };

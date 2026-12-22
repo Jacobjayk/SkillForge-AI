@@ -54,11 +54,13 @@ import {
 } from '../../utils/classroomChallengeLoader';
 import { buildAdaptiveExplanationRequest } from '../../utils/adaptiveExplanationUi';
 import {
+  buildYourTaskBriefing,
   extractStarterCodeAndCleanPrompt,
   formatInteractionTypeLabel,
   getPracticeActionState,
   makePracticeClientRequestId,
   pickPreferredPracticeSession,
+  shouldHideSpoilerCriteria,
   splitStructuredCriteria,
 } from '../../utils/adaptivePracticeUi';
 import { resolveChallengeInteractionType } from '../../../shared/challengeUtils';
@@ -2033,7 +2035,22 @@ export function ClassroomView({
         )}
 
         {/* 3. Clear Transition into Your Task + Numbered Steps + Signature + Expected I/O + Collapsible Hints */}
-        {activeChallengePrompt && (
+        {activeChallengePrompt && (() => {
+          const taskBriefing = buildYourTaskBriefing({
+            lessonTitle: activeLesson.title,
+            interactionType: activeInteraction,
+            isSetupCheck,
+            rawPrompt: activeChallengePrompt,
+          });
+          const hideSpoilerCriteria = shouldHideSpoilerCriteria(
+            activeInteraction,
+            isSetupCheck
+          );
+          const objectiveList = activeLesson.objectives
+            .map((o) => o.statement?.trim())
+            .filter((s): s is string => Boolean(s));
+
+          return (
           <div
             data-testid="lesson-your-task"
             className="pt-5 border-t border-white/10 space-y-4"
@@ -2057,20 +2074,46 @@ export function ClassroomView({
                   </h3>
                 )}
               </div>
-              <RichText compact text={expandInlineNumberedSteps(activeChallengePrompt)} />
+              {taskBriefing.useBriefing ? (
+                <p className="text-sm text-slate-200 leading-relaxed">
+                  {taskBriefing.text}
+                </p>
+              ) : (
+                <RichText compact text={expandInlineNumberedSteps(activeChallengePrompt)} />
+              )}
             </div>
 
-            {activeChallengeCriteria.length > 0 && (
-              <ol className="space-y-2 text-sm text-slate-200 list-none pl-0">
-                {activeChallengeCriteria.map((criterion, idx) => (
-                  <li key={idx} className="flex items-start gap-2.5 leading-relaxed">
-                    <span className="mt-0.5 w-5 h-5 rounded-full bg-white/6 border border-white/12 flex items-center justify-center text-[11px] font-mono text-cyan-300 shrink-0">
-                      {idx + 1}
-                    </span>
-                    <span>{renderInline(criterion)}</span>
-                  </li>
-                ))}
-              </ol>
+            {hideSpoilerCriteria ? (
+              objectiveList.length > 0 && (
+                <div className="space-y-2">
+                  <div className="text-[11px] font-semibold uppercase tracking-wider text-slate-400">
+                    Concepts to demonstrate
+                  </div>
+                  <ol className="space-y-2 text-sm text-slate-200 list-none pl-0">
+                    {objectiveList.map((objText, idx) => (
+                      <li key={idx} className="flex items-start gap-2.5 leading-relaxed">
+                        <span className="mt-0.5 w-5 h-5 rounded-full bg-white/6 border border-white/12 flex items-center justify-center text-[11px] font-mono text-cyan-300 shrink-0">
+                          {idx + 1}
+                        </span>
+                        <span>{renderInline(objText)}</span>
+                      </li>
+                    ))}
+                  </ol>
+                </div>
+              )
+            ) : (
+              activeChallengeCriteria.length > 0 && (
+                <ol className="space-y-2 text-sm text-slate-200 list-none pl-0">
+                  {activeChallengeCriteria.map((criterion, idx) => (
+                    <li key={idx} className="flex items-start gap-2.5 leading-relaxed">
+                      <span className="mt-0.5 w-5 h-5 rounded-full bg-white/6 border border-white/12 flex items-center justify-center text-[11px] font-mono text-cyan-300 shrink-0">
+                        {idx + 1}
+                      </span>
+                      <span>{renderInline(criterion)}</span>
+                    </li>
+                  ))}
+                </ol>
+              )
             )}
 
             {!isSetupCheck && activeTargetSignature && (
@@ -2163,7 +2206,8 @@ export function ClassroomView({
               </div>
             )}
           </div>
-        )}
+          );
+        })()}
 
         {/* 4. Key Takeaway */}
         <div className="pt-5 border-t border-white/8 space-y-1.5">

@@ -1991,6 +1991,7 @@ Strict Expansion Requirements:
          * Keep \`exerciseStarterCode\` 100% specific to THIS lesson's title — zero unrelated imports, zero artificial \`def verify_*\`/\`def apply_*\` names, and single-line \`# TODO:\` / \`// TODO:\` comments on exact indented lines where code belongs.
          * Include \`exerciseTargetSignature\`, 2 concrete testable \`exerciseExpectedExamples\` ({input, output} — NEVER prose descriptions like "HTML page containing..." or undeclared variables like "client.get(...)"), a runnable \`exerciseSandboxTestCode\` harness (\`from solution import ...\` + \`TESTS = [("name", lambda: ...)]\`), and \`exerciseReferenceSolution\`.
        - REQUIRED FIELDS FOR NON-CODE TYPES:
+         * For objective/quiz/numerical/terminal/sequence challenges, NEVER reveal the answer or correct value inside \`exerciseAcceptanceCriteria\` (describe the concept tested, not the answer).
          * Leave \`exerciseStarterCode: ""\` and populate the required fields for the chosen \`exerciseInteractionType\` (\`exerciseOptions\` + \`exerciseCorrectOptionIds\` for MCQ/multi-select; \`exerciseAcceptedCommands\` for \`terminal_command\`; \`exerciseSequenceItems\` + \`exerciseCorrectSequenceIds\` for \`sequence\`; \`exerciseExpectedNumericValue\` + \`exerciseNumericTolerance\` for \`numerical\`; \`exerciseScenarioContext\` for \`scenario\`).
 2. Practical Assignment:
    - Provide >= 2 concrete deliverables and >= 2 verifiable acceptanceCriteria.

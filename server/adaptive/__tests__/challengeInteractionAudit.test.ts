@@ -1588,3 +1588,171 @@ test('enrichLessonContent strips null optional fields from OpenAI-compatible pay
   assert.equal(result.exercises[0].expectedNumericValue, 16.24);
   assert.equal(result.exercises[0].numericTolerance, 0.1);
 });
+
+test('enrichLessonContent handles multiline FastAPI query-param starterCode and normalizes client.get expectedExamples', async () => {
+  const multilineStarter = [
+    'from fastapi import FastAPI, Query',
+    '',
+    'app = FastAPI()',
+    '',
+    '@app.get("/items")',
+    'def read_items(',
+    '    q: str = Query(..., min_length=3),',
+    '    limit: int = Query(10, ge=1, le=50),',
+    ') -> dict:',
+    '    # TODO: Return {"q": q, "limit": limit}',
+    '    pass',
+  ].join('\n');
+
+  const referenceSolution = [
+    'from fastapi import FastAPI, Query',
+    '',
+    'app = FastAPI()',
+    '',
+    '@app.get("/items")',
+    'def read_items(',
+    '    q: str = Query(..., min_length=3),',
+    '    limit: int = Query(10, ge=1, le=50),',
+    ') -> dict:',
+    '    return {"q": q, "limit": limit}',
+  ].join('\n');
+
+  const sandboxTestCode = [
+    'from fastapi.testclient import TestClient',
+    'from solution import app',
+    '',
+    'def test_query_params():',
+    '    client = TestClient(app)',
+    '    resp = client.get("/items?q=abc&limit=5")',
+    '    assert resp.status_code == 200',
+    '    assert resp.json() == {"q": "abc", "limit": 5}',
+    '',
+    'def test_min_length_validation():',
+    '    client = TestClient(app)',
+    '    resp = client.get("/items?q=ab&limit=5")',
+    '    assert resp.status_code == 422',
+  ].join('\n');
+
+  const mockAi = {
+    models: {
+      generateContent: async () => ({
+        text: JSON.stringify({
+          motivation: 'Query parameters filter and paginate FastAPI endpoints safely.',
+          problemSolved: 'Prevents unvalidated filter strings from breaking backend handlers.',
+          relationToPrevious: 'Builds on Pydantic request modeling.',
+          conceptualExplanation: '### Query Params\nUse `Query(...)` to declare constraints.',
+          internalMechanics: '1. FastAPI parses query string.\n2. Validates types and bounds.\n3. Calls route handler.',
+          whenToUse: 'Use query parameters for filtering, sorting, and pagination.',
+          commonMistakes: ['Forgetting min_length validation on string params.'],
+          practicalApplications: ['Search and pagination endpoints.'],
+          tradeoffsAndAlternatives: [
+            {
+              approach: 'Query vs path params',
+              pros: 'Optional filters work cleanly',
+              cons: 'Not ideal for large payloads',
+              whenToUse: 'GET search endpoints',
+            },
+          ],
+          diagram: {
+            title: 'Query Param Flow',
+            nodes: [
+              { id: 'n1', label: 'Request', role: 'GET /items?q=abc&limit=5' },
+              { id: 'n2', label: 'Validator', role: 'Validates q and limit' },
+              { id: 'n3', label: 'Handler', role: 'Returns JSON dict' },
+            ],
+            edges: [
+              { from: 'n1', to: 'n2', label: 'Parse' },
+              { from: 'n2', to: 'n3', label: 'Pass params' },
+            ],
+          },
+          codeExamples: [
+            {
+              title: 'Basic query param',
+              language: 'python',
+              code: '@app.get("/items")\ndef read_items(q: str = Query(..., min_length=3)):\n    return {"q": q}',
+              explanation: 'Validates minimum query length.',
+              engineeringContext: 'FastAPI',
+            },
+          ],
+          practicalDemonstration: 'Call GET /items?q=abc&limit=5 and inspect JSON.',
+          exercises: [
+            {
+              title: 'Handle query params',
+              type: 'guided',
+              interactionType: 'code_editor',
+              prompt: 'Implement GET /items accepting required query param q (min_length=3) and limit (default 10, 1..50).',
+              starterCode: multilineStarter,
+              language: 'python',
+              targetSignature: 'def read_items(q: str, limit: int = 10) -> dict',
+              expectedExamples: [
+                { input: 'client.get("/items?q=abc&limit=5")', output: '{"q": "abc", "limit": 5}' },
+                { input: 'client.get("/items?q=ab&limit=5")', output: '422' },
+              ],
+              acceptanceCriteria: [
+                'Returns {"q": q, "limit": limit} for valid query params',
+                'Rejects q shorter than 3 chars with HTTP 422',
+              ],
+              hints: ['Use Query(..., min_length=3) for q.', 'Return a dict with keys "q" and "limit".'],
+              referenceSolution,
+              sandboxTestCode,
+            },
+          ],
+          summary: 'FastAPI validates query parameters automatically via Query().',
+          acceptanceCriteria: ['Validates query params and returns expected JSON.'],
+        }),
+      }),
+    },
+  };
+
+  const result = await enrichLessonContent({
+    learningPath: {
+      id: 'path-qp',
+      title: 'Applied AI Engineering',
+      subject: 'FastAPI',
+      startingProficiency: 'Beginner',
+      desiredProficiency: 'Production',
+    } as LearningPath,
+    module: {
+      id: 'mod-qp',
+      title: 'FastAPI Quickstart',
+      rationale: 'Build validated endpoints',
+    } as Module,
+    lesson: {
+      id: 'les-qp',
+      moduleId: 'mod-qp',
+      title: 'Handle query params',
+      format: 'coding_and_debugging',
+      estimatedMinutes: 10,
+      objectives: [
+        {
+          id: 'o1',
+          statement: 'Implement a FastAPI GET endpoint that validates query parameters.',
+          measurableCriteria: 'Returns JSON and enforces min_length/bounds.',
+        },
+      ],
+      prerequisites: [],
+      exercises: [],
+    } as unknown as Lesson,
+    client: mockAi as never,
+  });
+
+  assert.equal(result.exercises[0].expectedExamples?.[0]?.input, 'GET /items?q=abc&limit=5');
+  assert.equal(result.exercises[0].expectedExamples?.[1]?.input, 'GET /items?q=ab&limit=5');
+
+  // Other undeclared test variables (like response.status_code) remain strictly rejected
+  assert.equal(
+    validateGeneratedChallenge({
+      interactionType: 'code_editor',
+      title: 'Handle query params',
+      prompt: 'Implement GET /items.',
+      starterCode: multilineStarter,
+      language: 'python',
+      expectedExamples: [{ input: 'response.status_code', output: '200' }],
+      acceptanceCriteria: ['Returns 200'],
+      hints: ['Use FastAPI.'],
+      referenceSolution,
+      sandboxTestCode,
+    }).valid,
+    false
+  );
+});

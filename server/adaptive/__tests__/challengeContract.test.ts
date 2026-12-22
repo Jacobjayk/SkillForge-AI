@@ -439,3 +439,44 @@ test('validateAndPrepareStarterCode does not return invalid code when allowFallb
   assert.equal(broken.ok, false);
   assert.ok(broken.errors.length > 0);
 });
+
+test('validateStarterCodeSyntax and repairStarterCode support multiline FastAPI Python headers', () => {
+  const multilineWithPass = [
+    'from fastapi import FastAPI, Query',
+    '',
+    'app = FastAPI()',
+    '',
+    '@app.get("/items")',
+    'def read_items(',
+    '    q: str = Query(..., min_length=3),',
+    '    limit: int = Query(10, ge=1, le=50),',
+    ') -> dict:',
+    '    # TODO: return dict with q and limit',
+    '    pass',
+  ].join('\n');
+
+  const check = validateStarterCodeSyntax(multilineWithPass, 'python', {
+    pythonAstCheck: () => ({ available: false }),
+  });
+  assert.equal(check.valid, true, check.errors.join('; '));
+
+  const multilineCommentOnly = [
+    'from fastapi import FastAPI, Query',
+    '',
+    'app = FastAPI()',
+    '',
+    '@app.get("/items")',
+    'def read_items(',
+    '    q: str = Query(..., min_length=3),',
+    '    limit: int = Query(10, ge=1, le=50),',
+    ') -> dict:',
+    '    # TODO: return dict with q and limit',
+  ].join('\n');
+
+  const repaired = repairStarterCode(multilineCommentOnly, 'python');
+  assert.match(repaired, /\n    pass(?:\n|$)/);
+  const repairedCheck = validateStarterCodeSyntax(repaired, 'python', {
+    pythonAstCheck: () => ({ available: false }),
+  });
+  assert.equal(repairedCheck.valid, true, repairedCheck.errors.join('; '));
+});

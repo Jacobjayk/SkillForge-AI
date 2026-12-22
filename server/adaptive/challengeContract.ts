@@ -141,45 +141,89 @@ export function repairStarterCode(
     // parses cleanly without altering genuine syntax errors or empty broken headers.
     const pyLines = repaired.split('\n');
     const outLines: string[] = [];
-    const blockHeaderRe = /^(\s*)(?:async\s+def|def|class)\s+[A-Za-z_][A-Za-z0-9_]*[^#\n]*:\s*(?:#.*)?$/;
+    const blockStartRe = /^(\s*)(?:async\s+def|def|class)\s+[A-Za-z_][A-Za-z0-9_]*/;
     let i = 0;
     while (i < pyLines.length) {
       const line = pyLines[i];
-      outLines.push(line);
-      const headerMatch = line.match(blockHeaderRe);
+      const headerMatch = line.match(blockStartRe);
       if (headerMatch) {
         const headerIndent = headerMatch[1].length;
-        let j = i + 1;
-        let lastCommentIdx = -1;
-        let commentIndent = headerMatch[1] + '    ';
-        let hasExecutableStmt = false;
-        while (j < pyLines.length) {
-          const nextLine = pyLines[j];
-          const trimmed = nextLine.trim();
-          if (!trimmed) {
-            j += 1;
-            continue;
+        // Locate the closing line ending in ":" (supporting both single-line and multiline headers)
+        let headerEndIdx = -1;
+        let parenDepth = 0;
+        let bracketDepth = 0;
+        let inQuote: '"' | "'" | null = null;
+        for (let h = i; h < pyLines.length; h++) {
+          const hLine = pyLines[h];
+          let codeEnd = hLine.length;
+          for (let c = 0; c < hLine.length; c++) {
+            const ch = hLine[c];
+            if (inQuote) {
+              if (ch === '\\') {
+                c += 1;
+                continue;
+              }
+              if (ch === inQuote) inQuote = null;
+              continue;
+            }
+            if (ch === '#') {
+              codeEnd = c;
+              break;
+            }
+            if (ch === '"' || ch === "'") inQuote = ch;
+            else if (ch === '(') parenDepth += 1;
+            else if (ch === ')') parenDepth -= 1;
+            else if (ch === '[') bracketDepth += 1;
+            else if (ch === ']') bracketDepth -= 1;
           }
-          const nextIndent = nextLine.length - nextLine.trimStart().length;
-          if (nextIndent <= headerIndent) break;
-          if (trimmed.startsWith('#')) {
-            lastCommentIdx = j;
-            commentIndent = nextLine.slice(0, nextIndent);
-          } else {
-            hasExecutableStmt = true;
+          const hCodePart = hLine.slice(0, codeEnd).trimEnd();
+          if (parenDepth <= 0 && bracketDepth <= 0) {
+            if (hCodePart.endsWith(':')) {
+              headerEndIdx = h;
+            }
             break;
           }
-          j += 1;
         }
-        if (!hasExecutableStmt && lastCommentIdx >= i + 1) {
-          for (let k = i + 1; k <= lastCommentIdx; k++) {
+
+        if (headerEndIdx !== -1) {
+          for (let k = i; k <= headerEndIdx; k++) {
             outLines.push(pyLines[k]);
           }
-          outLines.push(`${commentIndent}pass`);
-          i = lastCommentIdx + 1;
+          let j = headerEndIdx + 1;
+          let lastCommentIdx = -1;
+          let commentIndent = headerMatch[1] + '    ';
+          let hasExecutableStmt = false;
+          while (j < pyLines.length) {
+            const nextLine = pyLines[j];
+            const trimmed = nextLine.trim();
+            if (!trimmed) {
+              j += 1;
+              continue;
+            }
+            const nextIndent = nextLine.length - nextLine.trimStart().length;
+            if (nextIndent <= headerIndent) break;
+            if (trimmed.startsWith('#')) {
+              lastCommentIdx = j;
+              commentIndent = nextLine.slice(0, nextIndent);
+            } else {
+              hasExecutableStmt = true;
+              break;
+            }
+            j += 1;
+          }
+          if (!hasExecutableStmt && lastCommentIdx > headerEndIdx) {
+            for (let k = headerEndIdx + 1; k <= lastCommentIdx; k++) {
+              outLines.push(pyLines[k]);
+            }
+            outLines.push(`${commentIndent}pass`);
+            i = lastCommentIdx + 1;
+            continue;
+          }
+          i = headerEndIdx + 1;
           continue;
         }
       }
+      outLines.push(line);
       i += 1;
     }
     repaired = outLines.join('\n');
@@ -323,6 +367,7 @@ function validatePythonStructure(code: string): string[] {
 
   const indentStack: number[] = [0];
   let expectIndentNext = false;
+  let inCompoundHeader = false;
   let indentStyle: 'spaces' | 'tabs' | null = null;
   let prevWasTodoComment = false;
   let prevLineContinuation = false;
@@ -507,17 +552,30 @@ function validatePythonStructure(code: string): string[] {
       /^(?:async\s+def|def|class|if|elif|else|for|async\s+for|while|try|except|finally|with|async\s+with)\b/.test(
         trimmed
       );
-    if (isCompoundHeader && bracketStack.length === 0) {
+    if (isCompoundHeader) {
+      if (bracketStack.length > 0) {
+        inCompoundHeader = true;
+      } else {
+        const codePart = trimmed.replace(/#.*$/, '').trimEnd();
+        const hasInlineSuite = /:(\s+\S.*)$/.test(codePart);
+        if (!hasInlineSuite && !codePart.endsWith(':')) {
+          const hasUnclosedParen =
+            (codePart.match(/\(/g)?.length ?? 0) > (codePart.match(/\)/g)?.length ?? 0);
+          if (!hasUnclosedParen) {
+            errors.push(`Line ${lineNum}: compound statement header missing trailing ":".`);
+          }
+        } else if (codePart.endsWith(':')) {
+          expectIndentNext = true;
+        }
+      }
+    } else if (inCompoundHeader && bracketStack.length === 0) {
+      inCompoundHeader = false;
       const codePart = trimmed.replace(/#.*$/, '').trimEnd();
       const hasInlineSuite = /:(\s+\S.*)$/.test(codePart);
-      if (!hasInlineSuite && !codePart.endsWith(':')) {
-        const hasUnclosedParen =
-          (codePart.match(/\(/g)?.length ?? 0) > (codePart.match(/\)/g)?.length ?? 0);
-        if (!hasUnclosedParen) {
-          errors.push(`Line ${lineNum}: compound statement header missing trailing ":".`);
-        }
-      } else if (codePart.endsWith(':')) {
+      if (!hasInlineSuite && codePart.endsWith(':')) {
         expectIndentNext = true;
+      } else if (!hasInlineSuite) {
+        errors.push(`Line ${lineNum}: compound statement header missing trailing ":".`);
       }
     }
   }

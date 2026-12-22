@@ -131,6 +131,31 @@ function preprocessEnrichedLesson(raw: unknown): unknown {
       }
     }
 
+    // Normalize FastAPI TestClient example calls (`client.get("/items?q=abc")`)
+    // into clean HTTP format (`GET /items?q=abc`) before validation.
+    if (Array.isArray(ex.expectedExamples)) {
+      ex.expectedExamples = ex.expectedExamples.map((rawEx) => {
+        if (!rawEx || typeof rawEx !== 'object') return rawEx;
+        const itemObj = { ...(rawEx as Record<string, unknown>) };
+        if (typeof itemObj.input === 'string') {
+          const clientCallMatch = itemObj.input
+            .trim()
+            .match(
+              /^client\.(get|post|put|delete|patch)\(\s*["']([^"']+)["'](?:\s*,\s*json\s*=\s*(.+))?\s*\)$/i
+            );
+          if (clientCallMatch) {
+            const method = clientCallMatch[1].toUpperCase();
+            const reqPath = clientCallMatch[2];
+            const jsonBody = clientCallMatch[3]?.trim();
+            itemObj.input = jsonBody
+              ? `${method} ${reqPath} with JSON ${jsonBody}`
+              : `${method} ${reqPath}`;
+          }
+        }
+        return itemObj;
+      });
+    }
+
     const rawTitle =
       typeof ex.title === 'string' && ex.title.trim()
         ? ex.title.trim()

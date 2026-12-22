@@ -395,6 +395,7 @@ export function createCompatClientFromAdapter(
 ): GeminiClientLike & {
   readonly activeProvider: AIProviderType;
   readonly activeModel: string;
+  readonly isFallbackChain: boolean;
   readonly capabilities: AIProviderCapabilities;
   models: {
     generateContent: (
@@ -405,6 +406,9 @@ export function createCompatClientFromAdapter(
   return {
     activeProvider: adapter.provider,
     activeModel: adapter.model,
+    isFallbackChain: Boolean(
+      (adapter as { isFallbackChain?: boolean }).isFallbackChain
+    ),
     capabilities: adapter.getCapabilities(),
     models: {
       generateContent: async (

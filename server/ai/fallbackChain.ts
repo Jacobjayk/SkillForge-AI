@@ -250,6 +250,7 @@ export interface FallbackExecutionReport {
  * - Zero global state leaks (operates strictly inside AsyncLocalStorage context)
  */
 export class FallbackChainAdapter implements AIProviderAdapter {
+  readonly isFallbackChain = true;
   readonly provider: AIProviderType;
   readonly model: string;
   readonly baseUrl?: string;

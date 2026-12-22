@@ -349,9 +349,22 @@ test('refineDraftCurriculum sends compact outline JSON, maxOutputTokens=8192, an
   assert.ok(!contents.includes('\n  "milestones":'), 'outline JSON should be compact (no pretty-print indent)');
   assert.ok(!contents.includes('"index":'), 'lesson index should be omitted from compact outline');
   assert.ok(!contents.includes('A'.repeat(250)), 'overallObjective should be trimmed in compact outline');
+  const smallOutlineJson = JSON.parse(contents.split('\n')[1] ?? '{}') as {
+    milestones: Array<{
+      modules: Array<{ format: string; lessons: Array<{ focus?: string; format?: string }> }>;
+    }>;
+  };
+  const smallLesson = smallOutlineJson.milestones[0]?.modules[0]?.lessons[0];
+  assert.ok(smallLesson?.focus, 'small drafts (<=30 lessons) should retain per-lesson focus');
+  assert.equal(
+    smallLesson?.format,
+    undefined,
+    'lesson format matching module format should be omitted'
+  );
 
   const config = (capturedParams.config ?? {}) as Record<string, unknown>;
   assert.equal(config.maxOutputTokens, 8192);
+  assert.equal(config.timeoutMs, 150_000);
   const schema = (config.responseSchema ?? {}) as {
     properties?: {
       operations?: {
@@ -796,8 +809,12 @@ test('refineDraftCurriculum handles 77-lesson 11-module bootcamp refactor with c
   const outlineLine = capturedPrompt.split('\n')[1] ?? '';
   assert.ok(!capturedPrompt.includes('\n  "milestones":'));
   assert.ok(
-    outlineLine.length < prettyReferenceSize * 0.7,
-    `Expected compact outline (${outlineLine.length}) to be at least 30% smaller than pretty reference (${prettyReferenceSize})`
+    !outlineLine.includes('"focus":'),
+    'large 77-lesson outlines should omit per-lesson focus strings'
+  );
+  assert.ok(
+    outlineLine.length < prettyReferenceSize * 0.4,
+    `Expected compact outline (${outlineLine.length}) to be at least 60% smaller than pretty reference (${prettyReferenceSize})`
   );
 
   assert.equal(result.mode, 'patch');

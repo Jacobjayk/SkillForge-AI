@@ -144,6 +144,9 @@ export async function withGeminiRetry<T>(
       }
 
       const backoffMs = 450 * Math.pow(2, attempt - 1);
+      console.warn(
+        `[AI:${operationName}] Attempt ${attempt}/${maxAttempts} failed (${msg}); retrying in ${backoffMs}ms...`
+      );
       await new Promise((r) => setTimeout(r, backoffMs));
     }
   }

@@ -983,6 +983,8 @@ function trimCompact(value: string, maxLen: number): string {
 }
 
 function serializeCompactOutline(path: LearningPath) {
+  const totalLessons = countPathLessons(path);
+  const includeLessonFocus = totalLessons <= 30;
   return {
     title: path.title,
     subject: path.subject,
@@ -1003,8 +1005,10 @@ function serializeCompactOutline(path: LearningPath) {
           lessonId: les.id,
           title: les.title,
           estimatedMinutes: les.estimatedMinutes,
-          format: les.format,
-          focus: trimCompact(les.objectives[0]?.statement ?? '', 100),
+          ...(les.format !== mod.format ? { format: les.format } : {}),
+          ...(includeLessonFocus
+            ? { focus: trimCompact(les.objectives[0]?.statement ?? '', 100) }
+            : {}),
         })),
       })),
     })),
@@ -1124,6 +1128,7 @@ Rules for patch operations (all JSON keys MUST be double-quoted):
   * "remove_lesson": fields "op", "lessonId"
   * "move_lesson": fields "op", "lessonId", "targetModuleId", optional "targetIndex"
 - NEVER invent IDs for existing milestones/modules/lessons — copy exact "milestoneId", "moduleId", and "lessonId" values from the outline JSON.
+- Note: An omitted lesson "format" inherits its parent module's "format".
 - Keep micro-lessons atomic (5-15 minutes each).
 - For multi-module refactors, stay compact so the full JSON fits without truncation: keep each "rationale" <= 140 chars, each lesson "focus" <= 100 chars, and 3-6 concise lessons per newly added module.
 - Keep real-world setup lessons (CLI installs, cloud account/auth, local project init) concise (5-10m) with clear verification steps.
@@ -1143,6 +1148,9 @@ ${JSON.stringify(compactOutline)}
 
 ${historyLines ? `Recent Conversation:\n${historyLines}\n\n` : ''}Learner Request:
 ${params.message}`;
+
+  const REFINE_ADAPTER_TIMEOUT_MS = 150_000;
+  const REFINE_OUTER_TIMEOUT_MS = 155_000;
 
   const isFallbackChain =
     Boolean((ai as { isFallbackChain?: boolean }).isFallbackChain) ||
@@ -1171,7 +1179,7 @@ ${params.message}`;
             config: {
               systemInstruction,
               maxOutputTokens: 8192,
-              timeoutMs: 90_000,
+              timeoutMs: REFINE_ADAPTER_TIMEOUT_MS,
               thinkingConfig: { thinkingLevel: ThinkingLevel.LOW },
               responseMimeType: 'application/json',
               responseSchema: {
@@ -1190,7 +1198,7 @@ ${params.message}`;
             } as GenerateContentConfig,
           }),
         transportMaxAttempts,
-        90_000
+        REFINE_OUTER_TIMEOUT_MS
       ),
   });
 

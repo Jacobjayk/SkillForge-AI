@@ -199,16 +199,25 @@ function extractBalancedJsonCandidate(text: string): string | null {
   return obj?.text ?? arr?.text ?? null;
 }
 
-function findValidJsonObjectInText<T>(
+function findValidTopLevelJsonObject<T>(
   text: string,
-  tryParse: (candidate: string) => { ok: true; value: T } | { ok: false }
+  tryParse: (candidate: string) => { ok: true; value: T } | { ok: false },
+  scanFences: boolean
 ): T | null {
-  const fencedBlocks = Array.from(text.matchAll(/```json\s*([\s\S]*?)```/gi));
-  for (let i = fencedBlocks.length - 1; i >= 0; i--) {
-    const body = fencedBlocks[i][1]?.trim();
-    if (!body) continue;
-    const parsedFence = tryParse(body);
-    if (parsedFence.ok) return parsedFence.value;
+  if (scanFences) {
+    const fencedBlocks = Array.from(text.matchAll(/```json\s*([\s\S]*?)```/gi));
+    for (let i = fencedBlocks.length - 1; i >= 0; i--) {
+      const body = fencedBlocks[i][1]?.trim();
+      if (!body) continue;
+      const parsedFence = tryParse(body);
+      if (
+        parsedFence.ok &&
+        parsedFence.value !== null &&
+        typeof parsedFence.value === 'object'
+      ) {
+        return parsedFence.value;
+      }
+    }
   }
 
   let bestValue: T | null = null;
@@ -220,19 +229,23 @@ function findValidJsonObjectInText<T>(
     if (nextOpen === -1) break;
     const candidate = extractBalancedFrom(text, '{', '}', nextOpen);
     if (!candidate) {
-      cursor = nextOpen + 1;
-      continue;
+      // Unclosed/truncated `{`: stop immediately rather than stepping inside and leaking a nested object.
+      break;
     }
     const parsedCandidate = tryParse(candidate.text);
-    if (parsedCandidate.ok) {
-      if (candidate.text.length > bestLen) {
+    if (
+      parsedCandidate.ok &&
+      parsedCandidate.value !== null &&
+      typeof parsedCandidate.value === 'object' &&
+      !Array.isArray(parsedCandidate.value)
+    ) {
+      if (candidate.text.length >= bestLen) {
         bestLen = candidate.text.length;
         bestValue = parsedCandidate.value;
       }
-      cursor = candidate.end + 1;
-    } else {
-      cursor = nextOpen + 1;
     }
+    // Always advance past the balanced `{...}` block so nested objects are never promoted as root.
+    cursor = candidate.end + 1;
   }
 
   return bestValue;
@@ -354,7 +367,11 @@ function tryCloseTruncatedJson(candidate: string): string | null {
   return repaired + stack.reverse().join('');
 }
 
-export function safeJsonParse<T>(raw: string | undefined, context: string): T {
+export function safeJsonParse<T>(
+  raw: string | undefined,
+  context: string,
+  options?: { allowTruncatedRecovery?: boolean }
+): T {
   if (!raw || !raw.trim()) {
     throw new GeminiServiceError(
       `Model returned an empty payload for ${context}.`,
@@ -400,31 +417,40 @@ export function safeJsonParse<T>(raw: string | undefined, context: string): T {
   const fromFence = tryParse(stripped);
   if (fromFence.ok) return fromFence.value;
 
-  // Extract outermost balanced JSON object/array if model added prose around it
+  // Preserve genuine top-level enclosing arrays (e.g., `[{"title": ...}]` wrapped in prose)
   const balanced = extractBalancedJsonCandidate(stripped);
-  if (balanced) {
+  if (balanced && balanced.startsWith('[')) {
     const fromBalanced = tryParse(balanced);
     if (fromBalanced.ok) return fromBalanced.value;
   }
 
-  // Also try balanced extraction on sanitized stripped text (in case unescaped quotes/newlines broke balance)
-  const sanitizedBalanced = extractBalancedJsonCandidate(
-    sanitizeJsonStringLiterals(stripped)
-  );
-  if (sanitizedBalanced) {
+  const sanitizedStripped = sanitizeJsonStringLiterals(stripped);
+  const sanitizedBalanced = extractBalancedJsonCandidate(sanitizedStripped);
+  if (sanitizedBalanced && sanitizedBalanced.startsWith('[')) {
     const fromSanitizedBalanced = tryParse(sanitizedBalanced);
     if (fromSanitizedBalanced.ok) return fromSanitizedBalanced.value;
   }
 
-  // Scan later fenced JSON blocks or balanced `{...}` objects when prose precedes the payload
-  const fromLaterObject = findValidJsonObjectInText(withoutThink, tryParse);
-  if (fromLaterObject !== null) return fromLaterObject;
+  // Scan top-level fenced blocks (only when input does not already start with `{`/`[`)
+  // and top-level balanced `{...}` objects without stepping into nested objects.
+  const withoutThinkTrimmed = withoutThink.trimStart();
+  const scanFences =
+    !withoutThinkTrimmed.startsWith('{') && !withoutThinkTrimmed.startsWith('[');
+  const fromTopLevelObject =
+    findValidTopLevelJsonObject(withoutThink, tryParse, scanFences) ??
+    (stripped !== withoutThink
+      ? findValidTopLevelJsonObject(stripped, tryParse, false)
+      : null) ??
+    findValidTopLevelJsonObject(sanitizedStripped, tryParse, false);
+  if (fromTopLevelObject !== null) return fromTopLevelObject;
 
-  // Last-resort recovery for truncated JSON cut off near max_tokens
-  const closed = tryCloseTruncatedJson(stripped);
-  if (closed) {
-    const fromClosed = tryParse(closed);
-    if (fromClosed.ok) return fromClosed.value;
+  // Last-resort recovery for truncated JSON cut off near max_tokens (opt-out supported for patch operations)
+  if (options?.allowTruncatedRecovery !== false) {
+    const closed = tryCloseTruncatedJson(stripped);
+    if (closed) {
+      const fromClosed = tryParse(closed);
+      if (fromClosed.ok) return fromClosed.value;
+    }
   }
 
   console.warn(

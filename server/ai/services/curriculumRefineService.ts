@@ -1,4 +1,4 @@
-import { ThinkingLevel, Type } from '@google/genai';
+import { type GenerateContentConfig, ThinkingLevel, Type } from '@google/genai';
 import { z } from 'zod';
 import type {
   DraftCurriculumVersion,
@@ -17,6 +17,7 @@ import {
 import { clampEstimatedMinutes } from '../../../src/utils/progression';
 import { getGeminiClient, withGeminiRetry } from '../client';
 import { getModelForRole } from '../modelConfig';
+import { getActiveAIProvider } from '../runtimeContext';
 import { executeWithZodValidation, type GeminiClientLike } from '../validation';
 import {
   isNonProgrammingSubject,
@@ -303,30 +304,54 @@ function normalizeRefinePayload(raw: unknown): unknown {
   if (!obj.changeLabel && typeof obj.label === 'string') {
     obj.changeLabel = obj.label;
   }
-  const rawOps =
-    Array.isArray(obj.operations)
-      ? obj.operations
-      : Array.isArray(obj.changes)
-        ? obj.changes
-        : Array.isArray(obj.edits)
-          ? obj.edits
-          : Array.isArray(obj.patches)
-            ? obj.patches
-            : [];
-  const operations = rawOps.map(normalizeOperationItem);
-  obj.operations = operations;
-  obj.mode = operations.length > 0 ? 'patch' : 'answer';
+  const rawOps = Array.isArray(obj.operations)
+    ? obj.operations
+    : Array.isArray(obj.changes)
+      ? obj.changes
+      : Array.isArray(obj.edits)
+        ? obj.edits
+        : Array.isArray(obj.patches)
+          ? obj.patches
+          : undefined;
+  if (rawOps !== undefined) {
+    obj.operations = rawOps.map(normalizeOperationItem);
+  }
+  const rawMode =
+    typeof obj.mode === 'string' ? obj.mode.trim().toLowerCase() : undefined;
+  if (rawMode === 'patch') {
+    obj.mode = 'patch';
+  } else if (rawMode === 'answer') {
+    obj.mode =
+      Array.isArray(obj.operations) && obj.operations.length > 0
+        ? 'patch'
+        : 'answer';
+  } else if (rawMode === undefined) {
+    obj.mode =
+      Array.isArray(obj.operations) && obj.operations.length > 0
+        ? 'patch'
+        : 'answer';
+  }
   return obj;
 }
 
 export const CurriculumRefineResponseSchema = z.preprocess(
   normalizeRefinePayload,
-  z.object({
-    mode: z.enum(['answer', 'patch']),
-    assistantReply: z.string().trim().min(1).max(3000),
-    changeLabel: z.string().trim().max(100).optional(),
-    operations: z.array(RefineOperationSchema).max(40),
-  })
+  z
+    .object({
+      mode: z.enum(['answer', 'patch']),
+      assistantReply: z.string().trim().min(1).max(3000),
+      changeLabel: z.string().trim().max(100).optional(),
+      operations: z.array(RefineOperationSchema).max(40),
+    })
+    .superRefine((data, ctx) => {
+      if (data.mode === 'patch' && data.operations.length === 0) {
+        ctx.addIssue({
+          code: z.ZodIssueCode.custom,
+          path: ['operations'],
+          message: 'Patch mode requires at least one operation.',
+        });
+      }
+    })
 );
 
 function buildPendingMicroLesson(params: {
@@ -665,7 +690,8 @@ export function applyCurriculumRefineOperations(
   const seqRef = { value: 0 };
   let appliedCount = 0;
 
-  for (const op of operations) {
+  for (let opIdx = 0; opIdx < operations.length; opIdx++) {
+    const op = operations[opIdx];
     switch (op.op) {
       case 'update_path': {
         let touched = false;
@@ -815,7 +841,14 @@ export function applyCurriculumRefineOperations(
       case 'remove_module': {
         const found = findModule(updatedPath.milestones, op.moduleId);
         if (!found) break;
-        if (found.milestone.modules.length <= 1) break;
+        const hasPendingAddModule = operations
+          .slice(opIdx + 1)
+          .some(
+            (nextOp) =>
+              nextOp.op === 'add_module' &&
+              nextOp.milestoneId === found.milestone.id
+          );
+        if (found.milestone.modules.length <= 1 && !hasPendingAddModule) break;
         found.milestone.modules.splice(found.modIdx, 1);
         appliedCount++;
         break;
@@ -1111,10 +1144,19 @@ ${JSON.stringify(compactOutline)}
 ${historyLines ? `Recent Conversation:\n${historyLines}\n\n` : ''}Learner Request:
 ${params.message}`;
 
+  const isFallbackChain =
+    Boolean((ai as { isFallbackChain?: boolean }).isFallbackChain) ||
+    Boolean(
+      (getActiveAIProvider() as { isFallbackChain?: boolean } | undefined)
+        ?.isFallbackChain
+    );
+  const transportMaxAttempts = isFallbackChain ? 1 : 2;
+
   const parsed = await executeWithZodValidation({
     operationName: 'CurriculumDraftRefine',
     schema: CurriculumRefineResponseSchema,
     maxAttempts: 3,
+    allowTruncatedRecovery: false,
     generate: (correctionHint) =>
       withGeminiRetry(
         'CurriculumDraftRefine',
@@ -1129,6 +1171,7 @@ ${params.message}`;
             config: {
               systemInstruction,
               maxOutputTokens: 8192,
+              timeoutMs: 90_000,
               thinkingConfig: { thinkingLevel: ThinkingLevel.LOW },
               responseMimeType: 'application/json',
               responseSchema: {
@@ -1144,9 +1187,9 @@ ${params.message}`;
                 },
                 required: ['mode', 'assistantReply', 'operations'],
               },
-            },
+            } as GenerateContentConfig,
           }),
-        2,
+        transportMaxAttempts,
         90_000
       ),
   });

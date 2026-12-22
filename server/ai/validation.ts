@@ -93,6 +93,7 @@ export async function executeWithZodValidation<T>(params: {
   generate: (correctionHint?: string) => Promise<{ text?: string }>;
   semanticValidate?: (value: T) => string | null | Promise<string | null>;
   maxAttempts?: number;
+  allowTruncatedRecovery?: boolean;
 }): Promise<T> {
   const maxAttempts = Math.max(1, params.maxAttempts ?? 2);
   let lastReason = 'Unknown validation failure.';
@@ -102,7 +103,9 @@ export async function executeWithZodValidation<T>(params: {
     const response = await params.generate(correctionHint);
     let rawJson: unknown;
     try {
-      rawJson = safeJsonParse<unknown>(response.text, params.operationName);
+      rawJson = safeJsonParse<unknown>(response.text, params.operationName, {
+        allowTruncatedRecovery: params.allowTruncatedRecovery,
+      });
     } catch (err) {
       lastReason = err instanceof Error ? err.message : String(err);
       correctionHint = `Previous output was not valid JSON (${lastReason}). Return ONLY a single valid JSON object matching the schema, with no markdown fences or extra text.`;

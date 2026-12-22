@@ -960,3 +960,60 @@ test('safeJsonParse extracts full JSON object after prose bullets containing unq
     /Failed to parse structured JSON for CurriculumDraftRefine/
   );
 });
+
+test('safeJsonParse prevents nested object leakage, handles prose JSON deterministically, and respects allowTruncatedRecovery', () => {
+  // 1. Nested object inside truncated root JSON must never be promoted as the root payload
+  const truncatedRootWithNested =
+    '{"mode":"patch","operations":[{"op":"remove_module","moduleId":"mod-1"},{"op":"add_module","title":"Cut';
+  assert.throws(
+    () =>
+      safeJsonParse(truncatedRootWithNested, 'CurriculumDraftRefine', {
+        allowTruncatedRecovery: false,
+      }),
+    /Failed to parse structured JSON for CurriculumDraftRefine/
+  );
+
+  const recoveredRoot = safeJsonParse<{
+    mode: string;
+    operations: Array<{ op: string; moduleId?: string; title?: string }>;
+  }>(truncatedRootWithNested, 'DefaultTruncatedTest');
+  assert.equal(recoveredRoot.mode, 'patch');
+  assert.ok(Array.isArray(recoveredRoot.operations));
+  assert.equal(recoveredRoot.operations[0]?.op, 'remove_module');
+
+  // 2. Nested valid JSON object inside invalid balanced outer object must never be extracted
+  const invalidOuterWithNestedValid =
+    '{ op: "add_module", lessons: [{"title": "Nested"}] }';
+  assert.throws(
+    () => safeJsonParse(invalidOuterWithNestedValid, 'CurriculumDraftRefine'),
+    /Failed to parse structured JSON for CurriculumDraftRefine/
+  );
+
+  // 3. Truncated root JSON containing an embedded ```json code fence inside a string must not pluck the fence
+  const truncatedWithEmbeddedFence =
+    '{"mode":"patch","assistantReply":"Example:\\n```json\\n{\\"example\\": 1}\\n```","operations":[{"op":"add_module","title":"Cut';
+  assert.throws(
+    () =>
+      safeJsonParse(truncatedWithEmbeddedFence, 'CurriculumDraftRefine', {
+        allowTruncatedRecovery: false,
+      }),
+    /Failed to parse structured JSON for CurriculumDraftRefine/
+  );
+
+  // 4. Explanatory prose containing an unrelated valid JSON object before the real root object
+  const proseWithSmallValidJson =
+    'For example {"format":"coding"} is used.\n{"mode":"patch","assistantReply":"Done","operations":[{"op":"remove_module","moduleId":"mod-1"}]}';
+  const extractedRoot = safeJsonParse<{
+    mode: string;
+    assistantReply: string;
+    operations: Array<{ op: string; moduleId: string }>;
+  }>(proseWithSmallValidJson, 'CurriculumDraftRefine');
+  assert.equal(extractedRoot.mode, 'patch');
+  assert.equal(extractedRoot.assistantReply, 'Done');
+  assert.equal(extractedRoot.operations[0]?.moduleId, 'mod-1');
+
+  // 5. Multiple equal-length valid top-level JSON objects resolve deterministically to the last one
+  const tieCandidates = 'Before {"a":1}\nAfter {"b":2}';
+  const resolvedTie = safeJsonParse<{ b?: number }>(tieCandidates, 'TieTest');
+  assert.deepEqual(resolvedTie, { b: 2 });
+});

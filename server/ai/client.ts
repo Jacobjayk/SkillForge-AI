@@ -153,9 +153,10 @@ export async function withGeminiRetry<T>(
 function extractBalancedFrom(
   text: string,
   openChar: '{' | '[',
-  closeChar: '}' | ']'
+  closeChar: '}' | ']',
+  startOffset = 0
 ): { text: string; start: number; end: number } | null {
-  const start = text.indexOf(openChar);
+  const start = text.indexOf(openChar, startOffset);
   if (start === -1) return null;
 
   let depth = 0;
@@ -196,6 +197,45 @@ function extractBalancedJsonCandidate(text: string): string | null {
     return arr.start < obj.start && arr.end > obj.start ? arr.text : obj.text;
   }
   return obj?.text ?? arr?.text ?? null;
+}
+
+function findValidJsonObjectInText<T>(
+  text: string,
+  tryParse: (candidate: string) => { ok: true; value: T } | { ok: false }
+): T | null {
+  const fencedBlocks = Array.from(text.matchAll(/```json\s*([\s\S]*?)```/gi));
+  for (let i = fencedBlocks.length - 1; i >= 0; i--) {
+    const body = fencedBlocks[i][1]?.trim();
+    if (!body) continue;
+    const parsedFence = tryParse(body);
+    if (parsedFence.ok) return parsedFence.value;
+  }
+
+  let bestValue: T | null = null;
+  let bestLen = 0;
+  let cursor = 0;
+
+  while (cursor < text.length) {
+    const nextOpen = text.indexOf('{', cursor);
+    if (nextOpen === -1) break;
+    const candidate = extractBalancedFrom(text, '{', '}', nextOpen);
+    if (!candidate) {
+      cursor = nextOpen + 1;
+      continue;
+    }
+    const parsedCandidate = tryParse(candidate.text);
+    if (parsedCandidate.ok) {
+      if (candidate.text.length > bestLen) {
+        bestLen = candidate.text.length;
+        bestValue = parsedCandidate.value;
+      }
+      cursor = candidate.end + 1;
+    } else {
+      cursor = nextOpen + 1;
+    }
+  }
+
+  return bestValue;
 }
 
 /**
@@ -375,6 +415,10 @@ export function safeJsonParse<T>(raw: string | undefined, context: string): T {
     const fromSanitizedBalanced = tryParse(sanitizedBalanced);
     if (fromSanitizedBalanced.ok) return fromSanitizedBalanced.value;
   }
+
+  // Scan later fenced JSON blocks or balanced `{...}` objects when prose precedes the payload
+  const fromLaterObject = findValidJsonObjectInText(withoutThink, tryParse);
+  if (fromLaterObject !== null) return fromLaterObject;
 
   // Last-resort recovery for truncated JSON cut off near max_tokens
   const closed = tryCloseTruncatedJson(stripped);

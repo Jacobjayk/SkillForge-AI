@@ -196,7 +196,12 @@ const RefineOperationSchema = z.discriminatedUnion('op', [
     op: z.literal('add_module'),
     milestoneId: z.string().trim().min(1),
     title: z.string().trim().min(2).max(200),
-    rationale: z.string().trim().min(2).max(800),
+    rationale: z
+      .string()
+      .trim()
+      .min(2)
+      .max(800)
+      .default('Build verified hands-on skills in this module.'),
     format: z.preprocess(
       normalizeInstructionalFormat,
       z.enum(ALLOWED_FORMATS).optional()
@@ -938,35 +943,102 @@ export function applyCurriculumRefineOperations(
   };
 }
 
+function trimCompact(value: string, maxLen: number): string {
+  const normalized = value.replace(/\s+/g, ' ').trim();
+  if (normalized.length <= maxLen) return normalized;
+  return `${normalized.slice(0, Math.max(0, maxLen - 3)).trimEnd()}...`;
+}
+
 function serializeCompactOutline(path: LearningPath) {
   return {
     title: path.title,
     subject: path.subject,
-    overallObjective: path.overallObjective,
+    overallObjective: trimCompact(path.overallObjective, 240),
     suggestedDurationWeeks: path.suggestedDurationWeeks,
     milestones: path.milestones.map((ms) => ({
       milestoneId: ms.id,
       title: ms.title,
-      outcome: ms.outcome,
+      outcome: trimCompact(ms.outcome, 160),
       estimatedHours: ms.estimatedHours,
       modules: ms.modules.map((mod) => ({
         moduleId: mod.id,
         title: mod.title,
-        rationale: mod.rationale,
+        rationale: trimCompact(mod.rationale, 140),
         format: mod.format,
         estimatedMinutes: mod.estimatedMinutes,
-        lessons: mod.lessons.map((les, idx) => ({
-          index: idx,
+        lessons: mod.lessons.map((les) => ({
           lessonId: les.id,
           title: les.title,
           estimatedMinutes: les.estimatedMinutes,
           format: les.format,
-          focus: les.objectives[0]?.statement ?? '',
+          focus: trimCompact(les.objectives[0]?.statement ?? '', 100),
         })),
       })),
     })),
   };
 }
+
+const SUPPORTED_REFINE_OPS = [
+  'update_path',
+  'add_milestone',
+  'update_milestone',
+  'remove_milestone',
+  'add_module',
+  'update_module',
+  'remove_module',
+  'add_lesson',
+  'update_lesson',
+  'remove_lesson',
+  'move_lesson',
+] as const;
+
+const LESSON_DRAFT_SCHEMA = {
+  type: Type.OBJECT,
+  properties: {
+    title: { type: Type.STRING },
+    estimatedMinutes: { type: Type.NUMBER },
+    focus: { type: Type.STRING },
+    format: { type: Type.STRING, enum: [...ALLOWED_FORMATS] },
+  },
+  required: ['title'],
+};
+
+const MODULE_DRAFT_SCHEMA = {
+  type: Type.OBJECT,
+  properties: {
+    title: { type: Type.STRING },
+    rationale: { type: Type.STRING },
+    format: { type: Type.STRING, enum: [...ALLOWED_FORMATS] },
+    lessons: { type: Type.ARRAY, items: LESSON_DRAFT_SCHEMA },
+  },
+  required: ['title', 'lessons'],
+};
+
+const REFINE_OPERATION_SCHEMA = {
+  type: Type.OBJECT,
+  properties: {
+    op: { type: Type.STRING, enum: [...SUPPORTED_REFINE_OPS] },
+    title: { type: Type.STRING },
+    overallObjective: { type: Type.STRING },
+    suggestedDurationWeeks: { type: Type.NUMBER },
+    milestoneId: { type: Type.STRING },
+    outcome: { type: Type.STRING },
+    insertAfterMilestoneId: { type: Type.STRING },
+    moduleId: { type: Type.STRING },
+    rationale: { type: Type.STRING },
+    format: { type: Type.STRING, enum: [...ALLOWED_FORMATS] },
+    insertAfterModuleId: { type: Type.STRING },
+    lessonId: { type: Type.STRING },
+    estimatedMinutes: { type: Type.NUMBER },
+    focus: { type: Type.STRING },
+    insertAfterLessonId: { type: Type.STRING },
+    targetModuleId: { type: Type.STRING },
+    targetIndex: { type: Type.NUMBER },
+    lessons: { type: Type.ARRAY, items: LESSON_DRAFT_SCHEMA },
+    modules: { type: Type.ARRAY, items: MODULE_DRAFT_SCHEMA },
+  },
+  required: ['op'],
+};
 
 function countPathLessons(path: LearningPath): number {
   return path.milestones.reduce(
@@ -1002,35 +1074,39 @@ export async function refineDraftCurriculum(params: {
 
   const systemInstruction = `You are the SkillForge AI Draft Curriculum Copilot.
 The learner is reviewing their generated draft curriculum before activating it. They can either:
-1. ASK QUESTIONS about the draft ("Why is X here?", "Does this cover Y?", "Is the pacing right?") -> set mode="answer" and operations=[].
-2. REQUEST EDITS, ADDITIONS, REMOVALS, OR REORDERING ("Replace Fly.io with Cloud Run", "Add a module on SSE streaming", "Move mocking before CI", "Make lessons shorter") -> set mode="patch" and provide minimal, targeted patch operations using exact IDs from the provided outline.
+1. ASK QUESTIONS about the draft ("Why is X here?", "Does this cover Y?", "Is the pacing right?") -> set "mode": "answer" and "operations": [].
+2. REQUEST EDITS, ADDITIONS, REMOVALS, OR REORDERING ("Replace Fly.io with Cloud Run", "Add a module on SSE streaming", "Move mocking before CI", "Make lessons shorter") -> set "mode": "patch" and provide minimal, targeted patch operations using exact IDs from the provided outline.
 
-Rules for patch operations:
-- Supported op values:
-  * "update_path": { op, title?, overallObjective?, suggestedDurationWeeks? }
-  * "add_milestone": { op, title, outcome, insertAfterMilestoneId?, modules: [{ title, rationale, format?, lessons: [{ title, estimatedMinutes?, focus?, format? }] }] }
-  * "update_milestone": { op, milestoneId, title?, outcome? }
-  * "remove_milestone": { op, milestoneId }
-  * "add_module": { op, milestoneId, title, rationale, format?, insertAfterModuleId?, lessons: [{ title, estimatedMinutes?, focus?, format? }] }
-  * "update_module": { op, moduleId, title?, rationale?, format? }
-  * "remove_module": { op, moduleId }
-  * "add_lesson": { op, moduleId, title, estimatedMinutes?, focus?, format?, insertAfterLessonId? }
-  * "update_lesson": { op, lessonId, title?, estimatedMinutes?, focus?, format? }
-  * "remove_lesson": { op, lessonId }
-  * "move_lesson": { op, lessonId, targetModuleId, targetIndex? }
-- NEVER invent IDs for existing milestones/modules/lessons — copy exact milestoneId, moduleId, and lessonId values from the outline JSON.
+Rules for patch operations (all JSON keys MUST be double-quoted):
+- Supported "op" values:
+  * "update_path": fields "op", optional "title", "overallObjective", "suggestedDurationWeeks"
+  * "add_milestone": fields "op", "title", "outcome", optional "insertAfterMilestoneId", "modules" (array of { "title", "rationale", optional "format", "lessons" })
+  * "update_milestone": fields "op", "milestoneId", optional "title", "outcome"
+  * "remove_milestone": fields "op", "milestoneId"
+  * "add_module": fields "op", "milestoneId", "title", "rationale", optional "format", optional "insertAfterModuleId", "lessons" (array of { "title", optional "estimatedMinutes", optional "focus", optional "format" })
+  * "update_module": fields "op", "moduleId", optional "title", "rationale", "format"
+  * "remove_module": fields "op", "moduleId"
+  * "add_lesson": fields "op", "moduleId", "title", optional "estimatedMinutes", optional "focus", optional "format", optional "insertAfterLessonId"
+  * "update_lesson": fields "op", "lessonId", optional "title", optional "estimatedMinutes", optional "focus", optional "format"
+  * "remove_lesson": fields "op", "lessonId"
+  * "move_lesson": fields "op", "lessonId", "targetModuleId", optional "targetIndex"
+- NEVER invent IDs for existing milestones/modules/lessons — copy exact "milestoneId", "moduleId", and "lessonId" values from the outline JSON.
 - Keep micro-lessons atomic (5-15 minutes each).
+- For multi-module refactors, stay compact so the full JSON fits without truncation: keep each "rationale" <= 140 chars, each lesson "focus" <= 100 chars, and 3-6 concise lessons per newly added module.
 - Keep real-world setup lessons (CLI installs, cloud account/auth, local project init) concise (5-10m) with clear verification steps.
 ${
   nonProgramming
-    ? '- CRITICAL FOR NON-PROGRAMMING SUBJECT: NEVER assign format="coding_and_debugging".'
+    ? '- CRITICAL FOR NON-PROGRAMMING SUBJECT: NEVER assign "format": "coding_and_debugging".'
     : ''
 }
-- Provide a short 3-6 word changeLabel when mode="patch" (e.g., "Added SSE streaming module", "Swapped Fly.io for Cloud Run").
-- Return valid JSON matching the schema.`;
+- Provide a short 3-6 word "changeLabel" when "mode": "patch" (e.g., "Added SSE streaming module", "Swapped Fly.io for Cloud Run").
+- Output format requirement: Return ONLY ONE valid RFC 8259 JSON object with all keys double-quoted, no markdown fences, no bullet lists, and no text outside the JSON object.
+
+Example strict JSON output:
+{"mode":"patch","assistantReply":"Replaced the old module with RAG Fundamentals.","changeLabel":"Added RAG module","operations":[{"op":"remove_module","moduleId":"mod-123"},{"op":"add_module","milestoneId":"ms-1","title":"RAG Fundamentals","rationale":"Build retrieval-augmented LLM pipelines.","format":"coding_and_debugging","lessons":[{"title":"Chunking Strategies","estimatedMinutes":12,"focus":"Split documents with overlap for high-recall retrieval","format":"coding_and_debugging"}]}]}`;
 
   const prompt = `Current Draft Curriculum Outline:
-${JSON.stringify(compactOutline, null, 2)}
+${JSON.stringify(compactOutline)}
 
 ${historyLines ? `Recent Conversation:\n${historyLines}\n\n` : ''}Learner Request:
 ${params.message}`;
@@ -1038,32 +1114,40 @@ ${params.message}`;
   const parsed = await executeWithZodValidation({
     operationName: 'CurriculumDraftRefine',
     schema: CurriculumRefineResponseSchema,
-    maxAttempts: 2,
+    maxAttempts: 3,
     generate: (correctionHint) =>
-      withGeminiRetry('CurriculumDraftRefine', () =>
-        ai.models.generateContent({
-          model,
-          contents: `${correctionHint ? `CORRECTION REQUIRED: ${correctionHint}\n\n` : ''}${prompt}`,
-          config: {
-            systemInstruction,
-            maxOutputTokens: 4096,
-            thinkingConfig: { thinkingLevel: ThinkingLevel.LOW },
-            responseMimeType: 'application/json',
-            responseSchema: {
-              type: Type.OBJECT,
-              properties: {
-                mode: { type: Type.STRING, enum: ['answer', 'patch'] },
-                assistantReply: { type: Type.STRING },
-                changeLabel: { type: Type.STRING },
-                operations: {
-                  type: Type.ARRAY,
-                  items: { type: Type.OBJECT },
+      withGeminiRetry(
+        'CurriculumDraftRefine',
+        () =>
+          ai.models.generateContent({
+            model,
+            contents: `${
+              correctionHint
+                ? `CORRECTION REQUIRED: ${correctionHint} Keep operations concise (3-5 lessons per new module, short focus strings) and return ONLY one strict RFC 8259 JSON object with double-quoted keys.\n\n`
+                : ''
+            }${prompt}`,
+            config: {
+              systemInstruction,
+              maxOutputTokens: 8192,
+              thinkingConfig: { thinkingLevel: ThinkingLevel.LOW },
+              responseMimeType: 'application/json',
+              responseSchema: {
+                type: Type.OBJECT,
+                properties: {
+                  mode: { type: Type.STRING, enum: ['answer', 'patch'] },
+                  assistantReply: { type: Type.STRING },
+                  changeLabel: { type: Type.STRING },
+                  operations: {
+                    type: Type.ARRAY,
+                    items: REFINE_OPERATION_SCHEMA,
+                  },
                 },
+                required: ['mode', 'assistantReply', 'operations'],
               },
-              required: ['mode', 'assistantReply', 'operations'],
             },
-          },
-        })
+          }),
+        2,
+        90_000
       ),
   });
 

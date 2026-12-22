@@ -311,3 +311,113 @@ test('refineDraftCurriculum handles answer mode (no mutation) and patch mode wit
   assert.deepEqual(patchResult.changedModuleIds, ['mod-1']);
   assert.equal(patchResult.updatedPath.milestones[0].modules[0].lessons.length, 1);
 });
+
+test('refineDraftCurriculum sends compact outline JSON, maxOutputTokens=8192, and explicit operations responseSchema', async () => {
+  const draft = makeSampleDraftPath();
+  draft.overallObjective = 'A'.repeat(400);
+  let capturedParams: Record<string, unknown> | undefined;
+
+  const spyStub = {
+    models: {
+      generateContent: async (params: Record<string, unknown>) => {
+        capturedParams = params;
+        return {
+          text: JSON.stringify({
+            mode: 'answer',
+            assistantReply: 'Looks well structured.',
+            operations: [],
+          }),
+        };
+      },
+    },
+  };
+
+  await refineDraftCurriculum({
+    path: draft,
+    message: 'Is this pacing good?',
+    client: spyStub,
+  });
+
+  assert.ok(capturedParams);
+  const contents = String(capturedParams.contents ?? '');
+  assert.ok(!contents.includes('\n  "milestones":'), 'outline JSON should be compact (no pretty-print indent)');
+  assert.ok(!contents.includes('"index":'), 'lesson index should be omitted from compact outline');
+  assert.ok(!contents.includes('A'.repeat(250)), 'overallObjective should be trimmed in compact outline');
+
+  const config = (capturedParams.config ?? {}) as Record<string, unknown>;
+  assert.equal(config.maxOutputTokens, 8192);
+  const schema = (config.responseSchema ?? {}) as {
+    properties?: {
+      operations?: {
+        items?: {
+          properties?: {
+            op?: { enum?: string[] };
+            lessons?: unknown;
+            modules?: unknown;
+          };
+          required?: string[];
+        };
+      };
+    };
+  };
+  const opItems = schema.properties?.operations?.items;
+  assert.ok(opItems?.properties?.op?.enum?.includes('add_module'));
+  assert.ok(opItems?.properties?.lessons);
+  assert.ok(opItems?.properties?.modules);
+  assert.deepEqual(opItems?.required, ['op']);
+});
+
+test('refineDraftCurriculum recovers on retry after truncated non-JSON fragment and defaults missing add_module rationale', async () => {
+  const draft = makeSampleDraftPath();
+  const truncatedFragment =
+    'Execute similarity queries and hybrid keyword-vector search", format: "coding_and_debugging" } ] }` - `{ op: "add_module", milestoneId: "ms-1", title: "RAG Pipelines", lessons: [{ title: "Chunking", focus: "Implement smart text chunking strategies for ingestion", format: "coding_and_debugging" }, { title: "Retrieval & Context Injection", estimatedMinutes: 12, focus: "';
+  const calls: string[] = [];
+
+  const retryStub = {
+    models: {
+      generateContent: async (params: Record<string, unknown>) => {
+        calls.push(String(params.contents ?? ''));
+        if (calls.length === 1) {
+          return { text: truncatedFragment };
+        }
+        return {
+          text: JSON.stringify({
+            mode: 'patch',
+            assistantReply: 'Added RAG Pipelines module with concise lessons.',
+            changeLabel: 'Added RAG Pipelines',
+            operations: [
+              {
+                op: 'add_module',
+                milestoneId: 'ms-1',
+                title: 'RAG Pipelines',
+                lessons: [
+                  {
+                    title: 'Smart Text Chunking',
+                    estimatedMinutes: 12,
+                    focus: 'Split documents with overlap for retrieval.',
+                    format: 'coding_and_debugging',
+                  },
+                ],
+              },
+            ],
+          }),
+        };
+      },
+    },
+  };
+
+  const result = await refineDraftCurriculum({
+    path: draft,
+    message: 'Replace classic ML with RAG pipelines',
+    client: retryStub,
+  });
+
+  assert.equal(calls.length, 2);
+  assert.match(calls[1], /CORRECTION REQUIRED:/);
+  assert.equal(result.mode, 'patch');
+  assert.equal(result.appliedCount, 1);
+  assert.equal(result.updatedPath.milestones[0].modules.length, 3);
+  const addedMod = result.updatedPath.milestones[0].modules[2];
+  assert.equal(addedMod.title, 'RAG Pipelines');
+  assert.equal(addedMod.rationale, 'Build verified hands-on skills in this module.');
+});
